@@ -33,7 +33,8 @@ pub enum Hit {
     /// Focus this room.
     Focus(usize),
     /// Copy the `nth` code block of block `block` in room `room`.
-    Code { room: usize, block: usize, nth: usize },
+    /// A code line in a reply: its index among the rendered lines, at this width.
+    Code { room: usize, block: usize, line: usize, width: u16 },
     /// The composer; the click places the cursor. Origin of its text.
     Composer { x: u16, y: u16 },
 }
@@ -1890,9 +1891,22 @@ impl App {
             }
             Hit::Run(c) => self.slash(&c),
             Hit::Focus(i) => self.set_focus(i),
-            Hit::Code { room, block, nth } => {
+            Hit::Code { room, block, line, width } => {
+                // Which code block: count runs of code lines up to the click.
+                // Done here, not per frame, so drawing stays O(visible lines).
                 let code = self.threads.get(room).and_then(|t| match t.blocks.get(block) {
-                    Some(Block::Assistant(s)) => crate::md::code_blocks(s).into_iter().nth(nth),
+                    Some(Block::Assistant(s)) => {
+                        let lines = crate::md::render(s, width as usize, &self.pal);
+                        let (mut nth, mut prev) = (0usize, false);
+                        for l in lines.iter().take(line) {
+                            let code = crate::md::is_code(l, &self.pal);
+                            nth += (code && !prev) as usize;
+                            prev = code;
+                        }
+                        let in_run = lines.get(line.saturating_sub(1)).is_some_and(|l| crate::md::is_code(l, &self.pal));
+                        let nth = if line > 0 && in_run { nth.saturating_sub(1) } else { nth };
+                        crate::md::code_blocks(s).into_iter().nth(nth)
+                    }
                     _ => None,
                 });
                 if let Some(c) = code {

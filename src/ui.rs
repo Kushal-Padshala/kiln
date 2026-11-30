@@ -737,25 +737,16 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
         // Code blocks in replies copy on click: count runs of code lines.
         let reply = matches!(t.blocks[k], Block::Assistant(_));
         let lines = t.lines(k, width, streaming, |b| render_block(b, width, pal, hue, tn), |s| md::render(s, width as usize, pal));
-        let (mut nth, mut prev, mut seen) = (0usize, false, false);
-        for j in 0..h {
-            let code = reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal));
-            if code && !prev {
-                nth += seen as usize;
-                seen = true;
-            }
-            prev = code;
-            let ln = line_no + j;
-            if ln < start || ln >= end {
-                continue;
-            }
+        // Only the visible slice of the block is touched.
+        let (j0, j1) = (start.saturating_sub(line_no).min(h), (end - line_no).min(h));
+        for j in j0..j1 {
             if j >= gap {
                 if let Some(l) = lines.get(j - gap) {
                     buf.set_line(body.x + margin, y, l, width);
                 }
             }
-            if code {
-                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, nth }));
+            if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
+                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
             }
             y += 1;
         }

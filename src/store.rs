@@ -66,10 +66,14 @@ impl Store {
                 thread INTEGER, seq INTEGER, kind TEXT, a TEXT, b TEXT, c TEXT,
                 PRIMARY KEY(thread, seq));",
         )?;
-        // Added after the first release; older databases gain the column here.
-        let _ = db.execute("ALTER TABLE threads ADD COLUMN effort TEXT", []);
-        let _ = db.execute("ALTER TABLE threads ADD COLUMN spend REAL", []);
-        let _ = db.execute("ALTER TABLE threads ADD COLUMN tokens INTEGER", []);
+        // Columns added after the first release, applied once per database.
+        let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 1 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN effort TEXT", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN spend REAL", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN tokens INTEGER", []);
+            db.execute_batch("PRAGMA user_version = 1")?;
+        }
         Ok(Store { db })
     }
 
