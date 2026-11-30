@@ -7,11 +7,24 @@ use rusqlite::{params, Connection};
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
 
-/// Where tama keeps its database and worktrees (`$TAMA_DATA` overrides).
+/// Where hosh keeps its database and worktrees (`$HOSH_DATA` overrides).
 pub fn data_dir() -> PathBuf {
-    match std::env::var_os("TAMA_DATA") {
+    match std::env::var_os("HOSH_DATA") {
         Some(d) => PathBuf::from(d),
-        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("tama"),
+        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("hosh"),
+    }
+}
+
+/// First run after the rename: carry threads over from the old `tama` database.
+/// Worktrees stay where they are; each thread stores its cwd as an absolute path.
+fn adopt_old_db(new: &std::path::Path) {
+    if new.exists() || std::env::var_os("HOSH_DATA").is_some() {
+        return;
+    }
+    if let Some(old) = dirs::data_dir().map(|d| d.join("tama").join("tama.db")) {
+        if old.exists() {
+            let _ = std::fs::copy(&old, new);
+        }
     }
 }
 
@@ -23,7 +36,9 @@ impl Store {
     pub fn open() -> anyhow::Result<Store> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir)?;
-        Store::at(dir.join("tama.db"))
+        let db = dir.join("hosh.db");
+        adopt_old_db(&db);
+        Store::at(db)
     }
 
     pub fn at(path: PathBuf) -> anyhow::Result<Store> {
@@ -68,6 +83,7 @@ impl Store {
             for (i, b) in blocks.iter().enumerate() {
                 let (k, a, bb, c): (&str, &str, &str, String) = match b {
                     Block::User(t) => ("user", t, "", String::new()),
+                    Block::Image(p) => ("image", p, "", String::new()),
                     Block::Assistant(t) => ("assistant", t, "", String::new()),
                     Block::Thinking(t) => ("thinking", t, "", String::new()),
                     Block::Notice(t) => ("notice", t, "", String::new()),
@@ -129,6 +145,7 @@ impl Store {
                     let c: String = r.get(3)?;
                     Ok(match k.as_str() {
                         "user" => Block::User(a),
+                        "image" => Block::Image(a),
                         "assistant" => Block::Assistant(a),
                         "thinking" => Block::Thinking(a),
                         "error" => Block::Error(a),
@@ -159,7 +176,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let dir = std::env::temp_dir().join(format!("tama-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hosh-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Store::at(dir.join("t.db")).unwrap();
         let m = ThreadMeta {
@@ -168,7 +185,7 @@ mod tests {
             kind: Kind::Codex,
             model: Some("gpt-5".into()),
             cwd: dir.clone(),
-            branch: Some("tama/fix".into()),
+            branch: Some("hosh/fix".into()),
             session: Some("abc".into()),
             bili: true,
         };

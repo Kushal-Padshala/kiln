@@ -15,26 +15,26 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let args = vec!["app-server".to_string()];
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
-        "params":{"clientInfo":{"name":"tama","version":env!("CARGO_PKG_VERSION")}}}))
+        "params":{"clientInfo":{"name":"hosh","version":env!("CARGO_PKG_VERSION")}}}))
         .await?;
 
     let mut next_id = 10i64;
     let mut thread_id: Option<String> = None;
     let mut turn_id: Option<String> = None;
     let mut model = spec.model.clone();
-    let mut queued: Vec<String> = Vec::new();
+    let mut queued: Vec<(String, Vec<String>)> = Vec::new();
 
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 match cmd {
-                    Cmd::Prompt(text) => match &thread_id {
+                    Cmd::Prompt { text, images } => match &thread_id {
                         Some(t) => {
                             next_id += 1;
-                            p.send(&turn_start(next_id, t, &text, &model)).await?;
+                            p.send(&turn_start(next_id, t, &text, &images, &model)).await?;
                         }
-                        None => queued.push(text),
+                        None => queued.push((text, images)),
                     },
                     Cmd::Interrupt => {
                         if let (Some(t), Some(u)) = (&thread_id, &turn_id) {
@@ -77,9 +77,9 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         Some(THREAD) => {
                             let t = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
                             emit.send(AgentEvent::Ready { session: t.clone() });
-                            for text in queued.drain(..) {
+                            for (text, images) in queued.drain(..) {
                                 next_id += 1;
-                                p.send(&turn_start(next_id, &t, &text, &model)).await?;
+                                p.send(&turn_start(next_id, &t, &text, &images, &model)).await?;
                             }
                             thread_id = Some(t);
                         }
@@ -106,7 +106,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         })),
                         None => {
                             p.send(&json!({"jsonrpc":"2.0","id":id,
-                                "error":{"code":-32601,"message":"not supported by tama"}})).await?;
+                                "error":{"code":-32601,"message":"not supported by hosh"}})).await?;
                         }
                     }
                     continue;
@@ -118,9 +118,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     }
 }
 
-fn turn_start(id: i64, thread: &str, text: &str, model: &Option<String>) -> Value {
+fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>) -> Value {
+    let mut input: Vec<Value> = images.iter().map(|p| json!({"type":"localImage","path":p})).collect();
+    input.push(json!({"type":"text","text":text}));
     json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
-        "threadId":thread,"model":model,"input":[{"type":"text","text":text}]}})
+        "threadId":thread,"model":model,"input":input}})
 }
 
 fn approval(method: &str, p: &Value) -> Option<(String, String)> {
@@ -201,8 +203,9 @@ fn notification(method: &str, p: &Value, emit: &Emitter, turn_id: &mut Option<St
             emit.send(AgentEvent::TurnDone { usage: None });
         }
         "thread/tokenUsage/updated" => {
-            let total = p["tokenUsage"]["total"]["totalTokens"].as_u64().unwrap_or(0);
-            emit.send(AgentEvent::Quota(format!("{}k ctx", total / 1000)));
+            let used = p["tokenUsage"]["last"]["totalTokens"].as_u64().unwrap_or(0);
+            let size = p["tokenUsage"]["modelContextWindow"].as_u64().unwrap_or(0);
+            emit.send(AgentEvent::Context { used, size });
         }
         "account/rateLimits/updated" => {
             if let Some(pct) = p["rateLimits"]["primary"]["usedPercent"].as_f64() {

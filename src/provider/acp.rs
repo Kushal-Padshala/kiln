@@ -1,4 +1,4 @@
-//! Agent Client Protocol (JSON-RPC on stdio). Covers Gemini CLI (`--acp`),
+//! Agent Client Protocol (JSON-RPC on stdio). Covers Antigravity (`agy acp`),
 //! OpenCode (`acp`) and any other ACP agent the user configures.
 
 use std::collections::HashMap;
@@ -20,8 +20,8 @@ enum Purpose {
 }
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
-    let (client, program, mut args): (String, String, Vec<String>) = match &spec.kind {
-        Kind::Gemini => ("gemini".into(), "gemini".into(), vec!["--acp".into()]),
+    let (client, program, args): (String, String, Vec<String>) = match &spec.kind {
+        Kind::Agy => ("antigravity".into(), "agy".into(), vec!["acp".into()]),
         Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
         Kind::Acp { name, cmd } => {
             let (head, rest) = cmd.split_first().ok_or_else(|| anyhow!("empty command for {name}"))?;
@@ -29,12 +29,6 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         }
         _ => unreachable!("not an ACP provider"),
     };
-    if spec.kind == Kind::Gemini {
-        if let Some(m) = &spec.model {
-            args.push("-m".into());
-            args.push(m.clone());
-        }
-    }
     let mut cmd_spec = spec.clone();
     if matches!(spec.kind, Kind::Acp { .. }) && !super::BILI_CLIENTS.contains(&client.as_str()) {
         cmd_spec.bili = false; // bili only knows named clients
@@ -59,8 +53,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     p.send(&init).await?;
 
     let mut session: Option<String> = None;
-    let mut queued: Vec<String> = Vec::new();
+    let mut queued: Vec<(String, Vec<String>)> = Vec::new();
     let mut loading = false;
+    let mut can_image = false;
+    let mut resuming = false;
+    // Permission requests still waiting on the user; answered `cancelled` on interrupt.
+    let mut asks: Vec<Value> = Vec::new();
     let mut auth_methods: Vec<String> = Vec::new();
     let mut tried_auth = false;
 
@@ -69,15 +67,18 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 match cmd {
-                    Cmd::Prompt(text) => match &session {
-                        Some(s) => {
+                    Cmd::Prompt { text, images } => match (&session, loading) {
+                        (Some(s), false) => {
                             let m = send_req(&mut pending, "session/prompt",
-                                json!({"sessionId":s,"prompt":[{"type":"text","text":text}]}), Purpose::Prompt);
+                                json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Prompt);
                             p.send(&m).await?;
                         }
-                        None => queued.push(text),
+                        _ => queued.push((text, images)),
                     },
                     Cmd::Interrupt => {
+                        for id in asks.drain(..) {
+                            p.send(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await?;
+                        }
                         if let Some(s) = &session {
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
                         }
@@ -90,6 +91,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         }
                     }
                     Cmd::Answer { token, value } => {
+                        asks.retain(|a| a != &token);
                         p.send(&json!({"jsonrpc":"2.0","id":token,
                             "result":{"outcome":{"outcome":"selected","optionId":value}}})).await?;
                     }
@@ -106,12 +108,25 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                     match purpose {
                         Purpose::Init => {
                             if let Some(e) = err { return Err(anyhow!("initialize failed: {e}")) }
-                            let can_load = v["result"]["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
+                            let caps = &v["result"]["agentCapabilities"];
+                            let can_load = caps["loadSession"].as_bool().unwrap_or(false);
+                            let can_resume = caps["sessionCapabilities"].get("resume").is_some();
+                            can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                             auth_methods = v["result"]["authMethods"].as_array().into_iter().flatten()
                                 .filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                            let req = match (&spec.resume, can_load) {
-                                (Some(r), true) => {
+                            let req = match (&spec.resume, can_resume, can_load) {
+                                // `session/resume` reattaches without replaying history.
+                                (Some(r), true, _) => {
+                                    resuming = true;
+                                    session = Some(r.clone());
+                                    send_req(&mut pending, "session/resume",
+                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
+                                }
+                                // `session/load` replays the whole history; hosh already has it,
+                                // so updates are dropped until the load answers.
+                                (Some(r), false, true) => {
                                     loading = true;
+                                    resuming = true;
                                     session = Some(r.clone());
                                     send_req(&mut pending, "session/load",
                                         json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
@@ -122,7 +137,17 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&req).await?;
                         }
                         Purpose::Session => {
+                            let was_resume = std::mem::take(&mut resuming);
                             loading = false;
+                            if err.is_some() && was_resume {
+                                // The old session is gone (or came from another CLI): start fresh.
+                                session = None;
+                                emit.send(AgentEvent::Notice("previous session not found, starting a new one".into()));
+                                let req = send_req(&mut pending, "session/new",
+                                    json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session);
+                                p.send(&req).await?;
+                                continue;
+                            }
                             if let Some(e) = err {
                                 // Not signed in through this channel yet: authenticate with the
                                 // subscription login (never an API key) and try once more.
@@ -144,16 +169,18 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             }
                             let s = session.clone().unwrap_or_default();
                             emit.send(AgentEvent::Ready { session: s.clone() });
-                            if spec.kind != Kind::Gemini {
-                                if let Some(m) = &spec.model {
-                                    let req = send_req(&mut pending, "session/set_config_option",
-                                        json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m.clone()));
-                                    p.send(&req).await?;
-                                }
+                            let models = models(&v["result"]);
+                            if !models.is_empty() {
+                                emit.send(AgentEvent::Models(models));
                             }
-                            for text in queued.drain(..) {
+                            if let Some(m) = &spec.model {
+                                let req = send_req(&mut pending, "session/set_config_option",
+                                    json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m.clone()));
+                                p.send(&req).await?;
+                            }
+                            for (text, images) in queued.drain(..) {
                                 let m = send_req(&mut pending, "session/prompt",
-                                    json!({"sessionId":s,"prompt":[{"type":"text","text":text}]}), Purpose::Prompt);
+                                    json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Prompt);
                                 p.send(&m).await?;
                             }
                         }
@@ -196,10 +223,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 let method = method.unwrap_or("");
                 if let Some(id) = v.get("id") {
                     if method == "session/request_permission" {
+                        asks.push(id.clone());
                         emit.send(AgentEvent::Approval(permission(id, &v["params"], &client)));
                     } else {
                         p.send(&json!({"jsonrpc":"2.0","id":id,
-                            "error":{"code":-32601,"message":"not supported by tama"}})).await?;
+                            "error":{"code":-32601,"message":"not supported by hosh"}})).await?;
                     }
                     continue;
                 }
@@ -261,6 +289,11 @@ fn update(u: &Value, emit: &Emitter) {
             });
             finish_if_done(u, id, emit);
         }
+        "usage_update" => {
+            if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                emit.send(AgentEvent::Context { used, size });
+            }
+        }
         "tool_call_update" => {
             let id = u["toolCallId"].as_str().unwrap_or("").to_string();
             finish_if_done(u, id, emit);
@@ -284,4 +317,38 @@ fn finish_if_done(u: &Value, id: String, emit: &Emitter) {
         })
         .unwrap_or_default();
     emit.send(AgentEvent::ToolEnd { id, ok: status == "completed", output: tail_lines(&output, 8) });
+}
+
+/// ACP prompt content: images first (when the agent accepts them), then text.
+fn prompt(text: &str, images: &[String], can_image: bool) -> Value {
+    let mut parts: Vec<Value> = Vec::new();
+    for path in images {
+        match super::image_b64(path).filter(|_| can_image) {
+            Some((mime, data)) => parts.push(json!({"type":"image","mimeType":mime,"data":data})),
+            None => parts.push(json!({"type":"resource_link","uri":format!("file://{path}"),
+                "name":path.rsplit('/').next().unwrap_or(path)})),
+        }
+    }
+    parts.push(json!({"type":"text","text":text}));
+    Value::Array(parts)
+}
+
+/// Model ids from a session/new result: the `model` config option if present,
+/// otherwise the older `models.availableModels`.
+fn models(r: &Value) -> Vec<String> {
+    let from_config = r["configOptions"].as_array().into_iter().flatten()
+        .find(|o| o["id"] == "model" || o["category"] == "model")
+        .and_then(|o| o["options"].as_array())
+        .map(|os| {
+            // Options may be flat or grouped ({group, options:[...]}).
+            os.iter()
+                .flat_map(|o| o["options"].as_array().cloned().unwrap_or_else(|| vec![o.clone()]))
+                .filter_map(|o| o["value"].as_str().map(String::from))
+                .collect::<Vec<_>>()
+        });
+    match from_config {
+        Some(v) if !v.is_empty() => v,
+        _ => r["models"]["availableModels"].as_array().into_iter().flatten()
+            .filter_map(|m| m["modelId"].as_str().map(String::from)).collect(),
+    }
 }

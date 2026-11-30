@@ -1,5 +1,5 @@
 //! Agent providers. Each one drives a CLI the user is already signed in to,
-//! so every subscription (Claude, ChatGPT/Codex, Gemini, OpenCode, any ACP
+//! so every subscription (Claude, ChatGPT/Codex, Antigravity, OpenCode, any ACP
 //! agent) works without API keys.
 
 mod acp;
@@ -20,7 +20,8 @@ use crate::event::{AgentEvent, Cmd, Msg, ThreadId};
 pub enum Kind {
     Claude,
     Codex,
-    Gemini,
+    /// Google Antigravity CLI (`agy acp`), successor of Gemini CLI.
+    Agy,
     OpenCode,
     /// Any other Agent Client Protocol agent: name + command line.
     Acp { name: String, cmd: Vec<String> },
@@ -31,7 +32,7 @@ impl Kind {
         match self {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
-            Kind::Gemini => "gemini",
+            Kind::Agy => "agy",
             Kind::OpenCode => "opencode",
             Kind::Acp { name, .. } => name,
         }
@@ -41,14 +42,14 @@ impl Kind {
         Some(match s {
             "claude" | "cc" => Kind::Claude,
             "codex" | "cx" => Kind::Codex,
-            "gemini" | "gm" => Kind::Gemini,
+            "agy" | "antigravity" | "gemini" | "gm" => Kind::Agy,
             "opencode" | "oc" => Kind::OpenCode,
             _ => return None,
         })
     }
 
     pub fn all() -> [Kind; 4] {
-        [Kind::Claude, Kind::Codex, Kind::Gemini, Kind::OpenCode]
+        [Kind::Claude, Kind::Codex, Kind::Agy, Kind::OpenCode]
     }
 }
 
@@ -242,9 +243,15 @@ fn strip_ansi(s: &str) -> String {
 
 /// Short one-line preview of a JSON tool input.
 pub(crate) fn preview(v: &Value) -> String {
-    for key in ["command", "cmd", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            return one_line(&unwrap_shell(s), 160);
+    if let Value::Object(m) = v {
+        // Agents disagree on case (`path`, `Path`, `FilePath`), so match loosely.
+        for key in ["command", "cmd", "commandline", "file_path", "filepath", "absolutepath", "path", "pattern", "url", "query", "description", "prompt"] {
+            if let Some(s) = m.iter().find(|(k, _)| k.to_lowercase().replace('_', "") == key.replace('_', "")).and_then(|(_, x)| x.as_str()) {
+                return one_line(&unwrap_shell(s), 160);
+            }
+        }
+        if let Some(s) = m.values().find_map(|x| x.as_str()) {
+            return one_line(s, 160);
         }
     }
     match v {
@@ -295,4 +302,23 @@ mod tests {
         assert_eq!(unwrap_shell("ls -la"), "ls -la");
         assert_eq!(strip_ansi("\x1b[91m\x1b[1mError: \x1b[0mbad"), "Error: bad");
     }
+}
+
+/// Read a local image for agents that want inline base64. Returns (mime, data).
+pub fn image_b64(path: &str) -> Option<(&'static str, String)> {
+    use base64::Engine;
+    let lower = path.to_lowercase();
+    let mime = if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        return None;
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some((mime, base64::engine::general_purpose::STANDARD.encode(bytes)))
 }

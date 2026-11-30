@@ -1,4 +1,4 @@
-//! tama — a terminal control room for coding agents.
+//! hosh — a courtyard for your coding agents, in the terminal.
 //!
 //! Event-driven: the screen redraws only when something changed, at most
 //! once per frame (~120 fps cap), and ticks only while something animates.
@@ -7,6 +7,7 @@
 mod app;
 mod event;
 mod git;
+mod hl;
 mod md;
 mod provider;
 mod store;
@@ -26,11 +27,14 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 
 const FRAME: Duration = Duration::from_millis(8);
-const TICK: Duration = Duration::from_millis(app::STEP_MS / 2);
+/// Ambient light (blinks, spinners, clocks): ~8 fps.
+const TICK: Duration = Duration::from_millis(app::STEP_MS);
+/// Motion (eased scrolling): ~120 fps, only while something glides.
+const GLIDE: Duration = Duration::from_millis(8);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut night = std::env::var("TAMA_THEME").is_ok_and(|v| v == "night");
+    let mut night = !std::env::var("HOSH_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
     for a in std::env::args().skip(1) {
@@ -39,11 +43,11 @@ async fn main() -> anyhow::Result<()> {
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("tama [dir] [--night|--day] [--ephemeral]\n\nDrives the coding-agent CLIs you are signed in to: claude, codex, gemini, opencode,\nand any ACP agent listed in ~/.config/tama/agents.json.");
+                println!("hosh [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/hosh/agents.json. Every thread is a room; its window shows its state.");
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("tama {}", env!("CARGO_PKG_VERSION"));
+                println!("hosh {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             p => cwd = PathBuf::from(p).canonicalize()?,
@@ -68,6 +72,8 @@ async fn main() -> anyhow::Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut glide = tokio::time::interval(GLIDE);
+    glide.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_draw = Instant::now() - FRAME;
     // Closing the terminal tab (SIGHUP) or a kill (SIGTERM) still saves threads.
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -76,7 +82,10 @@ async fn main() -> anyhow::Result<()> {
     let result: anyhow::Result<()> = async {
         loop {
             if app.dirty && last_draw.elapsed() >= FRAME {
+                // Synchronized output: the terminal shows the whole frame at once (no tearing).
+                let _ = execute!(stdout(), crossterm::terminal::BeginSynchronizedUpdate);
                 terminal.draw(|f| ui::draw(f, &mut app))?;
+                let _ = execute!(stdout(), crossterm::terminal::EndSynchronizedUpdate);
                 app.dirty = false;
                 last_draw = Instant::now();
             }
@@ -86,7 +95,14 @@ async fn main() -> anyhow::Result<()> {
             let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
             tokio::select! {
                 ev = events.next() => match ev {
-                    Some(Ok(ev)) => app.on_event(ev),
+                    Some(Ok(ev)) => {
+                    app.on_event(ev);
+                    // Keys feel instant: draw right away instead of waiting out the frame gate.
+                    // (Never poll the EventStream with a no-op waker: it loses its wakeup.)
+                    if app.dirty {
+                        last_draw = Instant::now() - FRAME;
+                    }
+                }
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 },
@@ -97,7 +113,8 @@ async fn main() -> anyhow::Result<()> {
                         app.on_msg(m);
                     }
                 }
-                _ = tick.tick(), if app.animating() => app.on_tick(),
+                _ = glide.tick(), if app.motion() => app.on_tick(),
+                _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
                 _ = hup.recv() => app.quit = true,
                 _ = term.recv() => app.quit = true,

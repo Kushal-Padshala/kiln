@@ -35,7 +35,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         args.push(r.clone());
     }
     let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
-    p.send(&json!({"type":"control_request","request_id":"tama-init","request":{"subtype":"initialize"}}))
+    p.send(&json!({"type":"control_request","request_id":"hosh-init","request":{"subtype":"initialize"}}))
         .await?;
 
     let mut seq = 0u64;
@@ -47,15 +47,25 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 let Some(cmd) = cmd else { return Ok(()) };
                 seq += 1;
                 match cmd {
-                    Cmd::Prompt(text) => {
-                        p.send(&json!({"type":"user","message":{"role":"user","content":text}})).await?;
+                    Cmd::Prompt { text, images } => {
+                        let content = if images.is_empty() {
+                            json!(text)
+                        } else {
+                            let mut parts: Vec<Value> = images.iter().filter_map(|p| super::image_b64(p))
+                                .map(|(mime, data)| json!({"type":"image","source":{
+                                    "type":"base64","media_type":mime,"data":data}}))
+                                .collect();
+                            parts.push(json!({"type":"text","text":text}));
+                            Value::Array(parts)
+                        };
+                        p.send(&json!({"type":"user","message":{"role":"user","content":content}})).await?;
                     }
                     Cmd::Interrupt => {
-                        p.send(&json!({"type":"control_request","request_id":format!("tama-{seq}"),
+                        p.send(&json!({"type":"control_request","request_id":format!("hosh-{seq}"),
                             "request":{"subtype":"interrupt"}})).await?;
                     }
                     Cmd::SetModel(m) => {
-                        p.send(&json!({"type":"control_request","request_id":format!("tama-{seq}"),
+                        p.send(&json!({"type":"control_request","request_id":format!("hosh-{seq}"),
                             "request":{"subtype":"set_model","model":m}})).await?;
                         emit.send(AgentEvent::Notice(format!("model → {m}")));
                     }

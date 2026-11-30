@@ -1,11 +1,12 @@
-//! App state: threads ("lanes" on the street), the composer, and how input
-//! and agent events change them. Rendering lives in `ui.rs`.
+//! App state: threads ("rooms" around the courtyard), the composer, and how
+//! input and agent events change them. Rendering lives in `ui.rs`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -16,7 +17,7 @@ use crate::store::Store;
 use crate::theme::Pal;
 
 pub const BUCKET_MS: u64 = 500;
-const TRAIL_LEN: usize = 480;
+const TRAIL_LEN: usize = 16;
 pub const STEP_MS: u64 = 125;
 
 #[derive(Clone, Debug)]
@@ -41,6 +42,8 @@ pub enum ToolState {
 #[derive(Clone, Debug)]
 pub enum Block {
     User(String),
+    /// A local image sent with the next user message.
+    Image(String),
     Assistant(String),
     Thinking(String),
     Tool { id: String, title: String, detail: String, state: ToolState, output: String },
@@ -100,8 +103,16 @@ pub struct Thread {
     pub trail: Trail,
     pub quota: Option<String>,
     pub usage: Option<String>,
+    /// Target scroll (lines up from the bottom) and the eased position drawn.
     pub scroll: usize,
-    pub queue: Vec<String>,
+    pub shown: f32,
+    pub queue: Vec<(String, Vec<String>)>,
+    /// Models the agent offered, for `/model`.
+    pub models: Vec<String>,
+    /// Context window fill (used, size) when the agent reports it.
+    pub ctx: Option<(u64, u64)>,
+    /// Last time any token or tool event arrived.
+    pub heard: Instant,
     pub since: Instant,
     /// An interrupt was sent; the error that ends this turn is expected.
     interrupting: bool,
@@ -125,7 +136,11 @@ impl Thread {
             quota: None,
             usage: None,
             scroll: 0,
+            shown: 0.0,
             queue: Vec::new(),
+            models: Vec::new(),
+            ctx: None,
+            heard: Instant::now(),
             since: Instant::now(),
             interrupting: false,
         }
@@ -172,6 +187,13 @@ impl Thread {
         &self.cache[i].as_ref().unwrap().2
     }
 
+    /// Drop every cached render (palette switch).
+    pub fn invalidate(&mut self) {
+        for v in self.vers.iter_mut() {
+            *v += 1;
+        }
+    }
+
     pub fn needs_you(&self) -> bool {
         !self.approvals.is_empty()
     }
@@ -205,6 +227,13 @@ pub struct App {
     last_step: u64,
     pub body_h: u16,
     pub installed: Vec<(String, bool)>,
+    /// Images waiting to go with the next message.
+    pub attach: Vec<String>,
+    /// Second transcript pane (split view); input always goes to `focus`.
+    pub split: Option<ThreadId>,
+    /// Screen areas from the last frame, for the mouse: transcript panes and rooms.
+    pub panes: Vec<(Rect, usize)>,
+    pub rooms: Vec<(Rect, usize)>,
 }
 
 impl App {
@@ -245,6 +274,10 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
+            attach: Vec::new(),
+            split: None,
+            panes: Vec::new(),
+            rooms: Vec::new(),
         }
     }
 
@@ -266,16 +299,29 @@ impl App {
         self.threads.iter().position(|t| t.meta.id == id)
     }
 
-    /// Anything moving on screen? Only then does the main loop tick.
+    /// Anything changing on screen with time? Only then does the main loop tick.
     pub fn animating(&self) -> bool {
         let b = self.bucket();
         self.flash.is_some()
-            || self.threads.iter().any(|t| {
-                t.busy || t.starting || t.needs_you() || t.unread || t.trail.lit(b, 200)
-            })
+            || self.motion()
+            || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
+    }
+
+    /// Something is gliding (eased scroll): tick at frame rate, not step rate.
+    pub fn motion(&self) -> bool {
+        self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
     }
 
     pub fn on_tick(&mut self) {
+        for t in &mut self.threads {
+            let target = t.scroll as f32;
+            let d = target - t.shown;
+            if d.abs() > 0.01 {
+                // Critically-damped-ish glide; snaps when close.
+                t.shown = if d.abs() < 0.6 { target } else { t.shown + d * 0.35 };
+                self.dirty = true;
+            }
+        }
         let s = self.step();
         if s != self.last_step {
             self.last_step = s;
@@ -348,6 +394,7 @@ impl App {
                 self.save(i);
             }
             AgentEvent::TextDelta(s) => {
+                t.heard = Instant::now();
                 t.trail.add(bucket, s.len() as f32);
                 t.append_text(&s);
             }
@@ -356,6 +403,7 @@ impl App {
                 t.append_thinking(&s);
             }
             AgentEvent::ToolStart { id, title, detail } => {
+                t.heard = Instant::now();
                 t.trail.add(bucket, 60.0);
                 t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
             }
@@ -396,11 +444,13 @@ impl App {
                 t.unread = !focused;
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
-                if let Some(text) = next {
-                    self.send_prompt(i, text);
+                if let Some((text, images)) = next {
+                    self.send_prompt(i, text, images);
                 }
             }
             AgentEvent::Quota(q) => t.quota = Some(q),
+            AgentEvent::Context { used, size } => t.ctx = Some((used, size)),
+            AgentEvent::Models(m) => t.models = m,
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
             AgentEvent::Error(e) => {
                 if !t.interrupting {
@@ -442,7 +492,7 @@ impl App {
         t.tx = Some(provider::spawn(t.meta.id, spec, self.out.clone()));
     }
 
-    fn send_prompt(&mut self, i: usize, text: String) {
+    fn send_prompt(&mut self, i: usize, text: String, images: Vec<String>) {
         self.ensure_running(i);
         let bucket = self.bucket();
         let t = &mut self.threads[i];
@@ -454,10 +504,14 @@ impl App {
         t.busy = true;
         t.since = Instant::now();
         t.scroll = 0;
+        t.heard = Instant::now();
         t.trail.add(bucket, 20.0);
         t.push(Block::User(text.clone()));
+        for p in &images {
+            t.push(Block::Image(p.clone()));
+        }
         if let Some(tx) = &t.tx {
-            let _ = tx.send(Cmd::Prompt(text));
+            let _ = tx.send(Cmd::Prompt { text, images });
         }
         self.save(i);
     }
@@ -505,6 +559,13 @@ impl App {
 
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
+            // The thread leaving input keeps its place in the other pane.
+            if self.split.is_some() && i != self.focus {
+                let leaving = self.threads.get(self.focus).map(|t| t.meta.id);
+                if self.split == Some(self.threads[i].meta.id) {
+                    self.split = leaving;
+                }
+            }
             self.focus = i;
             self.threads[i].unread = false;
             self.deferred = false;
@@ -557,14 +618,38 @@ impl App {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Paste(s) => {
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
-                self.input.insert_str(self.cursor, &s);
-                self.cursor += s.len();
+                // Dragging files into the terminal pastes their paths; images become attachments.
+                let paths = image_paths(&s);
+                if !paths.is_empty() {
+                    let n = paths.len();
+                    self.attach.extend(paths);
+                    self.say(format!("{n} image{} attached — backspace on an empty line removes", if n > 1 { "s" } else { "" }));
+                } else {
+                    self.input.insert_str(self.cursor, &s);
+                    self.cursor += s.len();
+                }
             }
-            Event::Mouse(m) => match m.kind {
-                MouseEventKind::ScrollUp => self.scroll(3),
-                MouseEventKind::ScrollDown => self.scroll(-3),
-                _ => return,
-            },
+            Event::Mouse(m) => {
+                let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+                match m.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                        match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
+                            Some(i) if matches!(self.view, View::Chat) => {
+                                if let Some(t) = self.threads.get_mut(i) {
+                                    t.scroll = (t.scroll as isize + d).max(0) as usize;
+                                }
+                            }
+                            _ => self.scroll(d),
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let Some(i) = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1) else { return };
+                        self.set_focus(i);
+                    }
+                    _ => return,
+                }
+            }
             Event::Resize(..) => {}
             _ => return,
         }
@@ -634,9 +719,20 @@ impl App {
                 self.cursor = s;
             }
             KeyCode::Char('j') if ctrl => self.insert('\n'),
+            KeyCode::Char('y') if ctrl => self.copy_last(),
+            KeyCode::Char('\\') if ctrl => self.toggle_split(),
+            KeyCode::Char('4') if ctrl => self.toggle_split(), // some terminals send ctrl-\\ as ctrl-4
+            KeyCode::Char('o') if ctrl => {
+                if let Some(other) = self.split.and_then(|id| self.idx(id)) {
+                    self.set_focus(other);
+                }
+            }
             KeyCode::Enter if alt || shift => self.insert('\n'),
             KeyCode::Enter => self.submit(),
             KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Backspace if self.input.is_empty() && !self.attach.is_empty() => {
+                self.attach.pop();
+            }
             KeyCode::Backspace => {
                 if let Some((i, _)) = self.input[..self.cursor].char_indices().last() {
                     self.input.replace_range(i..self.cursor, "");
@@ -672,6 +768,9 @@ impl App {
                 if matches!(self.view, View::Diff { .. }) {
                     self.view = View::Chat;
                 } else if let Some(t) = self.threads.get_mut(self.focus) {
+                    if t.scroll == 0 && self.split.is_some() {
+                        self.split = None;
+                    }
                     t.scroll = 0;
                 }
             }
@@ -710,8 +809,17 @@ impl App {
                     let _ = tx.send(Cmd::Interrupt);
                 }
                 t.interrupting = true;
-                t.queue.clear();
-                self.say("interrupt sent");
+                // Stop means stop: queued messages come back to the composer instead of sending.
+                let queued: Vec<(String, Vec<String>)> = t.queue.drain(..).collect();
+                if !queued.is_empty() && self.input.is_empty() {
+                    let (texts, imgs): (Vec<String>, Vec<Vec<String>>) = queued.into_iter().unzip();
+                    self.input = texts.join("\n");
+                    self.cursor = self.input.len();
+                    self.attach.extend(imgs.into_iter().flatten());
+                    self.say("stopping — your queued message is back in the composer");
+                } else {
+                    self.say("interrupt sent");
+                }
                 return;
             }
         }
@@ -732,9 +840,10 @@ impl App {
 
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.attach.is_empty() {
             return;
         }
+        let text = if text.is_empty() { "What is in this image?".to_string() } else { text };
         self.input.clear();
         self.cursor = 0;
         self.hist = None;
@@ -748,13 +857,60 @@ impl App {
             self.new_thread(kind, None, false, false, None);
         }
         let i = self.focus;
+        let images = std::mem::take(&mut self.attach);
         if self.threads[i].busy {
-            self.threads[i].queue.push(text);
+            self.threads[i].queue.push((text, images));
             let n = self.threads[i].queue.len();
             self.say(format!("queued ({n}) — sends when this turn ends"));
         } else {
-            self.send_prompt(i, text);
+            self.send_prompt(i, text, images);
         }
+    }
+
+    fn toggle_split(&mut self) {
+        if self.split.take().is_some() {
+            return;
+        }
+        let n = self.threads.len();
+        if n < 2 {
+            self.say("split needs two threads — /new another agent first");
+            return;
+        }
+        // Pair with whichever other thread most wants attention, else the previous one.
+        let other = (0..n)
+            .filter(|&j| j != self.focus)
+            .max_by_key(|&j| {
+                let t = &self.threads[j];
+                (t.needs_you(), t.busy, t.unread, j)
+            })
+            .unwrap();
+        self.split = Some(self.threads[other].meta.id);
+    }
+
+    /// Copy the latest assistant reply to the system clipboard (OSC 52), since
+    /// mouse capture stops plain terminal selection.
+    fn copy_last(&mut self) {
+        let Some(text) = self.focused().and_then(|t| {
+            t.blocks.iter().rev().find_map(|b| match b {
+                Block::Assistant(s) => Some(s.clone()),
+                _ => None,
+            })
+        }) else {
+            self.say("nothing to copy yet");
+            return;
+        };
+        use base64::Engine;
+        use std::io::Write;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let seq = if std::env::var_os("TMUX").is_some() {
+            format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+        } else {
+            format!("\x1b]52;c;{b64}\x07")
+        };
+        let mut o = std::io::stdout();
+        let _ = o.write_all(seq.as_bytes());
+        let _ = o.flush();
+        self.say(format!("copied reply ({} chars) — shift-drag also selects text", text.chars().count()));
     }
 
     fn default_kind(&self) -> Kind {
@@ -790,9 +946,23 @@ impl App {
                 self.new_thread(kind, model, wt, bili, None);
             }
             "model" | "m" => {
+                let offered = self.focused().map(|t| t.models.clone()).unwrap_or_default();
                 let Some(m) = args.first() else {
-                    self.say("usage: /model <name>");
+                    let list = if offered.is_empty() {
+                        "usage: /model <name> — this agent hasn't listed its models".to_string()
+                    } else {
+                        let l: Vec<String> = offered.iter().enumerate().map(|(n, m)| format!("{} {m}", n + 1)).collect();
+                        format!("models: {}  — /model <number|name>", l.join("   "))
+                    };
+                    match self.threads.get_mut(self.focus) {
+                        Some(t) => t.push(Block::Notice(list)),
+                        None => self.say(list),
+                    }
                     return;
+                };
+                let m = match m.parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= offered.len() => offered[n - 1].as_str(),
+                    _ => m,
                 };
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.meta.model = Some(m.to_string());
@@ -822,7 +992,7 @@ impl App {
             }
             "handoff" | "h" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
-                    self.say("usage: /handoff <claude|codex|gemini|opencode> [note]");
+                    self.say("usage: /handoff <claude|codex|agy|opencode|…> [note]");
                     return;
                 };
                 let Some(src) = self.focused() else { return };
@@ -836,9 +1006,19 @@ impl App {
                     "You are taking over a coding session from another agent ({from}). Transcript so far:\n\n{ctx}\n\n{}",
                     if note.is_empty() { "Continue from where it left off.".to_string() } else { note }
                 );
-                self.send_prompt(i, prompt);
+                self.send_prompt(i, prompt, Vec::new());
             }
             "diff" | "d" => self.open_diff(),
+            "image" | "img" => {
+                let paths = image_paths(&rest);
+                if paths.is_empty() {
+                    self.say("usage: /image <path.png|jpg|gif|webp> — or drag the file into the terminal");
+                } else {
+                    self.attach.extend(paths);
+                }
+            }
+            "split" => self.toggle_split(),
+            "copy" => self.copy_last(),
             "commit" | "c" => {
                 if rest.is_empty() {
                     self.say("usage: /commit <message>");
@@ -864,6 +1044,9 @@ impl App {
                     let _ = s.delete(t.meta.id);
                 }
                 self.focus = self.focus.min(self.threads.len().saturating_sub(1));
+                if self.split == Some(t.meta.id) || self.threads.len() < 2 {
+                    self.split = None;
+                }
                 self.view = View::Chat;
             }
             "night" => self.pal = Pal::night(),
@@ -871,23 +1054,21 @@ impl App {
             "quit" | "q" => self.quit = true,
             _ => {
                 let more = provider::installed_presets().join("|");
-                let help = format!("/new [claude|codex|gemini|opencode|{more}] [wt] [bili] [model]   /model <name>   \
-                            /handoff <agent> [note]   /bili on|off   /diff   /commit <msg>   /push   /pr   \
-                            /rename <title>   /close   /day   /night   /quit\n\
-                            tab / shift-tab: next lane · enter send · alt-enter newline · ctrl-c stop · \
-                            ctrl-d diff · ctrl-g answer a deferred signal · pgup/pgdn scroll");
+                let help = format!("/new [claude|codex|agy|opencode|{more}] [wt] [bili] [model]   /model [n|name]   \
+                            /handoff <agent> [note]   /image <path>   /split   /copy   /bili on|off   /diff   \
+                            /commit <msg>   /push   /pr   /rename <title>   /close   /day   /night   /quit\n\
+                            tab next room · enter send · alt-enter newline · ctrl-c stop · ctrl-y copy reply · \
+                            ctrl-\\ split · ctrl-o other pane · ctrl-d diff · ctrl-g answer a deferred request · pgup/pgdn dig");
                 match self.threads.get_mut(self.focus) {
                     Some(t) => t.push(Block::Notice(help)),
-                    None => self.say("/new claude · /new codex · /new gemini · /new opencode"),
+                    None => self.say("/new claude · /new codex · /new agy · /new opencode"),
                 }
             }
         }
         // Invalidate every cached render after a palette switch.
         if cmd == "night" || cmd == "day" {
             for t in &mut self.threads {
-                for v in t.vers.iter_mut() {
-                    *v += 1;
-                }
+                t.invalidate();
             }
         }
     }
@@ -932,10 +1113,59 @@ fn transcript(t: &Thread, max: usize) -> String {
     s
 }
 
-/// Extra ACP agents from ~/.config/tama/agents.json: {"name": ["cmd", "arg"]}.
+/// Image paths in pasted or typed text. Terminals paste dragged files quoted
+/// ('…' or "…") or with backslash-escaped spaces; every token must be an
+/// existing image file, otherwise the text is treated as text.
+pub fn image_paths(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.trim().chars().peekable();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            let p = cur.strip_prefix("file://").unwrap_or(cur).to_string();
+            let p = if let Some(rest) = p.strip_prefix("~/") {
+                dirs::home_dir().map(|h| h.join(rest).to_string_lossy().into_owned()).unwrap_or(p)
+            } else {
+                p
+            };
+            out.push(p);
+            cur.clear();
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', None) => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ('\'' | '"', None) => quote = Some(c),
+            (q, Some(open)) if q == open => quote = None,
+            (c, None) if c.is_whitespace() => flush(&mut cur, &mut out),
+            (c, _) => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    let ok = |p: &String| {
+        let l = p.to_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| l.ends_with(e)) && std::path::Path::new(p).is_file()
+    };
+    if !out.is_empty() && out.iter().all(ok) {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// Extra ACP agents from ~/.config/hosh/agents.json (or the old tama path):
+/// {"name": ["cmd", "arg"]}.
 fn load_agents() -> HashMap<String, Vec<String>> {
-    dirs::config_dir()
-        .map(|d| d.join("tama").join("agents.json"))
+    let base = dirs::config_dir();
+    base.as_ref()
+        .map(|d| d.join("hosh").join("agents.json"))
+        .filter(|p| p.exists())
+        .or_else(|| base.map(|d| d.join("tama").join("agents.json")))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
@@ -954,5 +1184,18 @@ mod tests {
         assert_eq!(t.at(12, 0), 0.0);
         assert!(t.lit(12, 5));
         assert!(!t.lit(1000, 5));
+    }
+
+    #[test]
+    fn dragged_paths_unescape() {
+        let dir = std::env::temp_dir().join("hosh test dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a b.png");
+        std::fs::write(&f, b"x").unwrap();
+        let fs = f.to_string_lossy().to_string();
+        assert_eq!(image_paths(&fs.replace(' ', "\\ ")), vec![fs.clone()]);
+        assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
+        assert!(image_paths("hello world").is_empty());
+        assert!(image_paths(&format!("{fs} and text")).is_empty());
     }
 }

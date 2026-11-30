@@ -37,6 +37,10 @@ pub enum AgentEvent {
     TurnDone { usage: Option<String> },
     /// Rate-limit / quota line for the status bar.
     Quota(String),
+    /// Context window fill, when the agent reports it.
+    Context { used: u64, size: u64 },
+    /// Models the agent says it can switch to.
+    Models(Vec<String>),
     Notice(String),
     Error(String),
     Exited(String),
@@ -45,7 +49,8 @@ pub enum AgentEvent {
 /// What the UI asks a provider to do.
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    Prompt(String),
+    /// Text plus local image paths.
+    Prompt { text: String, images: Vec<String> },
     Interrupt,
     SetModel(String),
     Answer { token: Value, value: Value },

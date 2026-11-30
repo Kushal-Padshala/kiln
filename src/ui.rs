@@ -1,13 +1,20 @@
-//! Drawing. The screen is a view down from a crane cab: the street of agent
-//! lanes on top (each with a light trail of its recent activity, and a lamp
-//! that beats out a rhythm when it needs you), the focused thread up close
-//! below, and the composer at the bottom.
+//! Drawing. hosh is a housing-block courtyard seen from the roof at night.
+//!
+//! Every thread is a room, and a room's state is how much light its window
+//! throws: dark when idle, a low glow when it has news for you, steady
+//! tungsten while it digs (brighter the more it is doing), a hot blinking
+//! white when it needs you, an ember when it failed. The one question you open
+//! hosh to answer — who needs me? — is printed in big stacked words above the
+//! rooms. The transcript is dug in strata: each turn is a layer, numbered.
+//!
+//! ≥120 columns: the court (statement + rooms, low and off to the left) beside
+//! the transcript. Narrower: the rooms collapse into a one-row strip of lit
+//! windows and the transcript gets everything else.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block as WBlock, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -16,268 +23,616 @@ use crate::md;
 use crate::provider::one_line;
 use crate::theme::{mix, Pal};
 
-/// Drum patterns, 16 steps of STEP_MS (a two-second bar).
-const NEEDS: u16 = 0b1010_0000_1010_0000;
-const FAILED: u16 = 0b1111_0000_0000_0000;
-const DONE: u16 = 0b1000_0000_0000_0000;
-
-fn beat(pat: u16, step: u64) -> bool {
-    (pat >> (15 - (step % 16))) & 1 == 1
-}
+const COURT_W: u16 = 38;
+const WIDE: u16 = 120;
+const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let pal = app.pal.clone();
-    f.render_widget(WBlock::new().style(Style::new().bg(pal.ground).fg(pal.ink)), area);
+    {
+        let buf = f.buffer_mut();
+        buf.set_style(area, Style::new().bg(pal.ground).fg(pal.ink));
+    }
     if area.height < 8 || area.width < 30 {
-        f.render_widget(Paragraph::new("tama needs a bigger window"), area);
+        f.buffer_mut().set_string(area.x, area.y, "hosh needs a bigger window", Style::new().fg(pal.ink));
         return;
     }
+    app.panes.clear();
+    app.rooms.clear();
 
-    let street_rows = if app.threads.is_empty() { 0 } else { app.threads.len().min(8) as u16 };
-    let approval = approval_lines(app, area.width);
-    let (input_lines, cursor) = composer_lines(app, area.width.saturating_sub(4));
+    let wide = area.width >= WIDE;
+    let mut main = area;
+    if wide {
+        // The court grows with the window so the statement can be set larger.
+        let cw = (area.width / 4).clamp(COURT_W, 52);
+        let court = Rect::new(area.x, area.y, cw, area.height);
+        draw_court(f.buffer_mut(), court, app, &pal);
+        main = Rect::new(area.x + cw, area.y, area.width - cw, area.height);
+    } else if !app.threads.is_empty() {
+        draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
+        main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    }
+
+    // Bottom stack: approval, attachments, composer rule, composer, hints.
+    let approval = approval_lines(app, main.width.saturating_sub(2));
+    let (input_lines, cursor) = composer_lines(app, main.width.saturating_sub(6));
     let input_h = (input_lines.len() as u16).clamp(1, 6);
-
-    let mut y = area.y;
-    let header = Rect::new(area.x, y, area.width, 1);
+    let attach_h = u16::from(!app.attach.is_empty());
+    let appr_h = (approval.len() as u16).min(main.height / 2);
+    let bottom_h = appr_h + attach_h + 1 + input_h + 1;
+    let body_h = main.height.saturating_sub(bottom_h);
+    let body = Rect::new(main.x, main.y, main.width, body_h);
+    let mut y = main.y + body_h;
+    let appr = Rect::new(main.x + 1, y, main.width.saturating_sub(2), appr_h);
+    y += appr_h;
+    let attach = Rect::new(main.x, y, main.width, attach_h);
+    y += attach_h;
+    let rule = Rect::new(main.x, y, main.width, 1);
     y += 1;
-    let street = Rect::new(area.x, y, area.width, street_rows);
-    y += street_rows;
-    let rule = Rect::new(area.x, y, area.width, 1);
-    y += 1;
-    let bottom_h = approval.len() as u16 + 1 + input_h + 1;
-    let body_h = area.height.saturating_sub(y - area.y + bottom_h);
-    let body = Rect::new(area.x, y, area.width, body_h);
-    y += body_h;
-    let appr = Rect::new(area.x, y, area.width, approval.len() as u16);
-    y += appr.height;
-    let status = Rect::new(area.x, y, area.width, 1);
-    y += 1;
-    let input = Rect::new(area.x, y, area.width, input_h);
+    let input = Rect::new(main.x, y, main.width, input_h);
     y += input_h;
-    let hint = Rect::new(area.x, y, area.width, 1);
+    let hint = Rect::new(main.x, y, main.width, 1);
 
-    draw_header(f.buffer_mut(), header, app, &pal);
-    draw_street(f.buffer_mut(), street, app, &pal);
-    f.buffer_mut().set_string(rule.x, rule.y, "─".repeat(rule.width as usize), Style::new().fg(pal.haze));
-    app.body_h = body.height;
     match app.view {
-        View::Chat => draw_chat(f.buffer_mut(), body, app, &pal),
-        View::Diff { .. } => draw_diff(f.buffer_mut(), body, app, &pal),
+        View::Chat => draw_panes(f.buffer_mut(), body, app, &pal, wide),
+        View::Diff { .. } => {
+            app.body_h = body.height;
+            draw_diff(f.buffer_mut(), body, app, &pal)
+        }
     }
-    f.render_widget(Paragraph::new(approval), appr);
-    draw_status(f.buffer_mut(), status, app, &pal);
-
-    // Composer: show the tail when the text is taller than the box.
-    let skip = input_lines.len().saturating_sub(input_h as usize);
-    let shown: Vec<Line> = input_lines.into_iter().skip(skip).collect();
-    f.render_widget(Paragraph::new(shown), input);
-    let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
-    if !pending {
-        let (cx, cy) = cursor;
-        let cy = cy.saturating_sub(skip as u16);
-        f.set_cursor_position(Position::new(input.x + 2 + cx, input.y + cy.min(input_h - 1)));
+    {
+        let buf = f.buffer_mut();
+        for (k, l) in approval.iter().take(appr_h as usize).enumerate() {
+            buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
+        }
+        if attach_h > 0 {
+            draw_attach(buf, attach, app, &pal);
+        }
+        draw_rule(buf, rule, app, &pal);
+        let skip = input_lines.len().saturating_sub(input_h as usize);
+        for (k, l) in input_lines.iter().skip(skip).enumerate() {
+            buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
+        }
+        draw_hint(buf, hint, app, &pal);
+        let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
+        if !pending {
+            let (cx, cy) = cursor;
+            let cy = cy.saturating_sub(skip as u16);
+            f.set_cursor_position(Position::new(input.x + 4 + cx, input.y + cy.min(input_h - 1)));
+        }
     }
-    draw_hint(f.buffer_mut(), hint, app, &pal);
+    if !crate::theme::truecolor() {
+        downsample(f.buffer_mut(), area);
+    }
 }
 
-fn draw_header(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
-    buf.set_string(r.x + 1, r.y, "tama", Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
+/// Map 24-bit colours to the 256 palette for terminals without truecolor.
+fn downsample(buf: &mut Buffer, area: Rect) {
+    let map = |c: Color| match c {
+        Color::Rgb(r, g, b) => Color::Indexed(crate::theme::to_256(r, g, b)),
+        c => c,
+    };
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                let (fg, bg) = (map(cell.fg), map(cell.bg));
+                cell.set_fg(fg).set_bg(bg);
+            }
+        }
+    }
+}
+
+// ───────────────────────────── windows ─────────────────────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Light {
+    Dark,
+    Glow,
+    Lit(f32),
+    Hot(bool),
+    Ember,
+}
+
+fn light(t: &Thread, app: &App) -> Light {
+    if t.needs_you() {
+        Light::Hot((app.step() / 3) % 2 == 0)
+    } else if t.failed {
+        Light::Ember
+    } else if t.busy || t.starting {
+        let b = app.bucket();
+        let e: f32 = (0..4).map(|a| t.trail.at(b, a)).sum();
+        Light::Lit(((1.0 + e).ln() / 50f32.ln()).clamp(0.0, 1.0))
+    } else if t.unread {
+        Light::Glow
+    } else {
+        Light::Dark
+    }
+}
+
+/// Window colours: (background, text) for a light level.
+fn window(pal: &Pal, l: Light) -> (Color, Color) {
+    match l {
+        Light::Dark => (pal.wall, pal.dim),
+        Light::Glow => (pal.glow, pal.ink),
+        Light::Lit(e) => (mix(mix(pal.wall, pal.beacon, 0.72), pal.beacon, e), pal.on_light),
+        Light::Hot(true) => (pal.signal, pal.on_light),
+        Light::Hot(false) => (mix(pal.wall, pal.signal, 0.45), pal.on_light),
+        Light::Ember => (pal.ember, pal.signal_text()),
+    }
+}
+
+impl Pal {
+    fn signal_text(&self) -> Color {
+        mix(self.ink, self.signal, 0.5)
+    }
+}
+
+fn state_word(t: &Thread) -> String {
+    let secs = t.since.elapsed().as_secs();
+    let clock = clock(secs);
+    if t.needs_you() {
+        if t.approvals.len() > 1 {
+            format!("needs you ×{}", t.approvals.len())
+        } else {
+            "needs you".into()
+        }
+    } else if t.starting {
+        "waking".into()
+    } else if t.busy {
+        format!("digging {clock}")
+    } else if t.failed {
+        "failed".into()
+    } else if t.unread {
+        "news".into()
+    } else if t.tx.is_none() && t.blocks.is_empty() {
+        "empty".into()
+    } else {
+        format!("quiet {clock}")
+    }
+}
+
+fn clock(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+// ───────────────────────────── the court ─────────────────────────────
+
+/// Mashrabiya: a faint diamond lattice of turned beads behind the court.
+fn lattice(buf: &mut Buffer, r: Rect, pal: &Pal) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            let (a, b) = (x as i32 + 2 * y as i32, x as i32 - 2 * y as i32);
+            let ch = if a.rem_euclid(6) == 0 && b.rem_euclid(6) == 0 {
+                "◇"
+            } else if a.rem_euclid(6) == 0 || b.rem_euclid(6) == 0 {
+                "·"
+            } else {
+                " "
+            };
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.set_symbol(ch).set_fg(pal.lattice).set_bg(pal.ground);
+            }
+        }
+    }
+}
+
+fn draw_court(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    lattice(buf, Rect::new(r.x, r.y, r.width - 1, r.height), pal);
+    // Wordmark and place.
     let where_ = app
         .focused()
         .map(|t| t.meta.cwd.clone())
         .unwrap_or_else(|| app.cwd.clone())
         .to_string_lossy()
         .replace(&dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default(), "~");
-    let max = (r.width as usize).saturating_sub(40);
-    buf.set_string(r.x + 7, r.y, tail(&where_, max), Style::new().fg(pal.dim));
+    buf.set_string(r.x + 2, r.y + 1, " hosh ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
+    buf.set_string(r.x + 9, r.y + 1, format!(" {} ", tail(&where_, r.width as usize - 12)), Style::new().fg(pal.dim).bg(pal.ground));
 
-    let working = app.threads.iter().filter(|t| t.busy).count();
-    let needs = app.threads.iter().filter(|t| t.needs_you()).count();
-    let mut spans: Vec<Span> = Vec::new();
-    if needs > 0 {
-        spans.push(Span::styled(format!("{needs} need you"), Style::new().fg(pal.signal).add_modifier(Modifier::BOLD)));
-    }
-    if working > 0 {
-        if !spans.is_empty() {
-            spans.push(Span::styled("  ", Style::new()));
-        }
-        spans.push(Span::styled(format!("{working} working"), Style::new().fg(pal.dim)));
-    }
-    let w: usize = spans.iter().map(|s| s.content.width()).sum();
-    let x = r.right().saturating_sub(w as u16 + 1);
-    buf.set_line(x, r.y, &Line::from(spans), w as u16);
-}
-
-fn draw_street(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
-    if r.height == 0 {
-        return;
-    }
+    // Rooms, low: rows of two, three lines each, a lattice row between.
+    let inner = r.width - 3;
+    let room_w = (inner - 1) / 2;
     let n = app.threads.len();
-    let rows = r.height as usize;
-    let first = if app.focus >= rows { app.focus + 1 - rows } else { 0 };
-    let bucket = app.bucket();
-    let step = app.step();
-    for (row, i) in (first..n.min(first + rows)).enumerate() {
-        let t = &app.threads[i];
-        let y = r.y + row as u16;
-        let focused = i == app.focus;
-        let (bg, fg) = if focused { (pal.ink, pal.ground) } else { (pal.ground, pal.ink) };
-        let base = Style::new().bg(bg).fg(fg);
-        buf.set_string(r.x, y, " ".repeat(r.width as usize), base);
-
-        // Lamp.
-        let hue = pal.hue(&t.meta.kind);
-        let (glyph, color) = if t.needs_you() {
-            ("●", if beat(NEEDS, step) { pal.signal } else { mix(pal.signal, bg, 0.75) })
-        } else if t.failed {
-            ("●", if beat(FAILED, step) { pal.signal } else { mix(pal.signal, bg, 0.6) })
-        } else if t.unread {
-            ("●", if beat(DONE, step) { pal.beacon } else { mix(pal.beacon, bg, 0.45) })
-        } else if t.busy || t.starting {
-            ("●", hue)
-        } else {
-            ("○", mix(fg, bg, 0.55))
-        };
-        buf.set_string(r.x + 1, y, glyph, Style::new().bg(bg).fg(color));
-
-        // Columns adapt to width: title | agent·model | trail | state.
-        let wide = r.width >= 90;
-        let title_w = if wide { 26 } else { 18 };
-        let kind_w: u16 = if r.width >= 70 { 18 } else { 0 };
-        let state = state_text(t);
-        let state_w = 16u16;
-        let mut x = r.x + 3;
-        let title_style = if focused { base.add_modifier(Modifier::BOLD) } else { base };
-        buf.set_string(x, y, fit(&t.meta.title, title_w as usize - 1), title_style);
-        x += title_w;
-        if kind_w > 0 {
-            let model = t.meta.model.as_deref().unwrap_or("");
-            let mut k = t.meta.kind.name().to_string();
-            if !model.is_empty() {
-                k = format!("{k}·{model}");
+    let max_rows = ((r.height.saturating_sub(8)) / 4).max(1) as usize;
+    let rows_needed = n.div_ceil(2);
+    let rows = rows_needed.min(max_rows);
+    let focus_row = app.focus / 2;
+    let first_row = if focus_row >= rows { focus_row + 1 - rows } else { 0 };
+    let rooms_h = if rows == 0 { 0 } else { rows as u16 * 4 - 1 };
+    let rooms_top = r.bottom().saturating_sub(rooms_h + 1);
+    for row in 0..rows {
+        for col in 0..2 {
+            let i = (first_row + row) * 2 + col;
+            if i >= n {
+                break;
             }
-            if t.meta.bili {
-                k.push_str(" ⇣");
-            }
-            buf.set_string(x, y, fit(&k, kind_w as usize - 1), Style::new().bg(bg).fg(mix(hue, bg, 0.0)));
-            x += kind_w;
-        }
-        let trail_w = r.right().saturating_sub(x + state_w + 1);
-        draw_trail(buf, Rect::new(x, y, trail_w, 1), t, bucket, step, hue, (bg, fg), pal);
-        let sx = r.right().saturating_sub(state_w);
-        let sstyle = if t.needs_you() || t.failed {
-            Style::new().bg(bg).fg(if focused { pal.ground } else { pal.signal }).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().bg(bg).fg(mix(fg, bg, 0.3))
-        };
-        buf.set_string(sx, y, fit(&state, state_w as usize - 1), sstyle);
-    }
-}
-
-/// The light trail: each cell is one time bucket, newest on the right.
-/// Brightness is how much the agent did then; age fades it into the street.
-#[allow(clippy::too_many_arguments)]
-fn draw_trail(buf: &mut Buffer, r: Rect, t: &Thread, bucket: u64, step: u64, hue: Color, (bg, fg): (Color, Color), pal: &Pal) {
-    if r.width < 4 {
-        return;
-    }
-    // While busy the last cell is the moving head; history sits left of it.
-    let w = r.width as usize - usize::from(t.busy);
-    // Push the hue toward the row's text colour so it holds contrast on
-    // both the pale street and the dark spotlit lane.
-    let lit = mix(hue, fg, if fg == pal.ground { 0.4 } else { 0.15 });
-    let mut glow = 0.0f32;
-    for c in 0..w {
-        let age = w - 1 - c;
-        let e = t.trail.at(bucket, age);
-        let x = r.x + c as u16;
-        let level = ((1.0 + e).ln() / (1.0 + 200.0f32).ln()).clamp(0.0, 1.0);
-        // Afterglow: a burst keeps exposing the plate as it decays, so
-        // activity reads as a continuous streak of light, not dashes.
-        glow = level.max(glow * 0.9);
-        let fade = age as f32 / w as f32;
-        let (ch, color) = if glow < 0.05 {
-            // Lane markings drift with time like a road seen from above.
-            let abs = bucket as i64 - age as i64;
-            if abs.rem_euclid(6) == 0 {
-                ("·", mix(pal.haze, bg, 0.2))
-            } else {
-                (" ", bg)
-            }
-        } else {
-            let ch = if glow > 0.3 { "━" } else { "─" };
-            (ch, mix(lit, bg, ((1.0 - glow) * 0.7 + fade * 0.3).min(0.85)))
-        };
-        if let Some(cell) = buf.cell_mut((x, r.y)) {
-            cell.set_symbol(ch).set_fg(color).set_bg(bg);
+            let rr = Rect::new(r.x + 2 + col as u16 * (room_w + 1), rooms_top + row as u16 * 4, room_w, 3);
+            draw_room(buf, rr, app, i, pal);
+            app.rooms.push((rr, i));
         }
     }
-    if t.busy {
-        // The moving light at the head of the trail.
-        let head = if (step / 2) % 2 == 0 { "◆" } else { "◇" };
-        if let Some(cell) = buf.cell_mut((r.right() - 1, r.y)) {
-            cell.set_symbol(head).set_fg(lit).set_bg(bg);
+    if first_row > 0 {
+        buf.set_string(r.x + 2, rooms_top.saturating_sub(1), format!(" ↑ {} more rooms ", first_row * 2), Style::new().fg(pal.dim).bg(pal.ground));
+    }
+    let hidden_below = n.saturating_sub((first_row + rows) * 2);
+    if hidden_below > 0 {
+        buf.set_string(r.x + 2, r.bottom() - 1, format!(" ↓ {hidden_below} more "), Style::new().fg(pal.dim).bg(pal.ground));
+    }
+
+    // The statement: who needs you, in big stacked words, above the rooms.
+    let (words, small, color) = statement(app, pal);
+    let top = r.y + 3;
+    let bottom = rooms_top.saturating_sub(if rows > 0 { 2 } else { 0 });
+    let room = bottom.saturating_sub(top);
+    let maxw = inner as usize;
+    // Largest scale per word that fits, shrinking until the stack fits vertically.
+    let mut cap = 3u16;
+    let layout = loop {
+        // The last word is the answer: nothing above it may be bigger.
+        let last = words.last().map(|w| fit_scale(w, maxw, cap)).unwrap_or(1).max(1);
+        let scales: Vec<u16> = words.iter().map(|w| fit_scale(w, maxw, cap.min(last))).collect();
+        let h: u16 = scales.iter().map(|&s| glyph_h(s) + 1).sum::<u16>() + 2;
+        if h <= room || cap == 1 {
+            break if h <= room { Some((scales, h)) } else { None };
         }
-    }
-}
-
-fn state_text(t: &Thread) -> String {
-    let secs = t.since.elapsed().as_secs();
-    let clock = if secs < 60 { format!("{secs}s") } else if secs < 3600 { format!("{}m", secs / 60) } else { format!("{}h", secs / 3600) };
-    if t.needs_you() {
-        let extra = if t.approvals.len() > 1 { format!(" ×{}", t.approvals.len()) } else { String::new() };
-        format!("needs you{extra}")
-    } else if t.starting {
-        "starting".into()
-    } else if t.busy {
-        format!("working {clock}")
-    } else if t.failed {
-        "failed".into()
-    } else if t.unread {
-        "done · unread".into()
-    } else if t.tx.is_none() && t.blocks.is_empty() {
-        "new".into()
-    } else {
-        format!("idle {clock}")
-    }
-}
-
-fn draw_chat(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
-    if r.height == 0 {
-        return;
-    }
-    let focus = app.focus;
-    let installed = app.installed.clone();
-    let Some(t) = app.threads.get_mut(focus) else {
-        draw_empty(buf, r, pal, &installed);
-        return;
+        cap -= 1;
     };
-    let margin = 2u16;
-    let width = r.width.saturating_sub(margin * 2).max(10);
+    if let Some((scales, h)) = layout {
+        let mut y = bottom - h;
+        // A clearing in the lattice so the words stand alone.
+        let clear = Style::new().bg(pal.ground);
+        for cy in y.saturating_sub(1)..(y + h).min(bottom + 1) {
+            buf.set_string(r.x, cy, " ".repeat(inner as usize + 2), clear);
+        }
+        for (k, (w, s)) in words.iter().zip(&scales).enumerate() {
+            if *s == 0 {
+                continue;
+            }
+            let st = Style::new().fg(if k + 1 == words.len() { color } else { pal.ink }).bg(pal.ground);
+            big(buf, r.x + 2, y, w, *s, st);
+            y += glyph_h(*s) + 1;
+        }
+        buf.set_string(r.x + 2, y + 1, format!(" {} ", fit(&small, maxw - 2)), Style::new().fg(pal.dim).bg(pal.ground));
+    } else if room >= 2 {
+        let line = format!(" {} — {} ", words.join(" ").to_lowercase(), small);
+        buf.set_string(r.x + 2, bottom - 1, fit(&line, maxw), Style::new().fg(color).bg(pal.ground));
+    }
+}
+
+fn draw_room(buf: &mut Buffer, r: Rect, app: &App, i: usize, pal: &Pal) {
+    let t = &app.threads[i];
+    let (bg, fg) = window(pal, light(t, app));
+    let focused = i == app.focus;
+    let base = Style::new().bg(bg).fg(fg);
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.x, y, " ".repeat(r.width as usize), base);
+    }
+    let w = r.width as usize;
+    let hue = pal.hue(&t.meta.kind);
+    // The shutter: a strip of the agent's paint on the room's left edge.
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.x, y, if focused { "█" } else { "▌" }, Style::new().fg(if focused { pal.ink } else { hue }).bg(bg));
+    }
+    let name = t.meta.kind.name();
+    buf.set_string(r.x + 2, r.y, fit(name, w - 3), base.add_modifier(Modifier::BOLD));
+    let title_style = if focused { base.add_modifier(Modifier::BOLD) } else { base };
+    buf.set_string(r.x + 2, r.y + 1, fit(&t.meta.title, w - 3), title_style);
+    buf.set_string(r.x + 2, r.y + 2, fit(&state_word(t), w - 3), base.add_modifier(Modifier::DIM));
+    if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
+        let s = format!("{}%", used * 100 / size);
+        let x = r.right().saturating_sub(s.width() as u16 + 1);
+        buf.set_string(x, r.y, s, base);
+    }
+}
+
+/// What the big stacked words say, the small exact line under them, and the
+/// colour of the last word (the light that answers the question).
+fn statement(app: &App, pal: &Pal) -> (Vec<String>, String, Color) {
+    let up = |t: &Thread| t.meta.kind.name().to_uppercase();
+    if app.threads.is_empty() {
+        return (vec!["NOBODY".into(), "HOME".into()], "type to wake an agent".into(), pal.dim);
+    }
+    if let Some(t) = app.threads.iter().find(|t| t.needs_you()) {
+        let req = t.approvals.front().map(|r| r.title.clone()).unwrap_or_default();
+        let where_ = if app.focused().is_some_and(|f| std::ptr::eq(f, t)) { "y / a / n" } else { "tab" };
+        return (vec![up(t), "NEEDS".into(), "YOU".into()], format!("{where_} · {req}"), pal.signal);
+    }
+    if let Some(t) = app.threads.iter().find(|t| t.failed) {
+        return (vec![up(t), "FELL".into()], fit(&t.meta.title, 40), pal.ember);
+    }
+    let busy: Vec<&Thread> = app.threads.iter().filter(|t| t.busy || t.starting).collect();
+    if busy.len() > 1 {
+        let names: Vec<&str> = busy.iter().map(|t| t.meta.kind.name()).collect();
+        return (vec![format!("{} ROOMS", busy.len()), "DIGGING".into()], names.join(" · "), pal.beacon);
+    }
+    if let Some(t) = busy.first() {
+        let secs = t.since.elapsed().as_secs();
+        return (vec![up(t), "IS".into(), "DIGGING".into()], format!("{} · {}", t.meta.title, clock(secs)), pal.beacon);
+    }
+    if let Some(t) = app.threads.iter().find(|t| t.unread) {
+        return (vec![up(t), "IS".into(), "DONE".into()], t.meta.title.clone(), mix(pal.glow, pal.ink, 0.4));
+    }
+    (vec!["ALL".into(), "QUIET".into()], match app.threads.len() { 1 => "one room · /new for another".to_string(), n => format!("{n} rooms · tab to walk") }, pal.dim)
+}
+
+/// One-row strip of windows for narrow terminals.
+fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let n = app.threads.len();
+    let widths: Vec<u16> = app
+        .threads
+        .iter()
+        .map(|t| (t.meta.title.width().min(16) + t.meta.kind.name().width().min(8) + 4) as u16)
+        .collect();
+    // Start far enough left that the focused window is on screen.
+    let mut first = 0;
+    loop {
+        let used: u16 = widths[first..=app.focus.min(n - 1)].iter().map(|w| w + 1).sum();
+        if used <= r.width || first >= app.focus {
+            break;
+        }
+        first += 1;
+    }
+    let mut x = r.x;
+    if first > 0 {
+        buf.set_string(x, r.y, "‹", Style::new().fg(pal.dim));
+        x += 1;
+    }
+    for i in first..n {
+        let w = widths[i];
+        if x + w > r.right() {
+            buf.set_string(r.right() - 1, r.y, "›", Style::new().fg(pal.dim));
+            break;
+        }
+        let t = &app.threads[i];
+        let (bg, fg) = window(pal, light(t, app));
+        let focused = i == app.focus;
+        let base = Style::new().bg(bg).fg(fg);
+        buf.set_string(x, r.y, " ".repeat(w as usize), base);
+        buf.set_string(x, r.y, if focused { "█" } else { "▌" }, Style::new().fg(if focused { pal.ink } else { pal.hue(&t.meta.kind) }).bg(bg));
+        let label = format!("{} {}", fit(t.meta.kind.name(), 8), fit(&t.meta.title, 16));
+        let st = if focused { base.add_modifier(Modifier::BOLD) } else { base };
+        buf.set_string(x + 2, r.y, label, st);
+        let rr = Rect::new(x, r.y, w, 1);
+        app.rooms.push((rr, i));
+        x += w + 1;
+    }
+}
+
+// ───────────────────────────── big type ─────────────────────────────
+
+/// 3×5 pixel font, one row of bits per line, left bit first.
+fn glyph(c: char) -> [u8; 5] {
+    match c.to_ascii_uppercase() {
+        'A' => [2, 5, 7, 5, 5],
+        'B' => [6, 5, 6, 5, 6],
+        'C' => [3, 4, 4, 4, 3],
+        'D' => [6, 5, 5, 5, 6],
+        'E' => [7, 4, 6, 4, 7],
+        'F' => [7, 4, 6, 4, 4],
+        'G' => [3, 4, 5, 5, 3],
+        'H' => [5, 5, 7, 5, 5],
+        'I' => [7, 2, 2, 2, 7],
+        'J' => [1, 1, 1, 5, 2],
+        'K' => [5, 5, 6, 5, 5],
+        'L' => [4, 4, 4, 4, 7],
+        'M' => [5, 7, 7, 5, 5],
+        'N' => [6, 5, 5, 5, 5],
+        'O' => [2, 5, 5, 5, 2],
+        'P' => [6, 5, 6, 4, 4],
+        'Q' => [2, 5, 5, 6, 3],
+        'R' => [6, 5, 6, 5, 5],
+        'S' => [3, 4, 2, 1, 6],
+        'T' => [7, 2, 2, 2, 2],
+        'U' => [5, 5, 5, 5, 7],
+        'V' => [5, 5, 5, 5, 2],
+        'W' => [5, 5, 7, 7, 5],
+        'X' => [5, 5, 2, 5, 5],
+        'Y' => [5, 5, 2, 2, 2],
+        'Z' => [7, 1, 2, 4, 7],
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [6, 1, 2, 4, 7],
+        '3' => [6, 1, 2, 1, 6],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 6, 1, 6],
+        '6' => [3, 4, 7, 5, 7],
+        '7' => [7, 1, 2, 2, 2],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 6],
+        '-' => [0, 0, 7, 0, 0],
+        '.' => [0, 0, 0, 0, 2],
+        '!' => [2, 2, 2, 0, 2],
+        '?' => [6, 1, 2, 0, 2],
+        _ => [0, 0, 0, 0, 0],
+    }
+}
+
+fn glyph_h(scale: u16) -> u16 {
+    (5 * scale).div_ceil(2)
+}
+
+fn big_w(word: &str, scale: u16) -> usize {
+    let n = word.chars().count();
+    if n == 0 {
+        0
+    } else {
+        n * 4 * scale as usize - scale as usize
+    }
+}
+
+fn fit_scale(word: &str, maxw: usize, cap: u16) -> u16 {
+    (1..=cap).rev().find(|&s| big_w(word, s) <= maxw).unwrap_or(0)
+}
+
+/// Draw `word` in half-block pixels: each pixel is `scale` cells wide and
+/// `scale` half-cells tall.
+fn big(buf: &mut Buffer, x: u16, y: u16, word: &str, scale: u16, st: Style) {
+    let s = scale as usize;
+    let px_h = 5 * s;
+    let chars: Vec<[u8; 5]> = word.chars().map(glyph).collect();
+    let on = |gx: usize, py: usize| -> bool {
+        let ci = gx / (4 * s);
+        let col = (gx % (4 * s)) / s;
+        if ci >= chars.len() || col >= 3 || py >= px_h {
+            return false;
+        }
+        (chars[ci][py / s] >> (2 - col)) & 1 == 1
+    };
+    let w = big_w(word, scale);
+    for row in 0..glyph_h(scale) as usize {
+        for gx in 0..w {
+            let (t, b) = (on(gx, row * 2), on(gx, row * 2 + 1));
+            let ch = match (t, b) {
+                (true, true) => "█",
+                (true, false) => "▀",
+                (false, true) => "▄",
+                _ => " ",
+            };
+            if let Some(c) = buf.cell_mut((x + gx as u16, y + row as u16)) {
+                c.set_symbol(ch).set_style(st);
+            }
+        }
+    }
+}
+
+// ───────────────────────────── transcript ─────────────────────────────
+
+fn draw_panes(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, wide: bool) {
+    if r.height < 2 {
+        return;
+    }
+    if app.threads.is_empty() {
+        draw_empty(buf, r, pal, &app.installed, wide);
+        return;
+    }
+    let other = app.split.and_then(|id| app.threads.iter().position(|t| t.meta.id == id)).filter(|&i| i != app.focus);
+    match other {
+        None => {
+            app.body_h = r.height.saturating_sub(1);
+            draw_pane(buf, r, app, app.focus, false, pal);
+            app.panes.push((r, app.focus));
+        }
+        Some(o) => {
+            // Side by side when there is room for two readable columns.
+            let (a, b) = if r.width >= 110 {
+                let lw = r.width / 2;
+                (Rect::new(r.x, r.y, lw, r.height), Rect::new(r.x + lw + 1, r.y, r.width - lw - 1, r.height))
+            } else {
+                let th = r.height / 2;
+                (Rect::new(r.x, r.y, r.width, th), Rect::new(r.x, r.y + th, r.width, r.height - th))
+            };
+            if r.width >= 110 {
+                for y in r.top()..r.bottom() {
+                    buf.set_string(r.x + r.width / 2, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
+                }
+            }
+            app.body_h = a.height.saturating_sub(1);
+            draw_pane(buf, a, app, app.focus, true, pal);
+            draw_pane(buf, b, app, o, false, pal);
+            app.panes.push((a, app.focus));
+            app.panes.push((b, o));
+        }
+    }
+}
+
+/// One thread: a header band, then the transcript in strata.
+fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, pal: &Pal) {
+    let split = app.split.is_some();
+    let step = app.step();
+    let header = Rect::new(r.x, r.y, r.width, 1);
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let in_focus = i == app.focus;
+    let lightv = light(&app.threads[i], app);
+    let t = &mut app.threads[i];
     let hue = pal.hue(&t.meta.kind);
 
-    // Heights of all blocks (cached renders), with spacing rules.
+    // Header band.
+    let band = if split && active { mix(pal.wall, pal.beacon, 0.22) } else { pal.wall };
+    let hs = Style::new().bg(band).fg(pal.ink);
+    buf.set_string(header.x, header.y, " ".repeat(header.width as usize), hs);
+    let (wbg, _) = window(pal, lightv);
+    buf.set_string(header.x, header.y, "▌", Style::new().fg(hue).bg(band));
+    buf.set_string(header.x + 1, header.y, " ", Style::new().bg(wbg));
+    let mut x = header.x + 3;
+    let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
+    let title = fit(&t.meta.title, (r.width as usize / 2).max(10));
+    buf.set_string(x, header.y, &title, title_st);
+    x += title.width() as u16 + 2;
+    let mut meta = vec![t.meta.kind.name().to_string()];
+    if let Some(m) = &t.meta.model {
+        meta.push(m.clone());
+    }
+    if let Some(b) = &t.meta.branch {
+        meta.push(format!("⑂ {b}"));
+    }
+    if t.meta.bili {
+        meta.push("bili".into());
+    }
+    let mut right: Vec<Span> = Vec::new();
+    if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
+        let pct = (used * 100 / size).min(100);
+        let cells = 8usize;
+        let fill = ((pct as usize * cells) + 50) / 100;
+        right.push(Span::styled("ctx ", hs.fg(pal.dim)));
+        right.push(Span::styled("━".repeat(fill), hs.fg(if pct > 85 { pal.ember } else { pal.ink })));
+        right.push(Span::styled("━".repeat(cells - fill), hs.fg(pal.haze)));
+        right.push(Span::styled(format!(" {pct}% "), hs.fg(pal.dim)));
+    }
+    if let Some(u) = t.usage.as_ref().or(t.quota.as_ref()) {
+        right.push(Span::styled(format!(" {u} "), hs.fg(pal.dim)));
+    }
+    let rw: usize = right.iter().map(|s| s.content.width()).sum();
+    let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
+    buf.set_string(x, header.y, fit(&meta.join(" · "), room), hs.fg(mix(hue, pal.ink, 0.25)));
+    if rw > 0 && rw + 20 < r.width as usize {
+        buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
+    }
+
+    // Body.
+    if body.height == 0 {
+        return;
+    }
+    let margin = 2u16;
+    let width = body.width.saturating_sub(margin * 2).max(10);
     let n = t.blocks.len();
     let mut heights = Vec::with_capacity(n);
-    for i in 0..n {
-        let gap = gap_before(&t.blocks, i);
-        let h = t.lines(i, width, |b| render_block(b, width, pal, hue)).len() + gap;
+    let mut turns = Vec::with_capacity(n);
+    let mut turn = 0usize;
+    for k in 0..n {
+        if matches!(t.blocks[k], Block::User(_)) {
+            turn += 1;
+        }
+        let gap = gap_before(&t.blocks, k);
+        let tn = turn;
+        let h = t.lines(k, width, |b| render_block(b, width, pal, hue, tn)).len() + gap;
         heights.push(h);
+        turns.push(turn);
     }
-    let total: usize = heights.iter().sum();
-    let view = r.height as usize;
+    let total_turns = turn;
+    // The live dig line under the last block while the agent works.
+    let live = t.busy || t.starting;
+    let total: usize = heights.iter().sum::<usize>() + if live { 2 } else { 0 };
+    let view = body.height as usize;
     let max_scroll = total.saturating_sub(view);
     t.scroll = t.scroll.min(max_scroll);
-    let end = total - t.scroll; // exclusive line index at the bottom of the view
+    t.shown = t.shown.min(max_scroll as f32);
+    let scroll = t.shown.round() as usize;
+    let end = total - scroll;
     let start = end.saturating_sub(view);
 
-    // Walk blocks, drawing only those that intersect [start, end).
     let mut line_no = 0usize;
-    let mut y = r.y + if total < view { (view - total) as u16 } else { 0 };
-    for i in 0..n {
-        let h = heights[i];
+    let mut y = body.y + if total < view { (view - total) as u16 } else { 0 };
+    let mut top_turn = 0usize;
+    for k in 0..n {
+        let h = heights[k];
         if line_no + h <= start {
             line_no += h;
             continue;
@@ -285,24 +640,46 @@ fn draw_chat(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         if line_no >= end {
             break;
         }
-        let gap = gap_before(&t.blocks, i);
-        let lines = t.lines(i, width, |b| render_block(b, width, pal, hue));
-        for k in 0..h {
-            let ln = line_no + k;
+        if top_turn == 0 {
+            top_turn = turns[k].max(1);
+        }
+        let gap = gap_before(&t.blocks, k);
+        let tn = turns[k];
+        let lines = t.lines(k, width, |b| render_block(b, width, pal, hue, tn));
+        for j in 0..h {
+            let ln = line_no + j;
             if ln < start || ln >= end {
                 continue;
             }
-            if k >= gap {
-                buf.set_line(r.x + margin, y, &lines[k - gap], width);
+            if j >= gap {
+                buf.set_line(body.x + margin, y, &lines[j - gap], width);
             }
             y += 1;
         }
         line_no += h;
     }
-    if t.scroll > 0 {
-        let s = format!(" ↓ {} more · esc ", t.scroll);
-        let x = r.right().saturating_sub(s.width() as u16 + 1);
-        buf.set_string(x, r.bottom() - 1, s, Style::new().fg(pal.ground).bg(pal.dim));
+    if live && end > line_no + 1 {
+        let secs = t.since.elapsed().as_secs();
+        let word = if t.starting { format!("waking {}", t.meta.kind.name()) } else { format!("digging {}", clock(secs)) };
+        let ly = y + 1;
+        if ly < body.bottom() {
+            buf.set_string(body.x + margin, ly, SPIN[(step % 8) as usize], Style::new().fg(pal.beacon));
+            buf.set_string(body.x + margin + 2, ly, word, Style::new().fg(pal.dim));
+            if !t.queue.is_empty() {
+                let q = format!("· {} queued", t.queue.len());
+                buf.set_string(body.x + margin + 20, ly, q, Style::new().fg(pal.dim));
+            }
+        }
+    }
+    if scroll > 0 {
+        let s = format!(" ↓ {scroll} lines newer · esc ");
+        let x = body.right().saturating_sub(s.width() as u16 + 1);
+        buf.set_string(x, body.bottom() - 1, s, Style::new().fg(pal.ground).bg(pal.dim));
+        if total_turns > 0 {
+            let s = format!(" layer {top_turn} of {total_turns} ");
+            let x = body.right().saturating_sub(s.width() as u16 + 1);
+            buf.set_string(x, body.y, s, Style::new().fg(pal.ink).bg(pal.haze));
+        }
     }
 }
 
@@ -311,59 +688,68 @@ fn gap_before(blocks: &[Block], i: usize) -> usize {
         return 0;
     }
     let tool = |b: &Block| matches!(b, Block::Tool { .. } | Block::Thinking(_) | Block::Notice(_));
-    if tool(&blocks[i]) && tool(&blocks[i - 1]) {
-        0
-    } else {
-        1
+    match (&blocks[i - 1], &blocks[i]) {
+        (Block::User(_), Block::Image(_)) | (Block::Image(_), Block::Image(_)) => 0,
+        (a, b) if tool(a) && tool(b) => 0,
+        _ => 1,
     }
 }
 
-fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color) -> Vec<Line<'static>> {
+fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, turn: usize) -> Vec<Line<'static>> {
     let w = width as usize;
     match b {
         Block::User(text) => {
-            let band = mix(pal.ground, hue, 0.10);
-            let st = Style::new().fg(pal.ink).bg(band);
             let mut out = Vec::new();
+            // A stratum line: each turn is a layer, numbered.
+            let label = format!(" {turn:02} ");
+            out.push(Line::from(vec![
+                Span::styled("──", Style::new().fg(pal.haze)),
+                Span::styled(label.clone(), Style::new().fg(pal.dim)),
+                Span::styled("─".repeat(w.saturating_sub(label.width() + 2)), Style::new().fg(pal.haze)),
+            ]));
+            let st = Style::new().fg(pal.ink).add_modifier(Modifier::BOLD);
+            let mut body: Vec<Line<'static>> = Vec::new();
             for para in text.split('\n') {
                 let spans = vec![Span::styled(para.to_string(), st)];
-                out.extend(md::wrap(
+                body.extend(md::wrap(
                     &spans,
                     w.saturating_sub(1),
-                    Span::styled(if out.is_empty() { "› " } else { "  " }, Style::new().fg(hue).bg(band).add_modifier(Modifier::BOLD)),
-                    Span::styled("  ", st),
+                    Span::styled(if body.is_empty() { "› " } else { "  " }, Style::new().fg(hue).add_modifier(Modifier::BOLD)),
+                    Span::raw("  "),
                 ));
             }
-            // Pad to a full-width band.
-            for l in out.iter_mut() {
-                let lw: usize = l.spans.iter().map(|s| s.content.width()).sum();
-                if lw < w {
-                    l.spans.push(Span::styled(" ".repeat(w - lw), st));
-                }
-            }
+            out.extend(body);
             out
+        }
+        Block::Image(path) => {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            vec![Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" ▣ ", Style::new().fg(pal.on_light).bg(hue)),
+                Span::styled(format!(" {name} "), Style::new().fg(pal.ink)),
+                Span::styled(fit(path, w.saturating_sub(name.width() + 8)), Style::new().fg(pal.dim)),
+            ])]
         }
         Block::Assistant(text) => md::render(text, w, pal),
         Block::Thinking(text) => {
             let flat = one_line(text, 100_000);
             let room = w.saturating_sub(12);
-            let shown = tail(&flat, room);
             vec![Line::from(vec![
                 Span::styled("∴ thinking ", Style::new().fg(pal.dim)),
-                Span::styled(shown, Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC)),
+                Span::styled(tail(&flat, room), Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC)),
             ])]
         }
         Block::Tool { title, detail, state, output, .. } => {
             let (g, c) = match state {
                 ToolState::Running => ("◌", pal.beacon),
                 ToolState::Ok => ("✓", pal.ok),
-                ToolState::Failed => ("✕", pal.signal),
+                ToolState::Failed => ("✕", pal.ember),
             };
             let head = format!("{title}  ");
             let room = w.saturating_sub(head.width() + 3);
             let mut out = vec![Line::from(vec![
                 Span::styled(format!("{g} "), Style::new().fg(c)),
-                Span::styled(head, Style::new().fg(pal.ink).add_modifier(Modifier::BOLD)),
+                Span::styled(head, Style::new().fg(pal.ink)),
                 Span::styled(fit(detail, room), Style::new().fg(pal.dim)),
             ])];
             let keep = match state {
@@ -374,7 +760,7 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color) -> Vec<Line<'stati
             let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
             for l in &lines[lines.len().saturating_sub(keep)..] {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::new().fg(pal.haze)),
+                    Span::styled("  ┊ ", Style::new().fg(pal.haze)),
                     Span::styled(fit(l, w.saturating_sub(4)), Style::new().fg(pal.dim)),
                 ]));
             }
@@ -382,21 +768,33 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color) -> Vec<Line<'stati
         }
         Block::Notice(text) => {
             let spans = vec![Span::styled(text.clone(), Style::new().fg(pal.dim))];
-            md::wrap(&spans, w, Span::styled("— ", Style::new().fg(pal.haze)), Span::raw("  "))
+            md::wrap(&spans, w, Span::styled("· ", Style::new().fg(pal.haze)), Span::raw("  "))
         }
         Block::Error(text) => {
-            let spans = vec![Span::styled(text.clone(), Style::new().fg(pal.signal))];
-            md::wrap(&spans, w, Span::styled("✕ ", Style::new().fg(pal.signal).add_modifier(Modifier::BOLD)), Span::raw("  "))
+            let spans = vec![Span::styled(text.clone(), Style::new().fg(pal.ember))];
+            md::wrap(&spans, w, Span::styled("✕ ", Style::new().fg(pal.ember).add_modifier(Modifier::BOLD)), Span::raw("  "))
         }
     }
 }
 
-fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]) {
+fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)], wide: bool) {
     let x = r.x + 3;
-    let mut y = r.y + r.height / 4;
-    let big = Style::new().fg(pal.ink).add_modifier(Modifier::BOLD);
-    buf.set_string(x, y, "nobody on the street yet.", big);
-    y += 2;
+    let mut y = r.y + 1;
+    if !wide && r.height >= 16 {
+        let st = Style::new().fg(pal.ink);
+        for w in ["NOBODY", "HOME"] {
+            let s = fit_scale(w, r.width as usize - 6, 2);
+            if s > 0 {
+                big(buf, x, y, w, s, st);
+                y += glyph_h(s) + 1;
+            }
+        }
+        y += 1;
+    } else {
+        y = r.y + r.height / 5;
+        buf.set_string(x, y, "Every room is dark.", Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
+        y += 2;
+    }
     let mut cx = x;
     for (name, ok) in installed {
         let cmd = format!("/new {name}");
@@ -406,19 +804,22 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
             y += 3;
         }
         if y + 1 >= r.bottom() {
-            break;
+            return;
         }
-        buf.set_string(cx, y, &cmd, Style::new().fg(pal.ink));
-        let (mark, c) = if *ok { ("installed", pal.ok) } else { ("not installed", pal.dim) };
-        buf.set_string(cx, y + 1, fit(mark, col as usize - 2), Style::new().fg(c));
+        let (bg, fg) = if *ok { (pal.beacon, pal.on_light) } else { (pal.wall, pal.dim) };
+        buf.set_string(cx, y, format!(" {cmd} "), Style::new().fg(fg).bg(bg));
+        buf.set_string(cx, y + 1, if *ok { " ready" } else { " not installed" }, Style::new().fg(pal.dim));
         cx += col;
     }
     y += 3;
     for l in [
-        "add  wt  for its own git worktree, bili to route through billion-context compression,",
-        "or a model name:  /new codex wt gpt-5.2   ·   /new claude opus",
-        "or just type — the first installed agent picks it up.",
+        "wt  gives it its own git worktree · bili routes it through billion-context",
+        "a model name picks the model:  /new codex wt gpt-5.5  ·  /new agy flash",
+        "or just start typing — the first ready agent takes it.",
     ] {
+        if y >= r.bottom() {
+            break;
+        }
         buf.set_string(x, y, fit(l, r.width.saturating_sub(4) as usize), Style::new().fg(pal.dim));
         y += 1;
     }
@@ -426,54 +827,94 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
 
 fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let View::Diff { text, scroll, cache, .. } = &mut app.view else { return };
-    let w = r.width.saturating_sub(4);
+    if r.height == 0 {
+        return;
+    }
+    let hs = Style::new().bg(pal.wall).fg(pal.ink);
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
+    let files = text.lines().filter(|l| l.starts_with("diff --git")).count();
+    let adds = text.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count();
+    let dels = text.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count();
+    buf.set_string(r.x + 2, r.y, "changes", hs.add_modifier(Modifier::BOLD));
+    buf.set_string(r.x + 11, r.y, format!("{files} files"), hs.fg(pal.dim));
+    buf.set_string(r.x + 22, r.y, format!("+{adds}"), hs.fg(pal.ok));
+    buf.set_string(r.x + 29, r.y, format!("−{dels}"), hs.fg(pal.ember));
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let w = body.width.saturating_sub(4);
     if cache.as_ref().is_none_or(|(cw, _)| *cw != w) {
-        let lines = text
-            .lines()
-            .map(|l| {
-                let style = if l.starts_with("+++") || l.starts_with("---") || l.starts_with("diff ") {
-                    Style::new().fg(pal.ink).add_modifier(Modifier::BOLD)
-                } else if l.starts_with('+') {
-                    Style::new().fg(pal.ok).bg(mix(pal.ground, pal.ok, 0.08))
-                } else if l.starts_with('-') {
-                    Style::new().fg(pal.signal).bg(mix(pal.ground, pal.signal, 0.07))
-                } else if l.starts_with("@@") {
-                    Style::new().fg(pal.code_fg)
-                } else {
-                    Style::new().fg(pal.dim)
-                };
-                let s = fit(&l.replace('\t', "    "), w as usize);
-                let pad = (w as usize).saturating_sub(s.width());
-                Line::from(Span::styled(format!("{s}{}", " ".repeat(pad)), style))
-            })
-            .collect();
+        let mut lang = String::new();
+        let mut lines = Vec::new();
+        for l in text.lines() {
+            let l = l.replace('\t', "    ");
+            if let Some(p) = l.strip_prefix("+++ ") {
+                lang = crate::hl::lang_of(p.trim_start_matches("b/")).to_string();
+            }
+            let s = fit(&l, w as usize);
+            let pad = (w as usize).saturating_sub(s.width());
+            let line = if l.starts_with("diff ") {
+                let path = l.rsplit(" b/").next().unwrap_or(&l).to_string();
+                Line::from(vec![
+                    Span::styled(" ▍", Style::new().fg(pal.beacon)),
+                    Span::styled(fit(&path, w as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD)),
+                ])
+            } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with("index ") {
+                Line::styled(s, Style::new().fg(pal.haze))
+            } else if l.starts_with("@@") {
+                Line::styled(s, Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC))
+            } else if let Some(rest) = l.strip_prefix('+') {
+                let bg = mix(pal.ground, pal.ok, 0.12);
+                let base = Style::new().bg(bg).fg(pal.ink);
+                let mut sp = vec![Span::styled("+", base.fg(pal.ok))];
+                sp.extend(crate::hl::line(&fit(rest, w as usize - 1), &lang, &pal.syn, base));
+                sp.push(Span::styled(" ".repeat(pad), base));
+                Line::from(sp)
+            } else if let Some(rest) = l.strip_prefix('-') {
+                let bg = mix(pal.ground, pal.ember, 0.12);
+                let base = Style::new().bg(bg).fg(pal.ink);
+                let mut sp = vec![Span::styled("−", base.fg(pal.ember))];
+                sp.extend(crate::hl::line(&fit(rest, w as usize - 1), &lang, &pal.syn, base));
+                sp.push(Span::styled(" ".repeat(pad), base));
+                Line::from(sp)
+            } else {
+                let base = Style::new().fg(pal.dim);
+                let rest = l.strip_prefix(' ').unwrap_or(&l);
+                let mut sp = vec![Span::raw(" ")];
+                sp.extend(crate::hl::line(&fit(rest, w as usize - 1), &lang, &pal.syn, base));
+                Line::from(sp)
+            };
+            lines.push(line);
+        }
         *cache = Some((w, lines));
     }
     let lines = &cache.as_ref().unwrap().1;
-    *scroll = (*scroll).min(lines.len().saturating_sub(r.height as usize));
-    for (k, l) in lines.iter().skip(*scroll).take(r.height as usize).enumerate() {
-        buf.set_line(r.x + 2, r.y + k as u16, l, w);
+    *scroll = (*scroll).min(lines.len().saturating_sub(body.height as usize));
+    for (k, l) in lines.iter().skip(*scroll).take(body.height as usize).enumerate() {
+        buf.set_line(body.x + 2, body.y + k as u16, l, w);
     }
 }
+
+// ───────────────────────────── bottom ─────────────────────────────
 
 fn approval_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let pal = &app.pal;
     let Some(t) = app.focused() else { return vec![] };
     let Some(req) = t.approvals.front() else { return vec![] };
     let w = width as usize;
+    let on = Style::new().fg(pal.on_light).bg(pal.signal);
     if app.deferred {
         return vec![Line::from(vec![
-            Span::styled(" ● ", Style::new().fg(pal.signal)),
-            Span::styled(fit(&req.title, w.saturating_sub(26)), Style::new().fg(pal.signal)),
-            Span::styled("  ctrl-g to answer", Style::new().fg(pal.dim)),
+            Span::styled(" needs you ", on.add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {} ", fit(&req.title, w.saturating_sub(32))), Style::new().fg(pal.ink)),
+            Span::styled(" ctrl-g to answer", Style::new().fg(pal.dim)),
         ])];
     }
-    let band = mix(pal.ground, pal.signal, 0.07);
-    let head = format!("━━ {} ", req.title);
+    let head = format!(" {} needs you · {} ", t.meta.kind.name(), req.title);
+    let head = fit(&head, w);
     let mut out = vec![Line::from(vec![
-        Span::styled(head.clone(), Style::new().fg(pal.signal).add_modifier(Modifier::BOLD)),
-        Span::styled("━".repeat(w.saturating_sub(head.width())), Style::new().fg(pal.signal)),
+        Span::styled(head.clone(), on.add_modifier(Modifier::BOLD)),
+        Span::styled(" ".repeat(w.saturating_sub(head.width())), on),
     ])];
+    let band = mix(pal.ground, pal.signal, 0.07);
     let body = Style::new().fg(pal.ink).bg(band);
     let mut detail: Vec<Line<'static>> = Vec::new();
     for l in req.detail.lines() {
@@ -487,44 +928,45 @@ fn approval_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         out.push(l);
     }
     if more > 0 {
-        out.push(Line::styled(format!("  … {more} more lines"), Style::new().fg(pal.dim)));
+        out.push(Line::styled(format!("  … {more} more lines"), Style::new().fg(pal.dim).bg(band)));
     }
     let mut choices = vec![Span::raw(" ")];
     for c in &req.choices {
-        choices.push(Span::styled(format!(" {} ", c.key), Style::new().fg(pal.ground).bg(pal.signal).add_modifier(Modifier::BOLD)));
-        choices.push(Span::styled(format!(" {}    ", c.label), Style::new().fg(pal.ink)));
+        choices.push(Span::styled(format!(" {} ", c.key), on.add_modifier(Modifier::BOLD)));
+        choices.push(Span::styled(format!(" {}   ", c.label), Style::new().fg(pal.ink)));
     }
-    choices.push(Span::styled("esc later", Style::new().fg(pal.dim)));
+    choices.push(Span::styled(" esc ", Style::new().fg(pal.ink).bg(pal.haze)));
+    choices.push(Span::styled(" later", Style::new().fg(pal.dim)));
     if t.approvals.len() > 1 {
-        choices.push(Span::styled(format!("   +{} queued", t.approvals.len() - 1), Style::new().fg(pal.dim)));
+        choices.push(Span::styled(format!("   +{} waiting", t.approvals.len() - 1), Style::new().fg(pal.dim)));
     }
     out.push(Line::from(choices));
     out
 }
 
-fn draw_status(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
+fn draw_attach(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
+    let mut x = r.x + 2;
+    for p in &app.attach {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        let chip = format!(" ▣ {} ", fit(name, 24));
+        let w = chip.width() as u16;
+        if x + w + 1 >= r.right() {
+            break;
+        }
+        buf.set_string(x, r.y, &chip, Style::new().fg(pal.on_light).bg(pal.beacon));
+        x += w + 1;
+    }
+    buf.set_string(x + 1, r.y, "backspace removes", Style::new().fg(pal.dim));
+}
+
+fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
     buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(pal.haze));
     let Some(t) = app.focused() else { return };
-    let mut parts = vec![t.meta.kind.name().to_string()];
-    if let Some(m) = &t.meta.model {
-        parts.push(m.clone());
+    let mut label = format!(" to {} ", t.meta.kind.name());
+    if !t.queue.is_empty() {
+        label = format!(" to {} · {} queued ", t.meta.kind.name(), t.queue.len());
     }
-    if let Some(b) = &t.meta.branch {
-        parts.push(format!("⑂ {b}"));
-    }
-    if t.meta.bili {
-        parts.push("bili ⇣".into());
-    }
-    let left = format!(" {} ", parts.join(" · "));
-    buf.set_string(r.x + 1, r.y, &left, Style::new().fg(pal.hue(&t.meta.kind)).bg(pal.ground));
-    let right: Vec<String> = [t.usage.clone(), t.quota.clone()].into_iter().flatten().collect();
-    if !right.is_empty() {
-        let s = format!(" {} ", right.join(" · "));
-        let x = r.right().saturating_sub(s.width() as u16 + 1);
-        if x > r.x + left.width() as u16 + 2 {
-            buf.set_string(x, r.y, s, Style::new().fg(pal.dim).bg(pal.ground));
-        }
-    }
+    buf.set_string(r.x + 2, r.y, label, Style::new().fg(pal.hue(&t.meta.kind)));
 }
 
 /// Composer lines with a hard wrap at `w`; returns the cursor (col, row).
@@ -535,11 +977,8 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     if app.input.is_empty() {
         let who = app.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_else(|| "an agent".into());
         let busy = app.focused().is_some_and(|t| t.busy);
-        let ph = if busy { format!("{who} is working — type to queue the next message") } else { format!("message {who} — or /help") };
-        return (
-            vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])],
-            (0, 0),
-        );
+        let ph = if busy { format!("{who} is digging — type to queue the next message") } else { format!("message {who} · / for commands · drop an image to attach") };
+        return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut row = String::new();
@@ -579,24 +1018,31 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
 }
 
 fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
-    let text = if let Some((s, _)) = &app.flash {
-        return buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
-    } else if matches!(app.view, View::Diff { .. }) {
-        "diff · /commit <msg> · /push · /pr · ctrl-d or esc back · pgup/pgdn".to_string()
+    if let Some((s, _)) = &app.flash {
+        buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
+        return;
+    }
+    let keys: &[(&str, &str)] = if matches!(app.view, View::Diff { .. }) {
+        &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
+    } else if app.split.is_some() {
+        &[("enter", "send"), ("ctrl-o", "other pane"), ("ctrl-\\", "unsplit"), ("tab", "next room"), ("ctrl-y", "copy")]
     } else {
-        let mut s = "enter send · alt-enter newline · tab next lane · ctrl-d diff · ctrl-c stop · /help".to_string();
-        if let Some(t) = app.focused() {
-            if !t.queue.is_empty() {
-                s = format!("{} queued · {s}", t.queue.len());
-            }
-        }
-        // Point at another lane that is signalling.
-        if let Some(o) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
-            s = format!("tab → {} needs you · {s}", fit(&o.1.meta.title, 24));
-        }
-        s
+        &[("enter", "send"), ("tab", "next room"), ("ctrl-\\", "split"), ("ctrl-d", "diff"), ("ctrl-y", "copy"), ("ctrl-c", "stop"), ("/help", "")]
     };
-    buf.set_string(r.x + 2, r.y, fit(&text, r.width as usize - 3), Style::new().fg(pal.dim));
+    let mut spans: Vec<Span> = Vec::new();
+    // Point at another room that is signalling.
+    if let Some((_, o)) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
+        spans.push(Span::styled(format!(" tab → {} needs you ", o.meta.kind.name()), Style::new().fg(pal.on_light).bg(pal.signal)));
+        spans.push(Span::raw("  "));
+    }
+    for (k, v) in keys {
+        spans.push(Span::styled(k.to_string(), Style::new().fg(pal.ink)));
+        if !v.is_empty() {
+            spans.push(Span::styled(format!(" {v}"), Style::new().fg(pal.dim)));
+        }
+        spans.push(Span::raw("   "));
+    }
+    buf.set_line(r.x + 2, r.y, &Line::from(spans), r.width.saturating_sub(3));
 }
 
 /// Truncate to `w` columns with an ellipsis.
@@ -636,4 +1082,18 @@ fn tail(s: &str, w: usize) -> String {
     }
     out.reverse();
     format!("…{}", out.into_iter().collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn big_type_widths() {
+        assert_eq!(big_w("YOU", 1), 11);
+        assert_eq!(big_w("YOU", 2), 22);
+        assert_eq!(fit_scale("DIGGING", 35, 3), 1);
+        assert_eq!(fit_scale("YOU", 35, 3), 3);
+        assert_eq!(glyph_h(1), 3);
+    }
 }

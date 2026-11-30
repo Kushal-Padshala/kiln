@@ -237,42 +237,9 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                 TagEnd::CodeBlock => {
                     c.in_code = false;
                     let code = std::mem::take(&mut c.code_buf);
-                    let bg = Style::default().bg(pal.code_bg).fg(pal.ink);
                     let ind = c.indent();
-                    let inner = width.saturating_sub(ind.width() + 2).max(8);
-                    if !c.code_lang.is_empty() {
-                        c.out.push(Line::from(vec![
-                            Span::raw(ind.clone()),
-                            Span::styled(format!(" {} ", c.code_lang), Style::default().fg(pal.dim).bg(pal.code_bg)),
-                        ]));
-                    }
-                    for raw in code.trim_end_matches('\n').split('\n') {
-                        let raw = raw.replace('\t', "    ");
-                        let mut rest: &str = &raw;
-                        loop {
-                            // Hard-wrap long code lines; never reflow code.
-                            let mut cut = rest.len();
-                            let mut w = 0;
-                            for (i, ch) in rest.char_indices() {
-                                let cw = ch.width().unwrap_or(0);
-                                if w + cw > inner {
-                                    cut = i;
-                                    break;
-                                }
-                                w += cw;
-                            }
-                            let (head, tail) = rest.split_at(cut);
-                            let pad = inner.saturating_sub(head.width());
-                            c.out.push(Line::from(vec![
-                                Span::raw(ind.clone()),
-                                Span::styled(format!(" {head}{} ", " ".repeat(pad)), bg),
-                            ]));
-                            if tail.is_empty() {
-                                break;
-                            }
-                            rest = tail;
-                        }
-                    }
+                    let lang = std::mem::take(&mut c.code_lang);
+                    c.out.extend(code_lines(&code, &lang, &ind, width, pal, true));
                     c.out.push(Line::default());
                 }
                 TagEnd::List(_) => {
@@ -327,9 +294,9 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
     if c.in_code {
         // Unclosed fence while streaming: show what we have.
         let code = std::mem::take(&mut c.code_buf);
-        for l in code.split('\n') {
-            c.out.push(Line::styled(format!(" {l}"), Style::default().bg(pal.code_bg).fg(pal.ink)));
-        }
+        let ind = c.indent();
+        let lang = std::mem::take(&mut c.code_lang);
+        c.out.extend(code_lines(&code, &lang, &ind, width, pal, true));
     }
     c.flush_para();
     while c.out.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
@@ -370,4 +337,45 @@ mod tests {
         let out = wrap(&spans, 10, Span::raw(""), Span::raw(""));
         assert_eq!(out.len(), 5);
     }
+}
+
+/// A fenced code block: language tab, highlighted lines on a code ground,
+/// long lines hard-wrapped (code is never reflowed).
+pub fn code_lines(code: &str, lang: &str, ind: &str, width: usize, pal: &Pal, label: bool) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let bg = Style::default().bg(pal.code_bg).fg(pal.ink);
+    let inner = width.saturating_sub(ind.width() + 2).max(8);
+    if label && !lang.is_empty() {
+        out.push(Line::from(vec![
+            Span::raw(ind.to_string()),
+            Span::styled(format!(" {lang} "), Style::default().fg(pal.code_bg).bg(pal.dim)),
+        ]));
+    }
+    for raw in code.trim_end_matches('\n').split('\n') {
+        let raw = raw.replace('\t', "    ");
+        let mut rest: &str = &raw;
+        loop {
+            let mut cut = rest.len();
+            let mut w = 0;
+            for (i, ch) in rest.char_indices() {
+                let cw = ch.width().unwrap_or(0);
+                if w + cw > inner {
+                    cut = i;
+                    break;
+                }
+                w += cw;
+            }
+            let (head, tail) = rest.split_at(cut);
+            let pad = inner.saturating_sub(head.width());
+            let mut spans = vec![Span::raw(ind.to_string()), Span::styled(" ", bg)];
+            spans.extend(crate::hl::line(head, lang, &pal.syn, bg));
+            spans.push(Span::styled(" ".repeat(pad + 1), bg));
+            out.push(Line::from(spans));
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+        }
+    }
+    out
 }

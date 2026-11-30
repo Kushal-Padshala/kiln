@@ -27,7 +27,7 @@ pub fn branch(dir: &Path) -> Option<String> {
     run(dir, "git", &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
 }
 
-/// New worktree on branch `tama/<slug>` under the data dir.
+/// New worktree on branch `hosh/<slug>` under the data dir.
 pub fn add_worktree(repo: &Path, slug: &str) -> Result<(PathBuf, String), String> {
     let name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let base = crate::store::data_dir().join("worktrees");
@@ -35,7 +35,7 @@ pub fn add_worktree(repo: &Path, slug: &str) -> Result<(PathBuf, String), String
     let mut n = 0;
     loop {
         let suffix = if n == 0 { String::new() } else { format!("-{n}") };
-        let branch = format!("tama/{slug}{suffix}");
+        let branch = format!("hosh/{slug}{suffix}");
         let path = base.join(format!("{name}-{slug}{suffix}"));
         let exists = run(repo, "git", &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
         if !path.exists() && !exists {
