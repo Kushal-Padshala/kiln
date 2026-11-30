@@ -35,8 +35,10 @@ pub enum Hit {
     /// Copy the `nth` code block of block `block` in room `room`.
     /// A code line in a reply: its index among the rendered lines, at this width.
     Code { room: usize, block: usize, line: usize, width: u16 },
-    /// The composer; the click places the cursor. Origin of its text.
-    Composer { x: u16, y: u16 },
+    /// A room's composer; the click focuses it and places the cursor. Origin of its text.
+    Composer { room: Option<usize>, x: u16, y: u16 },
+    /// Answer room's pending approval with this key (works without focusing it first).
+    Answer(usize, char),
 }
 
 /// Parse a hint label like `ctrl-k`, `tab`, `esc` into the key it names.
@@ -190,6 +192,10 @@ pub struct Thread {
     diff_again: bool,
     /// A file the first message should point at (an ACP fork's earlier conversation).
     pub pending_note: Option<String>,
+    /// What was typed here while another pane had the keyboard.
+    pub draft: String,
+    pub draft_cur: usize,
+    pub draft_attach: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +271,9 @@ impl Thread {
             diffing: false,
             diff_again: false,
             pending_note: None,
+            draft: String::new(),
+            draft_cur: 0,
+            draft_attach: Vec::new(),
         }
     }
 
@@ -442,8 +451,13 @@ pub struct App {
     pub installed: Vec<(String, bool)>,
     /// Images waiting to go with the next message.
     pub attach: Vec<String>,
-    /// Second transcript pane (split view); input always goes to `focus`.
+    /// The side panel's thread (a lane, or another room), shown right of `left`.
+    /// Sides stay put; focus only decides which composer is live.
     pub split: Option<ThreadId>,
+    /// The room on the left while a side panel is open.
+    pub left: Option<ThreadId>,
+    /// The side panel shows the Open launcher instead of a thread.
+    pub launcher: bool,
     /// Screen areas from the last frame, for the mouse: transcript panes and rooms.
     pub panes: Vec<(Rect, usize)>,
     pub rooms: Vec<(Rect, usize)>,
@@ -518,6 +532,8 @@ impl App {
             installed,
             attach: Vec::new(),
             split: None,
+            left: None,
+            launcher: false,
             panes: Vec::new(),
             rooms: Vec::new(),
             menu: None,
@@ -947,7 +963,7 @@ impl App {
 
     fn on_screen(&self, j: usize) -> bool {
         let id = self.threads[j].meta.id;
-        j == self.focus || self.split == Some(id)
+        j == self.focus || self.split == Some(id) || self.left == Some(id)
     }
 
     fn ensure_running(&mut self, i: usize) {
@@ -1074,19 +1090,112 @@ impl App {
 
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
-            // The thread leaving input keeps its place in the other pane.
-            if self.split.is_some() && i != self.focus {
-                let leaving = self.threads.get(self.focus).map(|t| t.meta.id);
-                if self.split == Some(self.threads[i].meta.id) {
-                    self.split = leaving;
-                }
+            if i != self.focus {
+                self.stash();
             }
+            let id = self.threads[i].meta.id;
+            let root = self.root_of(i);
+            if i != root {
+                // A lane opens in the side panel, beside its room.
+                self.left = Some(self.threads[root].meta.id);
+                self.split = Some(id);
+                self.launcher = false;
+            } else if self.left != Some(id) && self.split != Some(id) {
+                // Another room: the panel belonged to the one we left.
+                self.close_panel();
+            }
+            let changed = i != self.focus;
             self.focus = i;
+            if changed {
+                self.unstash(i);
+            }
             self.ensure_loaded(i);
             self.threads[i].unread = false;
             self.deferred = false;
             self.view = View::Chat;
         }
+    }
+
+    /// Park the composer's contents on the thread that has the keyboard.
+    fn stash(&mut self) {
+        if let Some(t) = self.threads.get_mut(self.focus) {
+            t.draft = std::mem::take(&mut self.input);
+            t.draft_cur = self.cursor;
+            t.draft_attach = std::mem::take(&mut self.attach);
+        }
+        self.cursor = 0;
+        self.hist = None;
+    }
+
+    fn unstash(&mut self, i: usize) {
+        if let Some(t) = self.threads.get_mut(i) {
+            self.input = std::mem::take(&mut t.draft);
+            self.cursor = t.draft_cur.min(self.input.len());
+            self.attach = std::mem::take(&mut t.draft_attach);
+        }
+    }
+
+    pub fn close_panel(&mut self) {
+        self.split = None;
+        self.left = None;
+        self.launcher = false;
+    }
+
+    /// The side panel: left room, and its thread (`None` = the Open launcher).
+    pub fn panel(&self) -> Option<(usize, Option<usize>)> {
+        let l = self.left.and_then(|id| self.idx(id))?;
+        if self.launcher {
+            return Some((l, None));
+        }
+        Some((l, Some(self.split.and_then(|id| self.idx(id))?)))
+    }
+
+    /// ctrl-\: close the panel, or open the launcher in it.
+    fn toggle_panel(&mut self) {
+        if self.split.is_some() || self.launcher {
+            if let Some(l) = self.left.and_then(|id| self.idx(id)) {
+                self.set_focus(l);
+            }
+            self.close_panel();
+            return;
+        }
+        if self.threads.is_empty() {
+            self.say("start a room first — type anything");
+            return;
+        }
+        let root = self.root_of(self.focus);
+        self.set_focus(root);
+        self.left = Some(self.threads[root].meta.id);
+        self.launcher = true;
+    }
+
+    /// Launcher keys; true if the key was the launcher's.
+    fn launcher_key(&mut self, k: KeyEvent) -> bool {
+        let KeyCode::Char(c) = k.code else {
+            if k.code == KeyCode::Esc {
+                self.launcher = false;
+                self.left = None;
+                return true;
+            }
+            return false;
+        };
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        self.launcher = false;
+        match c {
+            's' => self.open_lane(false),
+            'k' => self.open_lane(true),
+            'c' => self.open_diff(),
+            'u' => self.open_usage(),
+            'h' => self.find_imports(),
+            'r' => self.pair_room(),
+            _ => self.launcher = true,
+        }
+        if !self.launcher && self.split.is_none() {
+            self.left = None;
+        }
+        true
     }
 
     /// Jump to the lane that most needs the user, else cycle.
@@ -1480,6 +1589,9 @@ impl App {
                 self.menu_key(k);
                 return;
             }
+            if self.launcher && self.launcher_key(k) {
+                return;
+            }
             let before = self.input.clone();
             if !self.slash_key(k) {
                 self.plain_key(k);
@@ -1556,11 +1668,12 @@ impl App {
             KeyCode::Char('j') if ctrl => self.insert('\n'),
             KeyCode::Char('l') if ctrl => self.lane_step(),
             KeyCode::Char('y') if ctrl => self.copy_last(),
-            KeyCode::Char('\\') if ctrl => self.toggle_split(),
-            KeyCode::Char('4') if ctrl => self.toggle_split(), // some terminals send ctrl-\\ as ctrl-4
+            KeyCode::Char('\\') if ctrl => self.toggle_panel(),
+            KeyCode::Char('4') if ctrl => self.toggle_panel(), // some terminals send ctrl-\\ as ctrl-4
             KeyCode::Char('o') if ctrl => {
-                if let Some(other) = self.split.and_then(|id| self.idx(id)) {
-                    self.set_focus(other);
+                // Hop between the room and its side panel.
+                if let Some((l, Some(r))) = self.panel() {
+                    self.set_focus(if self.focus == r { l } else { r });
                 }
             }
             KeyCode::Enter if alt || shift => self.insert('\n'),
@@ -1604,14 +1717,15 @@ impl App {
                 let at_bottom = self.threads.get(self.focus).is_some_and(|t| t.scroll == 0);
                 if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
+                } else if at_bottom && self.panel().is_some_and(|(_, r)| r == Some(self.focus)) {
+                    // From the side panel, esc hands the keyboard back to the room; the panel stays.
+                    if let Some((l, _)) = self.panel() {
+                        self.set_focus(l);
+                    }
                 } else if at_bottom && self.focus != self.root_of(self.focus) {
-                    // From a lane, esc goes back to its room.
                     let r = self.root_of(self.focus);
                     self.set_focus(r);
                 } else if let Some(t) = self.threads.get_mut(self.focus) {
-                    if t.scroll == 0 && self.split.is_some() {
-                        self.split = None;
-                    }
                     t.scroll = 0;
                 }
             }
@@ -1792,7 +1906,7 @@ impl App {
         let acts: [(&str, &str, &str, Act); 18] = [
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
-            ("Split view", "two rooms side by side", "^\\", Act::Run("split".into())),
+            ("Open beside…", "side chat, fork, changes, another room", "^\\", Act::Run("open".into())),
             ("Review changes", "diff of this room's work", "^d", Act::Run("diff".into())),
             ("Spend", "cost by project, agent and model", "", Act::Run("cost".into())),
             ("Copy last reply", "", "^y", Act::Run("copy".into())),
@@ -2199,24 +2313,31 @@ impl App {
         }
     }
 
-    fn toggle_split(&mut self) {
-        if self.split.take().is_some() {
-            return;
-        }
+    /// Another room in the side panel, beside this one.
+    fn pair_room(&mut self) {
         let n = self.threads.len();
         if n < 2 {
             self.say("split needs two threads — /new another agent first");
             return;
         }
-        // Pair with whichever other thread most wants attention, else the previous one.
+        // Pair with whichever other room most wants attention, else the previous one.
+        let here = self.root_of(self.focus);
+        let tops = self.top();
+        if tops.len() < 2 {
+            self.say("needs two rooms — /new another agent first");
+            return;
+        }
         let other = (0..n)
-            .filter(|&j| j != self.focus)
+            .filter(|&j| j != here && tops.contains(&j))
             .max_by_key(|&j| {
                 let t = &self.threads[j];
                 (t.needs_you(), t.busy, t.unread, j)
             })
             .unwrap();
+        self.set_focus(here);
+        self.left = Some(self.threads[here].meta.id);
         self.split = Some(self.threads[other].meta.id);
+        self.launcher = false;
     }
 
     /// Copy the latest assistant reply to the system clipboard (OSC 52), since
@@ -2254,7 +2375,28 @@ impl App {
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
                 }
             }
-            Hit::Composer { x, y } => {
+            Hit::Answer(room, c) => {
+                if c == '\u{1b}' {
+                    // "later" only matters where keys would be captured.
+                    self.deferred |= room == self.focus;
+                } else if room == self.focus {
+                    self.answer(c);
+                } else {
+                    // Answer the pane that asked without taking the user's typing away.
+                    let back = self.focus;
+                    let view = std::mem::replace(&mut self.view, View::Chat);
+                    self.set_focus(room);
+                    self.answer(c);
+                    if back < self.threads.len() {
+                        self.set_focus(back);
+                    }
+                    self.view = view;
+                }
+            }
+            Hit::Composer { room, x, y } => {
+                if let Some(r) = room.filter(|&r| r != self.focus) {
+                    self.set_focus(r);
+                }
                 // One visual line per input line is the common case; wrapped
                 // input just goes to the end of the clicked line.
                 let line = (row.saturating_sub(y)) as usize;
@@ -2396,7 +2538,12 @@ impl App {
                     self.attach.extend(paths);
                 }
             }
-            "split" => self.toggle_split(),
+            "split" => self.pair_room(),
+            "open" => {
+                if !self.launcher {
+                    self.toggle_panel();
+                }
+            }
             "copy" => self.copy_last(),
             "commit" => {
                 if rest.is_empty() {
@@ -2424,9 +2571,10 @@ impl App {
                 }
                 self.focus = self.focus.min(self.threads.len().saturating_sub(1));
                 self.ensure_loaded(self.focus);
-                if self.split == Some(t.meta.id) || self.threads.len() < 2 {
-                    self.split = None;
+                if self.split == Some(t.meta.id) || self.left == Some(t.meta.id) || self.threads.len() < 2 {
+                    self.close_panel();
                 }
+                self.unstash(self.focus);
                 self.view = View::Chat;
             }
             "night" => self.pal = Pal::night(),
@@ -2438,7 +2586,7 @@ impl App {
                     .map(|(n, _, a, d)| format!("/{n}{}{a} — {d}", if a.is_empty() { "" } else { " " }))
                     .collect();
                 help.push("ctrl-k everything · ctrl-p models · tab next room · enter send · alt-enter newline · \
-                    ctrl-c stop · ctrl-y copy reply · ctrl-\\ split · ctrl-o other pane · ctrl-d diff · \
+                    ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \
                     ctrl-g answer a deferred request · pgup/pgdn dig"
                     .into());
                 let help = help.join("\n");

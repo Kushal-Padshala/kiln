@@ -75,7 +75,8 @@ tab / shift-tab  next / previous room   (mouse: click a room)
 y a n (or 1-9)   answer an approval;  esc defers it, ctrl-g brings it back
 ctrl-c           stop the focused agent (queued messages return to the composer);
                  on an idle screen, quit
-ctrl-\           split: two threads side by side;  ctrl-o switches pane
+ctrl-\           open beside: side chat (s), fork (k), changes (c), usage (u),
+                 import (h), another room (r);  again closes;  ctrl-o other side
 ctrl-d           live diff: this turn → everything uncommitted → back to chat
 ctrl-l           next lane (subagents, side chats, forks);  esc back to the room
 ctrl-y           copy the last reply (OSC 52, works over ssh/tmux)
@@ -94,6 +95,15 @@ images.
 
 A room can grow lanes, shown as tabs under its header (`◆ main  ⡿ Explore…
 ✓ Fix tests  ◇ side 2`) and as `⑃ 1/3` on the room in the courtyard.
+
+On a window 110 columns or wider a lane opens in a panel beside its room, the
+way Zeron does it: the room stays on the left, the panel has its own tabs, a
+`+` for another side chat, a `×` to close, and its own composer. Each side
+keeps its own draft; click a composer (or ctrl-o) to type there, esc in the
+panel goes back to the room. An approval shows in the pane that asked and its
+buttons can be clicked without moving your cursor. With no lane open, ctrl-\
+shows the Open list. Narrower windows show the lane full screen with the same
+tabs.
 
 - **Subagents.** When claude calls its Agent tool, the subagent's own messages
   and tool calls go to a read-only lane instead of filling the main

@@ -26,6 +26,8 @@ use crate::theme::{mix, Pal};
 
 const COURT_W: u16 = 38;
 const WIDE: u16 = 120;
+/// Total width below which a panel falls back to a full-screen lane.
+const PANEL_MIN: u16 = 110;
 const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -43,9 +45,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.rooms.clear();
     app.hits.clear();
 
+    app.menu_rows.clear();
     let wide = area.width >= WIDE;
+    // Two columns need room for two readable transcripts.
+    let two = area.width >= PANEL_MIN && !app.threads.is_empty();
+    let panel = if two { app.panel() } else { None };
+    let side_view = two && !matches!(app.view, View::Chat);
     let mut main = area;
-    if wide {
+    if wide && panel.is_none() && !side_view {
         // The court grows with the window so the statement can be set larger.
         let cw = (area.width / 4).clamp(COURT_W, 52);
         let court = Rect::new(area.x, area.y, cw, area.height);
@@ -55,81 +62,48 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     }
+    let hint = Rect::new(main.x, main.bottom() - 1, main.width, 1);
+    let work = Rect::new(main.x, main.y, main.width, main.height - 1);
 
-    // Bottom stack: approval, attachments, composer rule, composer, hints.
-    let approval = approval_lines(app, main.width.saturating_sub(2));
-    let (input_lines, cursor) = composer_lines(app, main.width.saturating_sub(6));
-    let input_h = (input_lines.len() as u16).clamp(1, 6);
-    let attach_h = u16::from(!app.attach.is_empty());
-    let appr_h = (approval.len() as u16).min(main.height / 2);
-    let bottom_h = appr_h + attach_h + 1 + input_h + 1;
-    let body_h = main.height.saturating_sub(bottom_h);
-    let body = Rect::new(main.x, main.y, main.width, body_h);
-    let mut y = main.y + body_h;
-    let appr = Rect::new(main.x + 1, y, main.width.saturating_sub(2), appr_h);
-    y += appr_h;
-    let attach = Rect::new(main.x, y, main.width, attach_h);
-    y += attach_h;
-    let rule = Rect::new(main.x, y, main.width, 1);
-    y += 1;
-    let input = Rect::new(main.x, y, main.width, input_h);
-    y += input_h;
-    let hint = Rect::new(main.x, y, main.width, 1);
-
-    match app.view {
-        View::Chat => draw_panes(f.buffer_mut(), body, app, &pal, wide),
-        View::Diff { .. } => {
-            app.body_h = body.height;
-            draw_diff(f.buffer_mut(), body, app, &pal)
+    let mut cursor = None;
+    if panel.is_some() || side_view {
+        // The room on the left, the panel on the right; sides never swap.
+        let lw = work.width / 2;
+        let a = Rect::new(work.x, work.y, lw, work.height);
+        let b = Rect::new(work.x + lw + 1, work.y, work.width - lw - 1, work.height);
+        for y in work.top()..work.bottom() {
+            f.buffer_mut().set_string(work.x + lw, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
         }
-        View::Usage { .. } => {
-            app.body_h = body.height;
-            draw_usage(f.buffer_mut(), body, app, &pal)
-        }
+        let left = panel.map(|p| p.0).unwrap_or(app.focus);
+        let lbody = if panel.is_some() { Body::Room(left, Tabs::Chip) } else { Body::Room(left, Tabs::Lanes) };
+        cursor = column(f, a, app, &pal, Some(Some(left)), lbody, true);
+        let right = match (side_view, panel.and_then(|p| p.1)) {
+            (true, _) if matches!(app.view, View::Diff { .. }) => column(f, b, app, &pal, None, Body::Diff, true),
+            (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
+            (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
+            (false, None) => column(f, b, app, &pal, None, Body::Launcher(left), true),
+        };
+        cursor = cursor.or(right);
+    } else if app.launcher && !app.threads.is_empty() {
+        let root = app.root_of(app.focus);
+        column(f, work, app, &pal, None, Body::Launcher(root), false);
+    } else {
+        let body = match app.view {
+            _ if app.threads.is_empty() => Body::Empty(wide),
+            View::Chat => Body::Room(app.focus, Tabs::Lanes),
+            View::Diff { .. } => Body::Diff,
+            View::Usage { .. } => Body::Usage,
+        };
+        let stack = if app.threads.is_empty() { None } else { Some(app.focus) };
+        cursor = column(f, work, app, &pal, Some(stack), body, false);
     }
     {
         let buf = f.buffer_mut();
-        for (k, l) in approval.iter().take(appr_h as usize).enumerate() {
-            buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
-        }
-        if attach_h > 0 {
-            draw_attach(buf, attach, app, &pal);
-        }
-        draw_rule(buf, rule, app, &pal);
-        let skip = input_lines.len().saturating_sub(input_h as usize);
-        for (k, l) in input_lines.iter().skip(skip).enumerate() {
-            buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
-        }
-        app.hits.push((input, Hit::Composer { x: input.x + 4, y: input.y.saturating_sub(skip as u16) }));
         let hh = draw_hint(buf, hint, app, &pal);
         app.hits.extend(hh);
-        if let Some(last) = approval.len().checked_sub(1).filter(|&l| l < appr_h as usize) {
-            let ah = approval_hits(app, appr.x, appr.y + last as u16, appr.width);
-            app.hits.extend(ah);
-        }
-        let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
-        // Menus float over the transcript, docked to the composer; never over an approval.
-        app.menu_rows.clear();
-        if !pending {
-            let bounds = Rect::new(main.x, main.y, main.width, rule.y.saturating_sub(main.y));
-            if let Some(mut m) = app.menu.take() {
-                let data = app.menu_data(&m);
-                app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, &pal);
-                app.menu = Some(m);
-            } else {
-                let data = app.menu_data(&app.slash);
-                if !data.items.is_empty() {
-                    let mut m = std::mem::replace(&mut app.slash, crate::menu::Menu::new(crate::menu::Kind::Slash));
-                    app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, &pal);
-                    app.slash = m;
-                }
-            }
-        }
-        if !pending && app.menu.is_none() {
-            let (cx, cy) = cursor;
-            let cy = cy.saturating_sub(skip as u16);
-            f.set_cursor_position(Position::new(input.x + 4 + cx, input.y + cy.min(input_h - 1)));
-        }
+    }
+    if let Some(c) = cursor {
+        f.set_cursor_position(c);
     }
     if !crate::theme::truecolor() {
         downsample(f.buffer_mut(), area);
@@ -459,11 +433,13 @@ fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 /// subagent, newest last, with a light for its state; then what the room's turn
 /// has changed so far. Click a tab to open it; click the changes to review them.
 /// Returns false (draws nothing) when the room has neither.
-fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) -> bool {
+fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, mode: Tabs, pal: &Pal) -> bool {
     let root = app.root_of(i);
     let lanes = app.lanes(app.threads[root].meta.id);
-    let live = app.threads[root].live.filter(|l| l.0 > 0);
-    if lanes.is_empty() && live.is_none() {
+    let panel = matches!(mode, Tabs::Panel);
+    let live = app.threads[root].live.filter(|l| l.0 > 0 && !panel);
+    let tabs_here = !matches!(mode, Tabs::Chip) && !lanes.is_empty();
+    if !tabs_here && live.is_none() && !panel {
         return false;
     }
     let step = app.step();
@@ -483,10 +459,21 @@ fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) -> b
             app.hits.push((Rect::new(right, r.y, w, 1), Hit::Key(ctrl_d)));
         }
     }
-    let mut all = vec![root];
-    all.extend(lanes);
+    if panel {
+        // Close at the far right, like a tab bar.
+        right = r.right() - 4;
+        buf.set_string(right, r.y, " × ", base.fg(pal.dim));
+        let close = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL);
+        app.hits.push((Rect::new(right, r.y, 3, 1), Hit::Key(close)));
+    }
+    let mut all = if panel { vec![] } else { vec![root] };
+    if tabs_here || panel {
+        all.extend(lanes);
+    }
     let n = all.len();
-    for (k, &j) in all.iter().enumerate() {
+    let first = usize::from(panel);
+    for (k0, &j) in all.iter().enumerate() {
+        let k = k0 + first;
         let t = &app.threads[j];
         let here = j == i;
         let (glyph, gst) = if k == 0 {
@@ -503,7 +490,8 @@ fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) -> b
         let name = if k == 0 { "main".to_string() } else { fit(&t.meta.title, 22) };
         let w = name.width() as u16 + 4;
         if x + w + 2 > right {
-            buf.set_string(x, r.y, format!("+{}", n - k), base);
+            buf.set_string(x, r.y, format!("+{}", n - k0), base);
+            x += 4;
             break;
         }
         let st = if here { Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD) } else if t.unread { base.fg(pal.ink) } else { base };
@@ -512,6 +500,10 @@ fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) -> b
         buf.set_string(x + 3, r.y, &name, st);
         app.hits.push((Rect::new(x, r.y, w, 1), Hit::Focus(j)));
         x += w + 1;
+    }
+    if panel && x + 4 < right {
+        buf.set_string(x, r.y, " + ", base.fg(pal.ink));
+        app.hits.push((Rect::new(x, r.y, 3, 1), Hit::Run("side".into())));
     }
     true
 }
@@ -615,52 +607,200 @@ fn big(buf: &mut Buffer, x: u16, y: u16, word: &str, scale: u16, st: Style) {
 
 // ───────────────────────────── transcript ─────────────────────────────
 
-fn draw_panes(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, wide: bool) {
-    if r.height < 2 {
-        return;
-    }
-    if app.threads.is_empty() {
-        let hh = draw_empty(buf, r, pal, &app.installed, wide);
-        app.hits.extend(hh);
-        return;
-    }
-    let other = app.split.and_then(|id| app.threads.iter().position(|t| t.meta.id == id)).filter(|&i| i != app.focus);
-    match other {
-        None => {
-            app.body_h = r.height.saturating_sub(1);
-            draw_pane(buf, r, app, app.focus, false, pal);
-            app.panes.push((r, app.focus));
-        }
-        Some(o) => {
-            // Side by side when there is room for two readable columns.
-            let (a, b) = if r.width >= 110 {
-                let lw = r.width / 2;
-                (Rect::new(r.x, r.y, lw, r.height), Rect::new(r.x + lw + 1, r.y, r.width - lw - 1, r.height))
-            } else {
-                let th = r.height / 2;
-                (Rect::new(r.x, r.y, r.width, th), Rect::new(r.x, r.y + th, r.width, r.height - th))
-            };
-            if r.width >= 110 {
-                for y in r.top()..r.bottom() {
-                    buf.set_string(r.x + r.width / 2, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
+#[derive(Clone, Copy)]
+enum Tabs {
+    /// Room plus its lanes and the changes chip (single column).
+    Lanes,
+    /// Only the changes chip: the lanes live in the panel.
+    Chip,
+    /// The panel's own strip: lanes, `+`, close.
+    Panel,
+}
+
+#[derive(Clone, Copy)]
+enum Body {
+    Room(usize, Tabs),
+    Diff,
+    Usage,
+    Launcher(usize),
+    Empty(bool),
+}
+
+/// One column: a body, then (when `stack` is set) that thread's approval,
+/// attachments, rule and composer. `stack = Some(None)` is the composer with
+/// no room yet. Returns the cursor when this column holds the live composer.
+fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option<usize>>, body: Body, two: bool) -> Option<Position> {
+    let ti = stack.flatten();
+    let live = match stack {
+        Some(None) => true,
+        Some(Some(i)) => i == app.focus,
+        None => false,
+    };
+    let (approval, input_lines, cur, attach) = if stack.is_some() {
+        let approval = ti.map(|i| approval_lines(app, i, r.width.saturating_sub(2))).unwrap_or_default();
+        let (lines, cur) = composer_lines(app, ti, live, r.width.saturating_sub(6));
+        let attach = if live { app.attach.clone() } else { ti.map(|i| app.threads[i].draft_attach.clone()).unwrap_or_default() };
+        (approval, lines, cur, attach)
+    } else {
+        (vec![], vec![], (0, 0), vec![])
+    };
+    let input_h = if stack.is_some() { (input_lines.len() as u16).clamp(1, 6) } else { 0 };
+    let attach_h = u16::from(!attach.is_empty());
+    let appr_h = (approval.len() as u16).min(r.height / 2);
+    let bottom_h = if stack.is_some() { appr_h + attach_h + 1 + input_h } else { 0 };
+    let body_r = Rect::new(r.x, r.y, r.width, r.height.saturating_sub(bottom_h));
+    let mut y = r.y + body_r.height;
+    let appr = Rect::new(r.x + 1, y, r.width.saturating_sub(2), appr_h);
+    y += appr_h;
+    let attach_r = Rect::new(r.x, y, r.width, attach_h);
+    y += attach_h;
+    let rule = Rect::new(r.x, y, r.width, 1);
+    y += 1;
+    let input = Rect::new(r.x, y, r.width, input_h);
+
+    let buf = f.buffer_mut();
+    match body {
+        Body::Room(i, tabs) => {
+            if body_r.height >= 2 {
+                if i == app.focus {
+                    app.body_h = body_r.height.saturating_sub(1);
                 }
+                draw_pane(buf, body_r, app, i, two && i == app.focus, tabs, pal);
+                app.panes.push((body_r, i));
             }
-            app.body_h = a.height.saturating_sub(1);
-            draw_pane(buf, a, app, app.focus, true, pal);
-            draw_pane(buf, b, app, o, false, pal);
-            app.panes.push((a, app.focus));
-            app.panes.push((b, o));
+        }
+        Body::Diff => {
+            app.body_h = body_r.height;
+            draw_diff(buf, body_r, app, pal);
+        }
+        Body::Usage => {
+            app.body_h = body_r.height;
+            draw_usage(buf, body_r, app, pal);
+        }
+        Body::Launcher(root) => {
+            let hh = draw_launcher(buf, body_r, app, root, pal);
+            app.hits.extend(hh);
+        }
+        Body::Empty(wide) => {
+            let hh = draw_empty(buf, body_r, pal, &app.installed, wide);
+            app.hits.extend(hh);
         }
     }
+    if stack.is_none() {
+        return None;
+    }
+    for (k, l) in approval.iter().take(appr_h as usize).enumerate() {
+        buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
+    }
+    if attach_h > 0 {
+        draw_attach(buf, attach_r, &attach, pal);
+    }
+    draw_rule(buf, rule, app, ti, live && two, pal);
+    let skip = input_lines.len().saturating_sub(input_h as usize);
+    for (k, l) in input_lines.iter().skip(skip).enumerate() {
+        buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
+    }
+    app.hits.push((input, Hit::Composer { room: ti, x: input.x + 4, y: input.y.saturating_sub(skip as u16) }));
+    if let (Some(i), Some(last)) = (ti, approval.len().checked_sub(1).filter(|&l| l < appr_h as usize)) {
+        let ah = approval_hits(app, i, appr.x, appr.y + last as u16, appr.width);
+        app.hits.extend(ah);
+    }
+    if !live {
+        return None;
+    }
+    let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
+    // Menus float over the transcript, docked to the composer; never over an approval.
+    if !pending {
+        let bounds = Rect::new(r.x, r.y, r.width, rule.y.saturating_sub(r.y));
+        if let Some(mut m) = app.menu.take() {
+            let data = app.menu_data(&m);
+            app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, pal);
+            app.menu = Some(m);
+        } else {
+            let data = app.menu_data(&app.slash);
+            if !data.items.is_empty() {
+                let mut m = std::mem::replace(&mut app.slash, crate::menu::Menu::new(crate::menu::Kind::Slash));
+                app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, pal);
+                app.slash = m;
+            }
+        }
+    }
+    if pending || app.menu.is_some() {
+        return None;
+    }
+    let (cx, cy) = cur;
+    let cy = cy.saturating_sub(skip as u16);
+    Some(Position::new(input.x + 4 + cx, input.y + cy.min(input_h - 1)))
+}
+
+/// The empty panel: what can open beside this room, and the lanes it has.
+fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    let w = r.width.saturating_sub(8).min(60);
+    let x = r.x + (r.width.saturating_sub(w)) / 2;
+    let mut y = r.y + (r.height / 6).min(8);
+    let dim = Style::new().fg(pal.dim);
+    let ink = Style::new().fg(pal.ink);
+    let t = &app.threads[root];
+    let rows_needed = 4 + 7;
+    if r.height < rows_needed {
+        y = r.y + 1;
+    }
+    let hue = pal.hue(&t.meta.kind);
+    buf.set_string(x, y, "▌", Style::new().fg(hue));
+    buf.set_string(x + 2, y, fit(&t.meta.title, w as usize - 2), ink.add_modifier(Modifier::BOLD));
+    y += 1;
+    let cwd = t.meta.cwd.to_string_lossy().replace(&std::env::var("HOME").unwrap_or_default(), "~");
+    buf.set_string(x + 2, y, tail(&cwd, w as usize - 2), dim);
+    y += 2;
+    buf.set_string(x, y, "Open", dim);
+    y += 1;
+    let items: [(&str, &str, char); 6] = [
+        ("◇", "Side chat", 's'),
+        ("⑂", "Fork chat", 'k'),
+        ("Δ", "Changes", 'c'),
+        ("$", "Usage", 'u'),
+        ("↧", "Import a session", 'h'),
+        ("▤", "Another room", 'r'),
+    ];
+    for (g, label, key) in items {
+        if y + 1 >= r.bottom() {
+            break;
+        }
+        buf.set_string(x, y, g, dim);
+        buf.set_string(x + 3, y, label, ink);
+        let k = format!(" {} ", key.to_ascii_uppercase());
+        buf.set_string(x + w - 3, y, &k, Style::new().fg(pal.dim).bg(pal.wall));
+        hits.push((Rect::new(x, y, w, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))));
+        y += 1;
+    }
+    let lanes = app.lanes(t.meta.id);
+    if !lanes.is_empty() && y + 3 < r.bottom() {
+        y += 1;
+        buf.set_string(x, y, "Lanes", dim);
+        y += 1;
+        for j in lanes {
+            if y + 1 >= r.bottom() {
+                break;
+            }
+            let l = &app.threads[j];
+            let g = if l.busy || l.starting { "◌" } else if l.meta.lane.is_some() { "✓" } else { "◇" };
+            buf.set_string(x, y, g, dim);
+            buf.set_string(x + 3, y, fit(&l.meta.title, w as usize - 12), if l.unread { ink.add_modifier(Modifier::BOLD) } else { ink });
+            buf.set_string(x + w - 7, y, fit(l.meta.kind.name(), 7), dim);
+            hits.push((Rect::new(x, y, w, 1), Hit::Focus(j)));
+            y += 1;
+        }
+    }
+    hits
 }
 
 /// One thread: a header band, then the transcript in strata.
-fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, pal: &Pal) {
+fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, mode: Tabs, pal: &Pal) {
     app.ensure_loaded(i);
-    let split = app.split.is_some();
     let step = app.step();
     let header = Rect::new(r.x, r.y, r.width, 1);
-    let tabs = r.height > 6 && lane_tabs(buf, Rect::new(r.x, r.y + 1, r.width, 1), app, i, pal);
+    let tabs = r.height > 6 && lane_tabs(buf, Rect::new(r.x, r.y + 1, r.width, 1), app, i, mode, pal);
     let skip = 1 + tabs as u16;
     let body = Rect::new(r.x, r.y + skip, r.width, r.height.saturating_sub(skip));
     let in_focus = i == app.focus;
@@ -669,7 +809,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     let hue = pal.hue(&t.meta.kind);
 
     // Header band.
-    let band = if split && active { mix(pal.wall, pal.beacon, 0.22) } else { pal.wall };
+    let band = if active { mix(pal.wall, pal.beacon, 0.22) } else { pal.wall };
     let hs = Style::new().bg(band).fg(pal.ink);
     buf.set_string(header.x, header.y, " ".repeat(header.width as usize), hs);
     let (wbg, _) = window(pal, lightv);
@@ -1190,13 +1330,13 @@ fn pct(a: u64, b: u64) -> String {
 
 // ───────────────────────────── bottom ─────────────────────────────
 
-fn approval_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+fn approval_lines(app: &App, i: usize, width: u16) -> Vec<Line<'static>> {
     let pal = &app.pal;
-    let Some(t) = app.focused() else { return vec![] };
+    let Some(t) = app.threads.get(i) else { return vec![] };
     let Some(req) = t.approvals.front() else { return vec![] };
     let w = width as usize;
     let on = Style::new().fg(pal.on_light).bg(pal.signal);
-    if app.deferred {
+    if app.deferred && i == app.focus {
         return vec![Line::from(vec![
             Span::styled(" needs you ", on.add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {} ", fit(&req.title, w.saturating_sub(32))), Style::new().fg(pal.ink)),
@@ -1239,9 +1379,9 @@ fn approval_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     out
 }
 
-fn draw_attach(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
+fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) {
     let mut x = r.x + 2;
-    for p in &app.attach {
+    for p in attach {
         let name = p.rsplit('/').next().unwrap_or(p);
         let chip = format!(" ▣ {} ", fit(name, 24));
         let w = chip.width() as u16;
@@ -1254,9 +1394,11 @@ fn draw_attach(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
     buf.set_string(x + 1, r.y, "backspace removes", Style::new().fg(pal.dim));
 }
 
-fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
-    buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(pal.haze));
-    let Some(t) = app.focused() else { return };
+fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, lit: bool, pal: &Pal) {
+    // The live composer's rule is brighter when two columns compete for it.
+    let line = if lit { pal.dim } else { pal.haze };
+    buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
+    let Some(t) = i.and_then(|i| app.threads.get(i)) else { return };
     let mut label = format!(" to {} ", t.meta.kind.name());
     if !t.queue.is_empty() {
         label = format!(" to {} · {} queued ", t.meta.kind.name(), t.queue.len());
@@ -1265,32 +1407,41 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
 }
 
 /// Composer lines with a hard wrap at `w`; returns the cursor (col, row).
-fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
+fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     let pal = &app.pal;
     let w = w.max(8) as usize;
-    let prompt = Style::new().fg(app.focused().map(|t| pal.hue(&t.meta.kind)).unwrap_or(pal.ink)).add_modifier(Modifier::BOLD);
-    if app.input.is_empty() {
-        let who = app.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_else(|| "an agent".into());
-        let busy = app.focused().is_some_and(|t| t.busy);
-        let sub = app.focused().is_some_and(|t| t.meta.lane.is_some());
+    let t = ti.and_then(|i| app.threads.get(i));
+    let (text, at) = match t {
+        Some(t) if !live => (t.draft.as_str(), t.draft_cur),
+        _ => (app.input.as_str(), app.cursor),
+    };
+    let hue = t.map(|t| pal.hue(&t.meta.kind)).unwrap_or(pal.ink);
+    let prompt = Style::new().fg(if live { hue } else { pal.haze }).add_modifier(Modifier::BOLD);
+    if text.is_empty() {
+        let who = t.map(|t| t.meta.kind.name().to_string()).unwrap_or_else(|| "an agent".into());
+        let busy = t.is_some_and(|t| t.busy);
+        let sub = t.is_some_and(|t| t.meta.lane.is_some());
+        let side = t.is_some_and(|t| t.meta.parent.is_some());
         let ph = if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
             format!("type anything to start {} · / for commands · ctrl-k for everything", app.default_kind().name())
-        } else if busy { format!("{who} is digging — type to queue the next message") } else { format!("message {who} · / for commands · drop an image to attach") };
+        } else if !live {
+            if side { "ask the side chat…".to_string() } else { format!("message {who}…") }
+        } else if busy { format!("{who} is digging — type to queue the next message") } else if side { format!("ask the side chat · {who} · esc back to the room") } else { format!("message {who} · / for commands · drop an image to attach") };
         return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut row = String::new();
     let mut col = 0usize;
     let mut cursor = (0u16, 0u16);
-    let text_style = Style::new().fg(pal.ink);
+    let text_style = Style::new().fg(if live { pal.ink } else { pal.dim });
     let push_row = |row: &mut String, lines: &mut Vec<Line<'static>>| {
         let p = if lines.is_empty() { "› " } else { "  " };
         lines.push(Line::from(vec![Span::styled(p, prompt), Span::styled(std::mem::take(row), text_style)]));
     };
-    for (bi, ch) in app.input.char_indices() {
-        if bi == app.cursor {
+    for (bi, ch) in text.char_indices() {
+        if bi == at {
             cursor = (col as u16, lines.len() as u16);
         }
         if ch == '\n' {
@@ -1306,7 +1457,7 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
         row.push(ch);
         col += cw;
     }
-    if app.cursor >= app.input.len() {
+    if at >= text.len() {
         if col >= w {
             push_row(&mut row, &mut lines);
             col = 0;
@@ -1327,10 +1478,14 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         &[("←→", "period"), ("tab", "this project / all"), ("↑↓", "scroll"), ("esc", "back")]
     } else if matches!(app.view, View::Diff { .. }) {
         &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
+    } else if app.launcher {
+        &[("s", "side chat"), ("k", "fork"), ("c", "changes"), ("h", "import"), ("r", "another room"), ("esc", "close")]
+    } else if app.split.is_some() && app.split != app.threads.get(app.focus).map(|t| t.meta.id) {
+        &[("enter", "send"), ("ctrl-o", "other side"), ("ctrl-\\", "close panel"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
     } else if app.split.is_some() {
-        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-o", "other pane"), ("ctrl-\\", "unsplit"), ("tab", "next room"), ("ctrl-p", "model")]
+        &[("enter", "send"), ("ctrl-o", "other side"), ("esc", "to the room"), ("ctrl-l", "next lane"), ("ctrl-\\", "close panel"), ("ctrl-k", "menu"), ("ctrl-p", "model")]
     } else {
-        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("/", "commands"), ("tab", "next room"), ("ctrl-\\", "split"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
+        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("/", "commands"), ("tab", "next room"), ("ctrl-\\", "open"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
     };
     let mut spans: Vec<Span> = Vec::new();
     let mut x = r.x + 2;
@@ -1353,6 +1508,7 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             "/commit" => Some(Hit::Type("/commit ".into())),
             "/push" => Some(Hit::Run("push".into())),
             "/pr" => Some(Hit::Run("pr".into())),
+            k if k.chars().count() == 1 => k.chars().next().map(|c| Hit::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))),
             k => crate::app::hint_key(k).map(Hit::Key),
         };
         let w = k.width() + if v.is_empty() { 0 } else { v.width() + 1 };
@@ -1368,26 +1524,26 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
 }
 
 /// Click targets on the approval's last line, laid out as `approval_lines` draws it.
-fn approval_hits(app: &App, x: u16, y: u16, width: u16) -> Vec<(Rect, Hit)> {
+fn approval_hits(app: &App, i: usize, x: u16, y: u16, width: u16) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    let Some(req) = app.focused().and_then(|t| t.approvals.front()) else { return hits };
+    let Some(req) = app.threads.get(i).and_then(|t| t.approvals.front()) else { return hits };
     let right = x + width;
     let mut push = |x: u16, w: usize, h: Hit| {
         if x < right {
             hits.push((Rect::new(x, y, (w as u16).min(right - x), 1), h));
         }
     };
-    if app.deferred {
+    if app.deferred && i == app.focus {
         push(x, width as usize, Hit::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
         return hits;
     }
     let mut cx = x + 1;
     for c in &req.choices {
         let w = c.key.to_string().width() + 2 + c.label.width() + 1;
-        push(cx, w, Hit::Key(KeyEvent::new(KeyCode::Char(c.key), KeyModifiers::NONE)));
+        push(cx, w, Hit::Answer(i, c.key));
         cx = cx.saturating_add(w as u16 + 3);
     }
-    push(cx, 11, Hit::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    push(cx, 11, Hit::Answer(i, '\u{1b}'));
     hits
 }
 
