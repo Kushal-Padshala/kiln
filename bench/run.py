@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hosh benchmark: drives the release binary inside tmux and reads HOSH_TRACE marks.
+"""kiln benchmark: drives the release binary inside tmux and reads KILN_TRACE marks.
 
     python3 bench/run.py [label] [--real]
 
@@ -10,7 +10,7 @@ for time-to-first-word and per-agent memory.
 import json, os, random, sqlite3, statistics as st, subprocess as sp, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target/release/hosh")
+BIN = os.path.join(ROOT, "target/release/kiln")
 FAKE = ["python3", os.path.join(ROOT, "bench/fakeagent.py")]
 S = "hbench"
 label = next((a for a in sys.argv[1:] if not a.startswith("-")), "now")
@@ -89,11 +89,11 @@ def make_db(path, threads, blocks_each, big_blocks=0):
 
 
 def fresh_dir(threads=0, blocks_each=0, big=0):
-    d = tempfile.mkdtemp(prefix="hosh-bench-")
+    d = tempfile.mkdtemp(prefix="kiln-bench-")
     with open(os.path.join(d, "agents.json"), "w") as f:
         json.dump({"fake": FAKE}, f)
     if threads:
-        make_db(os.path.join(d, "hosh.db"), threads, blocks_each, big)
+        make_db(os.path.join(d, "kiln.db"), threads, blocks_each, big)
     return d
 
 
@@ -123,18 +123,18 @@ def cpu_s(pids):
     return tot
 
 
-class Hosh:
+class Kiln:
     def __init__(self, data, w=120, h=40, extra=None):
         self.trace = os.path.join(data, "trace.txt")
         if os.path.exists(self.trace):
             os.remove(self.trace)
-        env = f"HOSH_DATA={data} HOSH_TRACE={self.trace} " + " ".join(f"{k}={v}" for k, v in (extra or {}).items())
+        env = f"KILN_DATA={data} KILN_TRACE={self.trace} " + " ".join(f"{k}={v}" for k, v in (extra or {}).items())
         tm("kill-session", "-t", S)
         tm("new-session", "-d", "-s", S, "-x", str(w), "-y", str(h), f"exec env {env} {BIN} {ROOT}")
         self.pid = None
         for _ in range(200):
             p = sh("tmux", "display", "-p", "-t", S, "#{pane_pid}").strip()
-            if p and "hosh" in sh("ps", "-o", "comm=", "-p", p):
+            if p and "kiln" in sh("ps", "-o", "comm=", "-p", p):
                 self.pid = p
                 break
             time.sleep(0.01)
@@ -216,7 +216,7 @@ def cold_start(runs=15):
             t0 = time.perf_counter()
             tm("kill-session", "-t", S)
             tm("new-session", "-d", "-s", S, "-x", "120", "-y", "40",
-               f"env HOSH_DATA={d} HOSH_TRACE={tr} HOSH_EXIT_AFTER_FIRST_FRAME=1 {BIN} {ROOT}; touch {done}")
+               f"env KILN_DATA={d} KILN_TRACE={tr} KILN_EXIT_AFTER_FIRST_FRAME=1 {BIN} {ROOT}; touch {done}")
             while not os.path.exists(done):
                 time.sleep(0.002)
             wall.append((time.perf_counter() - t0) * 1e6)
@@ -239,7 +239,7 @@ def cold_start(runs=15):
 def new_thread_and_ttft():
     print("\n## new thread / first word (fake agent: python, no model)")
     d = fresh_dir()
-    h = Hosh(d)
+    h = Kiln(d)
     keys("/new fake")
     key("Enter")
     time.sleep(1.0)
@@ -256,15 +256,15 @@ def new_thread_and_ttft():
     fr = after(m, delta, "frame")
     saved = after(m, send, "saved")
     row("new thread → agent ready", ms(ready - spawn), "spawn + initialize + session/new (python agent)")
-    row("enter → prompt on agent stdin", ms(stdin - keyt), "hosh overhead before the agent sees it")
+    row("enter → prompt on agent stdin", ms(stdin - keyt), "kiln overhead before the agent sees it")
     row("  of which sqlite save", ms(saved - send), "sync, on the UI thread")
-    row("first token → on screen", ms(fr - delta), "hosh overhead after the agent answers")
+    row("first token → on screen", ms(fr - delta), "kiln overhead after the agent answers")
     row("enter → first word (fake)", ms(fr - keyt), "")
 
 
 def typing(load_threads=0):
     d = fresh_dir()
-    h = Hosh(d)
+    h = Kiln(d)
     for i in range(load_threads):
         keys("/new fake")
         key("Enter")
@@ -300,8 +300,8 @@ def typing(load_threads=0):
     row(f"draw p50 / p99 {tag}", f"{pct(draws, .5)} / {pct(draws, .99)} µs", "")
     row(f"bytes per frame p50 {tag}", f"{pct(fbytes, .5)} B", "")
     if load_threads:
-        row(f"hosh CPU {tag}", f"{cpu:.1f} %", "")
-        row(f"hosh RSS {tag}", f"{rss / 1024:.1f} MB", f"tree {treerss / 1024:.1f} MB")
+        row(f"kiln CPU {tag}", f"{cpu:.1f} %", "")
+        row(f"kiln RSS {tag}", f"{rss / 1024:.1f} MB", f"tree {treerss / 1024:.1f} MB")
         secs = (m[-1][0] - m[0][0]) / 1e6
         row(f"frames/s {tag}", f"{len(draws) / secs:.0f}", "coalesced; cap 120")
 
@@ -309,7 +309,7 @@ def typing(load_threads=0):
 def streaming():
     print("\n## streaming (fake agent: 20k tokens flat out, then 50 KB markdown at ~12 KB/s)")
     d = fresh_dir()
-    h = Hosh(d)
+    h = Kiln(d)
     keys("/new fake")
     key("Enter")
     time.sleep(0.8)
@@ -326,7 +326,7 @@ def streaming():
         deltas = [(t, v) for t, v in all_named(m, "delta") if s <= t <= e]
         draws = [v for t, n, v in m if n == "draw_us" and s <= t <= e]
         secs = (e - deltas[0][0]) / 1e6
-        row(f"{name}: hosh ingest", f"{len(deltas) / secs:,.0f} chunks/s", f"{sum(v for _, v in deltas) / secs / 1024:.0f} KB/s")
+        row(f"{name}: kiln ingest", f"{len(deltas) / secs:,.0f} chunks/s", f"{sum(v for _, v in deltas) / secs / 1024:.0f} KB/s")
         row(f"{name}: draw p50 / max", f"{pct(draws, .5)} / {max(draws)} µs", f"{len(draws)} frames")
         q = max(1, len(draws) // 5)
         if len(draws) >= 5:
@@ -337,7 +337,7 @@ def streaming():
 def long_thread():
     print("\n## long thread (3,600 blocks)")
     d = fresh_dir(1, 0, 3600)
-    h = Hosh(d, 120, 40)
+    h = Kiln(d, 120, 40)
     rss0 = rss_kb([h.pid])
     c0 = cpu_s([h.pid])
     for _ in range(100):
@@ -354,25 +354,25 @@ def long_thread():
     draws = [v for t, n, v in m if n == "draw_us"]
     row("scroll 100 pages + 5 resizes: CPU", f"{(c1 - c0) * 1000:.0f} ms", "total")
     row("draw p50 / p99 / max", f"{pct(draws, .5)} / {pct(draws, .99)} / {max(draws)} µs", f"{len(draws)} frames")
-    row("hosh RSS before / after scroll", f"{rss0 / 1024:.1f} / {rss1 / 1024:.1f} MB", "")
+    row("kiln RSS before / after scroll", f"{rss0 / 1024:.1f} / {rss1 / 1024:.1f} MB", "")
 
 
 def at_rest():
     print("\n## at rest")
     d = fresh_dir(40, 100, 3600)
-    h = Hosh(d)
+    h = Kiln(d)
     time.sleep(1.5)
     rss = rss_kb([h.pid])
     c0, t0 = cpu_s([h.pid]), time.time()
     time.sleep(10)
     cpu = (cpu_s([h.pid]) - c0) / (time.time() - t0) * 100
     row("idle CPU (40 threads loaded)", f"{cpu:.2f} %", "10 s window")
-    row("hosh RSS (40 threads loaded)", f"{rss / 1024:.1f} MB", "")
+    row("kiln RSS (40 threads loaded)", f"{rss / 1024:.1f} MB", "")
     h.quit()
     d = fresh_dir()
-    h = Hosh(d)
+    h = Kiln(d)
     time.sleep(0.5)
-    row("hosh RSS (empty)", f"{rss_kb([h.pid]) / 1024:.1f} MB", "")
+    row("kiln RSS (empty)", f"{rss_kb([h.pid]) / 1024:.1f} MB", "")
     n = 8
     for i in range(n):
         keys("/new fake")
@@ -380,7 +380,7 @@ def at_rest():
         time.sleep(0.5)
     time.sleep(1)
     pids = tree(h.pid)
-    row(f"hosh RSS with {n} idle agents", f"{rss_kb([h.pid]) / 1024:.1f} MB",
+    row(f"kiln RSS with {n} idle agents", f"{rss_kb([h.pid]) / 1024:.1f} MB",
         f"tree {rss_kb(pids) / 1024:.1f} MB ({len(pids) - 1} child procs)")
     c0, t0 = cpu_s(pids), time.time()
     time.sleep(5)
@@ -389,10 +389,10 @@ def at_rest():
 
 
 def real_agents():
-    print("\n## real agents (one short turn each; model time is the agent's, not hosh's)")
+    print("\n## real agents (one short turn each; model time is the agent's, not kiln's)")
     for kind in ["claude", "codex", "agy"]:
         d = fresh_dir()
-        h = Hosh(d)
+        h = Kiln(d)
         keys(f"/new {kind}")
         key("Enter")
         time.sleep(0.2)
@@ -417,8 +417,8 @@ def real_agents():
         fr = after(m, delta, "frame") if delta else None
         row(f"{kind}: spawn → ready", ms(ready - spawn) if ready else "-", "agent's own startup")
         row(f"{kind}: enter → first word", ms(fr - send) if fr else "-", "mostly model latency")
-        row(f"{kind}: first token → screen", ms(fr - delta) if fr else "-", "hosh")
-        row(f"{kind}: tree RSS idle", f"{idle_rss / 1024:.0f} MB", f"hosh + agent processes ({len(pids) - 1})")
+        row(f"{kind}: first token → screen", ms(fr - delta) if fr else "-", "kiln")
+        row(f"{kind}: tree RSS idle", f"{idle_rss / 1024:.0f} MB", f"kiln + agent processes ({len(pids) - 1})")
         row(f"{kind}: tree CPU idle", f"{idle_cpu:.2f} %", "")
 
 
@@ -436,7 +436,7 @@ if __name__ == "__main__":
         real_agents()
     out = os.path.join(ROOT, f"bench/results-{label}.md")
     with open(out, "w") as f:
-        f.write(f"# hosh bench — {label}\n\n{time.strftime('%Y-%m-%d %H:%M')} · {sh('uname', '-m').strip()} · "
+        f.write(f"# kiln bench — {label}\n\n{time.strftime('%Y-%m-%d %H:%M')} · {sh('uname', '-m').strip()} · "
                 f"{sh('sysctl', '-n', 'machdep.cpu.brand_string').strip()}\n\n| metric | value | note |\n|---|---|---|\n")
         for r in rows:
             f.write(f"| {r[0].strip()} | {r[1]} | {r[2]} |\n")

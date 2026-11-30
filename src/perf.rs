@@ -1,4 +1,4 @@
-//! Opt-in timing marks for benchmarks: `HOSH_TRACE=<file>`.
+//! Opt-in timing marks for benchmarks: `KILN_TRACE=<file>`.
 //!
 //! Marks go into memory and are written once at exit, so tracing adds no I/O
 //! to the hot path. With the variable unset every call is one relaxed load.
@@ -13,7 +13,7 @@ static MARKS: Mutex<Vec<(u64, &'static str, u64)>> = Mutex::new(Vec::new());
 
 pub fn init() {
     ORIGIN.get_or_init(Instant::now);
-    if std::env::var_os("HOSH_TRACE").is_some() {
+    if std::env::var_os("KILN_TRACE").is_some() {
         ON.store(true, Ordering::Relaxed);
     }
 }
@@ -36,7 +36,7 @@ pub fn mark(name: &'static str, value: u64) {
 
 /// Write every mark as `micros name value`, one per line.
 pub fn flush() {
-    let Some(path) = std::env::var_os("HOSH_TRACE") else { return };
+    let Some(path) = std::env::var_os("KILN_TRACE") else { return };
     let Ok(m) = MARKS.lock() else { return };
     let mut s = String::with_capacity(m.len() * 24);
     for (t, name, v) in m.iter() {

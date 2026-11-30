@@ -39,7 +39,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         args.push(r.clone());
     }
     let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
-    p.send(&json!({"type":"control_request","request_id":"hosh-init","request":{"subtype":"initialize"}}))
+    p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
         .await?;
 
     let mut seq = 0u64;
@@ -65,11 +65,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         p.send(&json!({"type":"user","message":{"role":"user","content":content}})).await?;
                     }
                     Cmd::Interrupt => {
-                        p.send(&json!({"type":"control_request","request_id":format!("hosh-{seq}"),
+                        p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"interrupt"}})).await?;
                     }
                     Cmd::SetModel(m) => {
-                        p.send(&json!({"type":"control_request","request_id":format!("hosh-{seq}"),
+                        p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"set_model","model":m}})).await?;
                         emit.send(AgentEvent::Notice(format!("model → {m}")));
                     }
@@ -111,7 +111,7 @@ fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> 
         "system" if v["subtype"] == "init" => {
             emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
         }
-        "control_response" if v["response"]["request_id"] == "hosh-init" => {
+        "control_response" if v["response"]["request_id"] == "kiln-init" => {
             let r = &v["response"]["response"];
             // Claude only announces its session on the first message; the answer to
             // initialize is the earliest sign it's up and listening.

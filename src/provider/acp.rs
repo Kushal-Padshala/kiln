@@ -125,7 +125,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     send_req(&mut pending, "session/resume",
                                         json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
                                 }
-                                // `session/load` replays the whole history; hosh already has it,
+                                // `session/load` replays the whole history; kiln already has it,
                                 // so updates are dropped until the load answers.
                                 (Some(r), false, true) => {
                                     loading = true;
@@ -230,7 +230,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         emit.send(AgentEvent::Approval(permission(id, &v["params"], &client)));
                     } else {
                         p.send(&json!({"jsonrpc":"2.0","id":id,
-                            "error":{"code":-32601,"message":"not supported by hosh"}})).await?;
+                            "error":{"code":-32601,"message":"not supported by kiln"}})).await?;
                     }
                     continue;
                 }

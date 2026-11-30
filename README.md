@@ -1,21 +1,21 @@
-# hosh
+# kiln
 
 A courtyard for your coding agents, in the terminal. Rust + ratatui.
 
-*Hosh* is the shared courtyard of an old Cairo housing block. You look down
+*Kiln* is the shared courtyard of an old Cairo housing block. You look down
 from the roof at night: every thread is a room, and you can tell what each
 agent is doing by how much light its window throws.
 
-hosh drives the agent CLIs you are already signed in to, so it works with
+kiln drives the agent CLIs you are already signed in to, so it works with
 your existing subscriptions — no API keys, no token resale:
 
-| agent    | how hosh talks to it                                     | login it uses           |
+| agent    | how kiln talks to it                                     | login it uses           |
 |----------|----------------------------------------------------------|-------------------------|
 | claude   | `claude -p` stream-json, approvals over stdio            | Claude Pro/Max or API   |
 | codex    | `codex app-server` JSON-RPC (same as the Codex app)      | ChatGPT plan or API     |
 | agy      | `agy acp` — Antigravity (formerly Gemini CLI)            | Google login            |
 | opencode | `opencode acp`                                           | whatever opencode has   |
-| any ACP  | `~/.config/hosh/agents.json` → `{"name": ["cmd","arg"]}` | its own                 |
+| any ACP  | `~/.config/kiln/agents.json` → `{"name": ["cmd","arg"]}` | its own                 |
 | cursor, copilot, grok, droid, goose, kiro, kimi, qwen, vibe, … | ACP, launch args from the public ACP registry; listed when the binary is on PATH | each agent's own login |
 
 ## The screen
@@ -31,7 +31,7 @@ to a row. A window's light is its state:
 | hot white, blinking | needs you (an approval is waiting)      |
 | ember               | failed                                  |
 
-Above the rooms, the answer to the question you opened hosh for is set in
+Above the rooms, the answer to the question you opened kiln for is set in
 big stacked type: `CODEX NEEDS YOU`, `AGY IS DIGGING`, `3 ROOMS DIGGING`,
 `CLAUDE IS DONE`, `ALL QUIET`. Narrower terminals fold the rooms into a
 one-row strip of lit windows.
@@ -46,11 +46,11 @@ in 256-colour terminals (Terminal.app) as well as truecolor.
 ## Getting started
 
 ```
-cargo install --path .        # puts `hosh` in ~/.cargo/bin
-cd your-project && hosh
+cargo install --path .        # puts `kiln` in ~/.cargo/bin
+cd your-project && kiln
 ```
 
-Type anything and press enter: hosh starts your first installed agent and
+Type anything and press enter: kiln starts your first installed agent and
 sends it. Everything else is one of three menus, so there is nothing to
 memorise:
 
@@ -89,7 +89,7 @@ images.
 
 ```
 /new [claude|codex|agy|opencode|<agent>] [wt] [bili] [model]
-        wt   – give the thread its own git worktree on branch hosh/tN
+        wt   – give the thread its own git worktree on branch kiln/tN
         bili – route through billion-context compression
 /model [name] [effort] pick a model (opens the picker with no name)
 /handoff <agent> [note] start a new thread on another agent with this transcript
@@ -110,13 +110,13 @@ Remote Control is unavailable while routed through bili.
 
 ```
 cargo build --release
-./target/release/hosh [dir] [--night|--day]
+./target/release/kiln [dir] [--night|--day]
 ```
 
-Threads persist in SQLite (`~/Library/Application Support/hosh` on macOS,
-`$HOSH_DATA` to override; an old tama database is adopted on first run) and
-resume their agent session on the next message. `HOSH_THEME=day` for the
-noon palette, `HOSH_COLOR=256` to force 256-colour output.
+Threads persist in SQLite (`~/Library/Application Support/kiln` on macOS,
+`$KILN_DATA` to override; an old tama database is adopted on first run) and
+resume their agent session on the next message. `KILN_THEME=day` for the
+noon palette, `KILN_COLOR=256` to force 256-colour output.
 
 ## Why it stays smooth
 
@@ -136,11 +136,11 @@ noon palette, `HOSH_COLOR=256` to force 256-colour output.
   draws like a short one and stays ~15 MB.
 - Threads load their transcript on first view; relaunch reads metadata only.
 - Saves are incremental (changed blocks only, WAL, `synchronous=NORMAL`).
-- Agent processes that sit idle (default 10 min, `HOSH_IDLE_MIN`, `0` = never)
+- Agent processes that sit idle (default 10 min, `KILN_IDLE_MIN`, `0` = never)
   are stopped when their session can resume — claude, codex, and ACP agents
   that advertise resume/load. The next message wakes them with full context.
   This is where the memory is: each signed-in agent CLI is 200–550 MB with its
-  MCP servers; hosh itself is ~5 MB.
+  MCP servers; kiln itself is ~5 MB.
 
 ## Performance
 
@@ -152,14 +152,14 @@ fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`;
 |---|---|---|
 | cold start → first frame | ~4–7 ms | unchanged (run-to-run noise) |
 | relaunch, 40 threads / 7.5k blocks | 61 ms | 9.7 ms |
-| hosh RSS, 40 threads loaded | 37 MB | 9.9 MB |
+| kiln RSS, 40 threads loaded | 37 MB | 9.9 MB |
 | key → frame p99, 3 agents streaming | 44 ms | 1.5 ms |
 | key → frame p99, idle | 0.4 ms | 1.6 ms (still < 1 frame) |
-| hosh CPU, 3 agents × 300 tok/s | 16.6 % | 11.0 % |
+| kiln CPU, 3 agents × 300 tok/s | 16.6 % | 11.0 % |
 | 20k-token reply, draw p50 | 1.6 ms | 0.8 ms |
 | long thread scroll draw p99 | 42 ms | 5.2 ms |
 | idle CPU | 0 % | 0 % |
-| first token → on screen (hosh's part) | | 0.5–10 ms |
+| first token → on screen (kiln's part) | | 0.5–10 ms |
 | codex / claude tree after idle reap | 556 / 509 MB | 4 / 5 MB |
 
 Known: the frame that ends a long reply re-renders it whole (17–40 ms once

@@ -146,7 +146,7 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 pub fn truecolor() -> bool {
     static TC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TC.get_or_init(|| {
-        if let Ok(v) = std::env::var("HOSH_COLOR") {
+        if let Ok(v) = std::env::var("KILN_COLOR") {
             return v != "256";
         }
         let ct = std::env::var("COLORTERM").unwrap_or_default();

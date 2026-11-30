@@ -421,7 +421,7 @@ impl App {
         let mut installed: Vec<(String, bool)> =
             Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
         installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
-        let idle_after = match std::env::var("HOSH_IDLE_MIN").ok().and_then(|v| v.parse::<f64>().ok()) {
+        let idle_after = match std::env::var("KILN_IDLE_MIN").ok().and_then(|v| v.parse::<f64>().ok()) {
             Some(m) if m <= 0.0 => None,
             Some(m) => Some(Duration::from_secs_f64(m * 60.0)),
             None => Some(Duration::from_secs(600)),
@@ -533,9 +533,9 @@ impl App {
         }
     }
 
-    /// Stop agent processes idle longer than `HOSH_IDLE_MIN` (default 10) whose
+    /// Stop agent processes idle longer than `KILN_IDLE_MIN` (default 10) whose
     /// sessions resume, freeing their memory; returns when the next one falls due.
-    /// A one-shot deadline, so an idle hosh still wakes zero times per second.
+    /// A one-shot deadline, so an idle kiln still wakes zero times per second.
     pub fn reap(&mut self) -> Option<Duration> {
         let after = self.idle_after?;
         let mut next: Option<Duration> = None;
@@ -1943,16 +1943,18 @@ pub fn image_paths(s: &str) -> Vec<String> {
     }
 }
 
-/// Extra ACP agents from ~/.config/hosh/agents.json (or the old tama path):
+/// Extra ACP agents from ~/.config/kiln/agents.json (or the old tama path):
 /// {"name": ["cmd", "arg"]}.
 fn load_agents() -> HashMap<String, Vec<String>> {
-    // README documents ~/.config/hosh; also accept the platform config dir, the data dir
-    // ($HOSH_DATA, used by the benchmarks) and the pre-rename tama location.
+    // README documents ~/.config/kiln; also accept the platform config dir, the data dir
+    // ($KILN_DATA, used by the benchmarks) and the pre-rename tama location.
     let mut paths = vec![crate::store::data_dir().join("agents.json")];
     if let Some(h) = dirs::home_dir() {
+        paths.push(h.join(".config/kiln/agents.json"));
         paths.push(h.join(".config/hosh/agents.json"));
     }
     if let Some(d) = dirs::config_dir() {
+        paths.push(d.join("kiln/agents.json"));
         paths.push(d.join("hosh/agents.json"));
         paths.push(d.join("tama/agents.json"));
     }
@@ -1980,7 +1982,7 @@ mod tests {
 
     #[test]
     fn dragged_paths_unescape() {
-        let dir = std::env::temp_dir().join("hosh test dir");
+        let dir = std::env::temp_dir().join("kiln test dir");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("a b.png");
         std::fs::write(&f, b"x").unwrap();

@@ -17,7 +17,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let args = vec!["app-server".to_string()];
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
-        "params":{"clientInfo":{"name":"hosh","version":env!("CARGO_PKG_VERSION")}}}))
+        "params":{"clientInfo":{"name":"kiln","version":env!("CARGO_PKG_VERSION")}}}))
         .await?;
 
     let mut next_id = 10i64;
@@ -144,7 +144,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         })),
                         None => {
                             p.send(&json!({"jsonrpc":"2.0","id":id,
-                                "error":{"code":-32601,"message":"not supported by hosh"}})).await?;
+                                "error":{"code":-32601,"message":"not supported by kiln"}})).await?;
                         }
                     }
                     continue;

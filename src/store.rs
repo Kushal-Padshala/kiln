@@ -7,23 +7,36 @@ use rusqlite::{params, Connection};
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
 
-/// Where hosh keeps its database and worktrees (`$HOSH_DATA` overrides).
+/// Where kiln keeps its database and worktrees (`$KILN_DATA` overrides).
 pub fn data_dir() -> PathBuf {
-    match std::env::var_os("HOSH_DATA") {
+    match std::env::var_os("KILN_DATA") {
         Some(d) => PathBuf::from(d),
-        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("hosh"),
+        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("kiln"),
     }
 }
 
-/// First run after the rename: carry threads over from the old `tama` database.
+/// First run after a rename: carry threads over from the old `hosh` (or `tama`) data dir.
 /// Worktrees stay where they are; each thread stores its cwd as an absolute path.
 fn adopt_old_db(new: &std::path::Path) {
-    if new.exists() || std::env::var_os("HOSH_DATA").is_some() {
+    if new.exists() || std::env::var_os("KILN_DATA").is_some() {
         return;
     }
-    if let Some(old) = dirs::data_dir().map(|d| d.join("tama").join("tama.db")) {
-        if old.exists() {
-            let _ = std::fs::copy(&old, new);
+    let Some(base) = dirs::data_dir() else { return };
+    for (dir, db) in [("hosh", "hosh.db"), ("tama", "tama.db")] {
+        let old = base.join(dir);
+        if old.join(db).exists() {
+            // Fold the WAL into the main file first so the copy is complete.
+            if let Ok(c) = Connection::open(old.join(db)) {
+                let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            let _ = std::fs::copy(old.join(db), new);
+            // Model lists, stars and extra agents come along too.
+            if let Some(parent) = new.parent() {
+                for f in ["models.json", "favorites.json", "agents.json"] {
+                    let _ = std::fs::copy(old.join(f), parent.join(f));
+                }
+            }
+            return;
         }
     }
 }
@@ -36,7 +49,7 @@ impl Store {
     pub fn open() -> anyhow::Result<Store> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir)?;
-        let db = dir.join("hosh.db");
+        let db = dir.join("kiln.db");
         adopt_old_db(&db);
         Store::at(db)
     }
@@ -184,7 +197,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let dir = std::env::temp_dir().join(format!("hosh-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiln-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Store::at(dir.join("t.db")).unwrap();
         let m = ThreadMeta {
@@ -193,7 +206,7 @@ mod tests {
             kind: Kind::Codex,
             model: Some("gpt-5".into()),
             cwd: dir.clone(),
-            branch: Some("hosh/fix".into()),
+            branch: Some("kiln/fix".into()),
             session: Some("abc".into()),
             bili: true,
             effort: Some("high".into()),

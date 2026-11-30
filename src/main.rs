@@ -1,4 +1,4 @@
-//! hosh — a courtyard for your coding agents, in the terminal.
+//! kiln — a courtyard for your coding agents, in the terminal.
 //!
 //! Event-driven: the screen redraws only when something changed, at most
 //! once per frame (~120 fps cap), and ticks only while something animates.
@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let mut night = !std::env::var("HOSH_THEME").is_ok_and(|v| v == "day");
+    let mut night = !std::env::var("KILN_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
     for a in std::env::args().skip(1) {
@@ -83,11 +83,11 @@ async fn run() -> anyhow::Result<()> {
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("hosh [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/hosh/agents.json. Every thread is a room; its window shows its state.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Every thread is a room; its window shows its state.");
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("hosh {}", env!("CARGO_PKG_VERSION"));
+                println!("kiln {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             p => cwd = PathBuf::from(p).canonicalize()?,
@@ -104,7 +104,7 @@ async fn run() -> anyhow::Result<()> {
     drop(ratatui::init());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Out { buf: Vec::with_capacity(64 * 1024), sent: 0 }))?;
     perf::mark("init.term", 0);
-    let exit_after_first = std::env::var_os("HOSH_EXIT_AFTER_FIRST_FRAME").is_some();
+    let exit_after_first = std::env::var_os("KILN_EXIT_AFTER_FIRST_FRAME").is_some();
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     perf::mark("init.kbd", 0);
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);

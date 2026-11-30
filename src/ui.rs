@@ -1,10 +1,10 @@
-//! Drawing. hosh is a housing-block courtyard seen from the roof at night.
+//! Drawing. kiln is a housing-block courtyard seen from the roof at night.
 //!
 //! Every thread is a room, and a room's state is how much light its window
 //! throws: dark when idle, a low glow when it has news for you, steady
 //! tungsten while it digs (brighter the more it is doing), a hot blinking
 //! white when it needs you, an ember when it failed. The one question you open
-//! hosh to answer — who needs me? — is printed in big stacked words above the
+//! kiln to answer — who needs me? — is printed in big stacked words above the
 //! rooms. The transcript is dug in strata: each turn is a layer, numbered.
 //!
 //! ≥120 columns: the court (statement + rooms, low and off to the left) beside
@@ -35,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         buf.set_style(area, Style::new().bg(pal.ground).fg(pal.ink));
     }
     if area.height < 8 || area.width < 30 {
-        f.buffer_mut().set_string(area.x, area.y, "hosh needs a bigger window", Style::new().fg(pal.ink));
+        f.buffer_mut().set_string(area.x, area.y, "kiln needs a bigger window", Style::new().fg(pal.ink));
         return;
     }
     app.panes.clear();
@@ -253,7 +253,7 @@ fn draw_court(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         .unwrap_or_else(|| app.cwd.clone())
         .to_string_lossy()
         .replace(&dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default(), "~");
-    buf.set_string(r.x + 2, r.y + 1, " hosh ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
+    buf.set_string(r.x + 2, r.y + 1, " kiln ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
     buf.set_string(r.x + 9, r.y + 1, format!(" {} ", tail(&where_, r.width as usize - 12)), Style::new().fg(pal.dim).bg(pal.ground));
 
     // Rooms, low: rows of two, three lines each, a lattice row between.

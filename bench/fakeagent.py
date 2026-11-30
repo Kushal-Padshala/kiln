@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic ACP agent for hosh benchmarks. No model, no network.
+"""Deterministic ACP agent for kiln benchmarks. No model, no network.
 
 Prompt commands (first word):
   stream N R   N tokens at R tokens/s (R=0: as fast as possible)
