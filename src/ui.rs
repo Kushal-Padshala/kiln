@@ -355,7 +355,7 @@ fn draw_room(buf: &mut Buffer, r: Rect, app: &App, i: usize, pal: &Pal) {
     buf.set_string(r.x + 2, r.y, fit(name, w - 3), base.add_modifier(Modifier::BOLD));
     let title_style = if focused { base.add_modifier(Modifier::BOLD) } else { base };
     buf.set_string(r.x + 2, r.y + 1, fit(&t.meta.title, w - 3), title_style);
-    let lanes = app.lanes(t.meta.id).len();
+    let lanes = app.threads.iter().filter(|l| l.meta.parent == Some(t.meta.id)).count();
     let badge = if lanes == 0 {
         String::new()
     } else {

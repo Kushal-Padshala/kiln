@@ -190,8 +190,6 @@ pub struct Thread {
     diff_again: bool,
     /// A file the first message should point at (an ACP fork's earlier conversation).
     pub pending_note: Option<String>,
-    /// Next start resumes `meta.session` as a copy (fork) rather than the session itself.
-    pub fork: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +264,6 @@ impl Thread {
             live: None,
             diffing: false,
             diff_again: false,
-            fork: false,
             pending_note: None,
         }
     }
@@ -963,9 +960,10 @@ impl App {
             cwd: t.meta.cwd.clone(),
             model: t.meta.model.clone(),
             bili: t.meta.bili,
-            resume: t.meta.session.clone(),
+            // `fork:<id>` (persisted) means: still a copy of <id> waiting for its own session.
+            resume: t.meta.session.as_deref().map(|s| s.strip_prefix("fork:").unwrap_or(s).to_string()),
             effort: t.meta.effort.clone(),
-            fork: std::mem::take(&mut t.fork),
+            fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
         };
         t.starting = true;
         t.asleep = false;
@@ -1179,8 +1177,9 @@ impl App {
             t.set_blocks(blocks);
             t.dirty_from = 0;
             if native {
-                t.meta.session = session;
-                t.fork = true;
+                // Persisted, so a quit or reap before the first message still forks on wake
+                // rather than resuming the parent's session itself.
+                t.meta.session = session.map(|s| if s.starts_with("fork:") { s } else { format!("fork:{s}") });
             }
             t.push(Block::Notice("forked here — the room above is untouched".into()));
         }

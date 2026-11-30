@@ -99,15 +99,17 @@ A room can grow lanes, shown as tabs under its header (`◆ main  ⡿ Explore…
   and tool calls go to a read-only lane instead of filling the main
   transcript. The tab spins while it works and turns ✓/✗ when the task ends;
   its final line is the bill (tools, tokens, time). Background subagents keep
-  their room awake: idle reaping skips a room with a lane still running.
+  their room awake: idle reaping skips a room with a lane still running
+  (untested live with a backgrounded subagent).
   Codex child threads are routed the same way (their `turn/completed` no longer
   ends the parent's turn); codex spawning is behind an unstable feature flag,
   so that path is untested live.
 - **Side chats** (`/side`) are a fresh session of the same agent in the same
   folder: ask a question without polluting the main thread.
 - **Forks** (`/fork`) copy the conversation (claude `--fork-session`, codex
-  `thread/fork`, ACP agents get the transcript as a handoff file) so you can
-  try another approach; the room above is left untouched.
+  `thread/fork`, ACP agents get the transcript as a handoff file — the ACP
+  path is untested live) so you can try another approach; the room above is
+  left untouched. A fork you quit before messaging still forks when woken.
 
 Side chats and forks share the room's folder, and say so. Start the room with
 `wt` if lanes should not touch each other's files.
