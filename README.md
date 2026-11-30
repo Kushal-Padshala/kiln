@@ -105,8 +105,9 @@ noon palette, `HOSH_COLOR=256` to force 256-colour output.
   scrolling) at ~120 fps only while something glides. Nothing ticks while
   nothing moves: 0% CPU idle.
 - Rendered markdown and highlighting are cached per message and width. A
-  streaming reply re-renders only its tail after the last closed paragraph, so
-  a long answer costs the same per token at the end as at the start.
+  streaming reply re-renders only its tail after the last closed paragraph: a
+  50 KB markdown reply streamed over 346 frames draws in 1.28 ms at the start
+  and 1.36 ms at the end.
 - The transcript is measured from the bottom up, only as far as the view
   reaches, and line caches far off screen are dropped: a 3,600-block thread
   draws like a short one and stays ~15 MB.
@@ -126,14 +127,18 @@ fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`;
 
 | | before | after |
 |---|---|---|
-| cold start → first frame | 5.6 ms | 6.6 ms |
+| cold start → first frame | ~4–7 ms | unchanged (run-to-run noise) |
 | relaunch, 40 threads / 7.5k blocks | 61 ms | 9.7 ms |
 | hosh RSS, 40 threads loaded | 37 MB | 9.9 MB |
 | key → frame p99, 3 agents streaming | 44 ms | 1.5 ms |
+| key → frame p99, idle | 0.4 ms | 1.6 ms (still < 1 frame) |
 | hosh CPU, 3 agents × 300 tok/s | 16.6 % | 11.0 % |
-| 20k-token reply, draw at end | 3.0 ms | 1.2 ms |
+| 20k-token reply, draw p50 | 1.6 ms | 0.8 ms |
 | long thread scroll draw p99 | 42 ms | 5.2 ms |
 | idle CPU | 0 % | 0 % |
 | first token → on screen (hosh's part) | | 0.5–10 ms |
 | codex / claude tree after idle reap | 556 / 509 MB | 4 / 5 MB |
+
+Known: the frame that ends a long reply re-renders it whole (17–40 ms once
+for a 50 KB answer).
 

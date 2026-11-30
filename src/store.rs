@@ -208,6 +208,23 @@ mod tests {
         assert_eq!(s.blocks(7).unwrap().len(), 1);
         s.save(&m, &[], None).unwrap();
         assert_eq!(s.blocks(7).unwrap().len(), 1);
+        // A tool finishing and an assistant reply growing, saved from the first changed block.
+        let mut live = vec![
+            Block::User("go".into()),
+            Block::Tool { id: "t".into(), title: "read".into(), detail: "a.rs".into(), state: ToolState::Running, output: String::new() },
+            Block::Assistant("par".into()),
+        ];
+        s.save(&m, &live, Some(0)).unwrap();
+        live[1] = Block::Tool { id: "t".into(), title: "read".into(), detail: "a.rs".into(), state: ToolState::Ok, output: "ok".into() };
+        live[2] = Block::Assistant("partial and then the rest".into());
+        s.save(&m, &live, Some(1)).unwrap();
+        let b = s.blocks(7).unwrap();
+        assert_eq!(b.len(), 3);
+        assert!(matches!(&b[1], Block::Tool { state: ToolState::Ok, output, .. } if output == "ok"));
+        assert!(matches!(&b[2], Block::Assistant(t) if t == "partial and then the rest"));
+        live.pop();
+        s.save(&m, &live, Some(live.len())).unwrap();
+        assert_eq!(s.blocks(7).unwrap().len(), 2);
         std::fs::remove_dir_all(dir).ok();
     }
 }
