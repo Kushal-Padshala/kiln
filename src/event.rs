@@ -26,7 +26,8 @@ pub struct ApprovalReq {
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     /// Process is up; `session` is the provider-side id used for resume.
-    Ready { session: String },
+    /// `resumable`: the session survives a restart, so an idle process may be reaped.
+    Ready { session: String, resumable: bool },
     TextDelta(String),
     ThinkingDelta(String),
     ToolStart { id: String, title: String, detail: String },

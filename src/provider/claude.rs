@@ -103,7 +103,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
 fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> {
     match v["type"].as_str()? {
         "system" if v["subtype"] == "init" => {
-            emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into() });
+            emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
         }
         "stream_event" => {
             let e = &v["event"];

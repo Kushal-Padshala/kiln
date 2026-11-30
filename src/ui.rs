@@ -185,8 +185,10 @@ fn state_word(t: &Thread) -> String {
         "failed".into()
     } else if t.unread {
         "news".into()
-    } else if t.tx.is_none() && t.blocks.is_empty() {
+    } else if t.tx.is_none() && t.loaded && t.blocks.is_empty() {
         "empty".into()
+    } else if t.asleep {
+        format!("asleep {clock}")
     } else {
         format!("quiet {clock}")
     }
@@ -545,6 +547,7 @@ fn draw_panes(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, wide: bool) {
 
 /// One thread: a header band, then the transcript in strata.
 fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, pal: &Pal) {
+    app.ensure_loaded(i);
     let split = app.split.is_some();
     let step = app.step();
     let header = Rect::new(r.x, r.y, r.width, 1);
@@ -563,10 +566,13 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     buf.set_string(header.x + 1, header.y, " ", Style::new().bg(wbg));
     let mut x = header.x + 3;
     let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
-    let title = fit(&t.meta.title, (r.width as usize / 2).max(10));
+    let title = fit(&t.meta.title, (r.width as usize / 3).max(12));
     buf.set_string(x, header.y, &title, title_st);
     x += title.width() as u16 + 2;
     let mut meta = vec![t.meta.kind.name().to_string()];
+    if t.asleep {
+        meta.push("asleep".into());
+    }
     if let Some(m) = &t.meta.model {
         meta.push(m.clone());
     }
@@ -576,23 +582,39 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     if t.meta.bili {
         meta.push("bili".into());
     }
-    let mut right: Vec<Span> = Vec::new();
+    // Right side, most useful first; each group shows only if it still leaves
+    // the title and kind readable.
+    let mut groups: Vec<Vec<Span>> = Vec::new();
+    if let (Some(p), false) = (&t.pace, t.busy) {
+        groups.push(vec![Span::styled(format!(" {p} "), hs.fg(pal.dim))]);
+    }
     if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
         let pct = (used * 100 / size).min(100);
         let cells = 8usize;
         let fill = ((pct as usize * cells) + 50) / 100;
-        right.push(Span::styled("ctx ", hs.fg(pal.dim)));
-        right.push(Span::styled("━".repeat(fill), hs.fg(if pct > 85 { pal.ember } else { pal.ink })));
-        right.push(Span::styled("━".repeat(cells - fill), hs.fg(pal.haze)));
-        right.push(Span::styled(format!(" {pct}% "), hs.fg(pal.dim)));
+        groups.push(vec![
+            Span::styled(" ctx ", hs.fg(pal.dim)),
+            Span::styled("━".repeat(fill), hs.fg(if pct > 85 { pal.ember } else { pal.ink })),
+            Span::styled("━".repeat(cells - fill), hs.fg(pal.haze)),
+            Span::styled(format!(" {pct}% "), hs.fg(pal.dim)),
+        ]);
     }
     if let Some(u) = t.usage.as_ref().or(t.quota.as_ref()) {
-        right.push(Span::styled(format!(" {u} "), hs.fg(pal.dim)));
+        groups.push(vec![Span::styled(format!(" {u} "), hs.fg(pal.dim))]);
     }
-    let rw: usize = right.iter().map(|s| s.content.width()).sum();
+    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4;
+    let mut right: Vec<Span> = Vec::new();
+    let mut rw = 0usize;
+    for g in groups {
+        let w: usize = g.iter().map(|s| s.content.width()).sum();
+        if keep + rw + w < r.width as usize {
+            rw += w;
+            right.extend(g);
+        }
+    }
     let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
     buf.set_string(x, header.y, fit(&meta.join(" · "), room), hs.fg(mix(hue, pal.ink, 0.25)));
-    if rw > 0 && rw + 20 < r.width as usize {
+    if rw > 0 {
         buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
     }
 
@@ -603,36 +625,49 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     let margin = 2u16;
     let width = body.width.saturating_sub(margin * 2).max(10);
     let n = t.blocks.len();
-    let mut heights = Vec::with_capacity(n);
-    let mut turns = Vec::with_capacity(n);
-    let mut turn = 0usize;
-    for k in 0..n {
+    // The live dig line under the last block while the agent works.
+    let live = t.busy || t.starting;
+    let view = body.height as usize;
+    // Measure from the bottom up, only as far as the view reaches. Scrolled to the
+    // newest turn, a 3,000-block thread costs the same as a 3-block one.
+    let want = t.scroll.max(t.shown.ceil() as usize) + view;
+    let mut acc = if live { 2 } else { 0 };
+    let mut top = n;
+    let mut vis: Vec<(usize, usize)> = Vec::new();
+    let total_turns = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
+    let mut tn = total_turns; // turn number of block `top` (users in 0..=top)
+    while top > 0 && acc < want {
+        top -= 1;
+        let streaming = t.busy && top + 1 == n;
+        let this = tn;
+        if matches!(t.blocks[top], Block::User(_)) {
+            tn -= 1;
+        }
+        let h = t.height(top, width, streaming, |b| render_block(b, width, pal, hue, this), |s| md::render(s, width as usize, pal))
+            + gap_before(&t.blocks, top);
+        acc += h;
+        vis.push((top, h));
+    }
+    vis.reverse();
+    if top == 0 {
+        let max_scroll = acc.saturating_sub(view);
+        t.scroll = t.scroll.min(max_scroll);
+        t.shown = t.shown.min(max_scroll as f32);
+    }
+    let scroll = t.shown.round() as usize;
+    let end = acc - scroll.min(acc);
+    let start = end.saturating_sub(view);
+    let mut turn = tn;
+
+    let mut line_no = 0usize;
+    let mut y = body.y + if acc < view { (view - acc) as u16 } else { 0 };
+    let mut top_turn = 0usize;
+    let mut first_drawn = usize::MAX;
+    let mut last_drawn = 0;
+    for &(k, h) in &vis {
         if matches!(t.blocks[k], Block::User(_)) {
             turn += 1;
         }
-        let gap = gap_before(&t.blocks, k);
-        let tn = turn;
-        let h = t.lines(k, width, |b| render_block(b, width, pal, hue, tn)).len() + gap;
-        heights.push(h);
-        turns.push(turn);
-    }
-    let total_turns = turn;
-    // The live dig line under the last block while the agent works.
-    let live = t.busy || t.starting;
-    let total: usize = heights.iter().sum::<usize>() + if live { 2 } else { 0 };
-    let view = body.height as usize;
-    let max_scroll = total.saturating_sub(view);
-    t.scroll = t.scroll.min(max_scroll);
-    t.shown = t.shown.min(max_scroll as f32);
-    let scroll = t.shown.round() as usize;
-    let end = total - scroll;
-    let start = end.saturating_sub(view);
-
-    let mut line_no = 0usize;
-    let mut y = body.y + if total < view { (view - total) as u16 } else { 0 };
-    let mut top_turn = 0usize;
-    for k in 0..n {
-        let h = heights[k];
         if line_no + h <= start {
             line_no += h;
             continue;
@@ -641,26 +676,34 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
             break;
         }
         if top_turn == 0 {
-            top_turn = turns[k].max(1);
+            top_turn = turn.max(1);
         }
+        first_drawn = first_drawn.min(k);
+        last_drawn = k;
         let gap = gap_before(&t.blocks, k);
-        let tn = turns[k];
-        let lines = t.lines(k, width, |b| render_block(b, width, pal, hue, tn));
+        let tn = turn;
+        let streaming = t.busy && k + 1 == n;
+        let lines = t.lines(k, width, streaming, |b| render_block(b, width, pal, hue, tn), |s| md::render(s, width as usize, pal));
         for j in 0..h {
             let ln = line_no + j;
             if ln < start || ln >= end {
                 continue;
             }
             if j >= gap {
-                buf.set_line(body.x + margin, y, &lines[j - gap], width);
+                if let Some(l) = lines.get(j - gap) {
+                    buf.set_line(body.x + margin, y, l, width);
+                }
             }
             y += 1;
         }
         line_no += h;
     }
+    if first_drawn != usize::MAX {
+        t.evict(first_drawn.saturating_sub(64)..last_drawn + 64);
+    }
     if live && end > line_no + 1 {
         let secs = t.since.elapsed().as_secs();
-        let word = if t.starting { format!("waking {}", t.meta.kind.name()) } else { format!("digging {}", clock(secs)) };
+        let word = if t.starting { format!("waking {} {:.1}s", t.meta.kind.name(), t.since.elapsed().as_secs_f32()) } else { format!("digging {}", clock(secs)) };
         let ly = y + 1;
         if ly < body.bottom() {
             buf.set_string(body.x + margin, ly, SPIN[(step % 8) as usize], Style::new().fg(pal.beacon));
@@ -723,11 +766,12 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, turn: usize) -> Ve
         }
         Block::Image(path) => {
             let name = path.rsplit('/').next().unwrap_or(path);
+            let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_else(|_| "missing".into());
             vec![Line::from(vec![
                 Span::raw("  "),
                 Span::styled(" ▣ ", Style::new().fg(pal.on_light).bg(hue)),
-                Span::styled(format!(" {name} "), Style::new().fg(pal.ink)),
-                Span::styled(fit(path, w.saturating_sub(name.width() + 8)), Style::new().fg(pal.dim)),
+                Span::styled(format!(" {} ", fit(name, w.saturating_sub(16))), Style::new().fg(pal.ink)),
+                Span::styled(size, Style::new().fg(pal.dim)),
             ])]
         }
         Block::Assistant(text) => md::render(text, w, pal),
@@ -1095,5 +1139,13 @@ mod tests {
         assert_eq!(fit_scale("DIGGING", 35, 3), 1);
         assert_eq!(fit_scale("YOU", 35, 3), 3);
         assert_eq!(glyph_h(1), 3);
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.0} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
     }
 }

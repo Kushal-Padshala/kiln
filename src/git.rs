@@ -19,12 +19,35 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Top of the work tree containing `dir`, found by walking up to `.git`
+/// (a directory, or a file in worktrees). No subprocess: this runs on the UI thread.
 pub fn root(dir: &Path) -> Option<PathBuf> {
-    run(dir, "git", &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
+    let mut d = dir.canonicalize().ok()?;
+    loop {
+        if d.join(".git").exists() {
+            return Some(d);
+        }
+        if !d.pop() {
+            return None;
+        }
+    }
 }
 
+/// Current branch, read from HEAD (following a worktree's `gitdir:` pointer).
 pub fn branch(dir: &Path) -> Option<String> {
-    run(dir, "git", &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
+    let dot = root(dir)?.join(".git");
+    let gitdir = if dot.is_file() {
+        let s = std::fs::read_to_string(&dot).ok()?;
+        let p = PathBuf::from(s.strip_prefix("gitdir:")?.trim());
+        if p.is_absolute() { p } else { dot.parent()?.join(p) }
+    } else {
+        dot
+    };
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    match head.trim().strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => Some("HEAD".into()),
+    }
 }
 
 /// New worktree on branch `hosh/<slug>` under the data dir.

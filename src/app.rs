@@ -92,8 +92,19 @@ impl Trail {
 pub struct Thread {
     pub meta: ThreadMeta,
     pub blocks: Vec<Block>,
+    /// Blocks are read from the store the first time the thread is shown.
+    pub loaded: bool,
+    /// Lowest block index changed since the last save (`usize::MAX`: clean).
+    dirty_from: usize,
     vers: Vec<u64>,
+    /// Rendered lines per block, kept only near what was last on screen.
     cache: Vec<Option<(u64, u16, Vec<Line<'static>>)>>,
+    /// Rendered height per block (version, width, rows); survives cache eviction.
+    heights: Vec<(u64, u16, u32)>,
+    cached: usize,
+    /// Incremental render of the reply still streaming: (block, width, bytes rendered,
+    /// lines from those bytes, scan position, inside a fence, last safe cut).
+    stream: Option<StreamCache>,
     pub tx: Option<UnboundedSender<Cmd>>,
     pub busy: bool,
     pub starting: bool,
@@ -103,6 +114,15 @@ pub struct Thread {
     pub trail: Trail,
     pub quota: Option<String>,
     pub usage: Option<String>,
+    /// Last turn's speed: "first word 1.2s · ~48 tok/s".
+    pub pace: Option<String>,
+    /// The agent can pick this session up again after its process is stopped.
+    resumable: bool,
+    /// Process stopped after sitting idle; the next message wakes it with resume.
+    pub asleep: bool,
+    sent_at: Option<Instant>,
+    first_at: Option<Instant>,
+    out_bytes: usize,
     /// Target scroll (lines up from the bottom) and the eased position drawn.
     pub scroll: usize,
     pub shown: f32,
@@ -118,14 +138,51 @@ pub struct Thread {
     interrupting: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StreamCache {
+    block: usize,
+    width: u16,
+    upto: usize,
+    prefix_lines: usize,
+    scanned: usize,
+    in_fence: bool,
+    safe: usize,
+}
+
+/// Where a streaming reply can be cut so the part before renders on its own:
+/// after a blank line, outside a code fence, before an unindented line.
+/// Scans only complete lines past `c.scanned`.
+fn advance_cut(text: &str, c: &mut StreamCache) {
+    let bytes = text.as_bytes();
+    while let Some(nl) = text[c.scanned..].find('\n') {
+        let start = c.scanned;
+        let end = start + nl;
+        let line = &text[start..end];
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            c.in_fence = !c.in_fence;
+        }
+        let next = end + 1;
+        if !c.in_fence && line.trim().is_empty() && start > 0 && next < bytes.len() && !matches!(bytes[next], b' ' | b'\t' | b'\n') {
+            c.safe = next;
+        }
+        c.scanned = next;
+    }
+}
+
 impl Thread {
-    fn new(meta: ThreadMeta, blocks: Vec<Block>) -> Thread {
+    fn new(meta: ThreadMeta, blocks: Vec<Block>, loaded: bool) -> Thread {
         let n = blocks.len();
         Thread {
             meta,
             blocks,
+            loaded,
+            dirty_from: usize::MAX,
             vers: vec![0; n],
             cache: vec![None; n],
+            heights: vec![(u64::MAX, 0, 0); n],
+            cached: 0,
+            stream: None,
             tx: None,
             busy: false,
             starting: false,
@@ -135,6 +192,12 @@ impl Thread {
             trail: Trail::new(),
             quota: None,
             usage: None,
+            pace: None,
+            resumable: false,
+            asleep: false,
+            sent_at: None,
+            first_at: None,
+            out_bytes: 0,
             scroll: 0,
             shown: 0.0,
             queue: Vec::new(),
@@ -146,14 +209,34 @@ impl Thread {
         }
     }
 
+    /// Install blocks read from the store.
+    pub fn set_blocks(&mut self, blocks: Vec<Block>) {
+        let n = blocks.len();
+        self.blocks = blocks;
+        self.vers = vec![0; n];
+        self.cache = vec![None; n];
+        self.heights = vec![(u64::MAX, 0, 0); n];
+        self.cached = 0;
+        self.loaded = true;
+    }
+
     fn push(&mut self, b: Block) {
+        // The streamed reply is complete: render it once in full.
+        if let Some(c) = self.stream.take() {
+            if c.block < self.vers.len() {
+                self.vers[c.block] += 1;
+            }
+        }
+        self.dirty_from = self.dirty_from.min(self.blocks.len());
         self.blocks.push(b);
         self.vers.push(0);
         self.cache.push(None);
+        self.heights.push((u64::MAX, 0, 0));
     }
 
     fn touch(&mut self, i: usize) {
         self.vers[i] += 1;
+        self.dirty_from = self.dirty_from.min(i);
     }
 
     fn append_text(&mut self, t: &str) {
@@ -176,15 +259,81 @@ impl Thread {
         }
     }
 
-    /// Cached rendered lines for block `i` at `width`.
-    pub fn lines(&mut self, i: usize, width: u16, render: impl FnOnce(&Block) -> Vec<Line<'static>>) -> &[Line<'static>] {
+    /// Rendered rows of block `i` at `width` (renders once, then remembered).
+    pub fn height(&mut self, i: usize, width: u16, streaming: bool, render: impl FnOnce(&Block) -> Vec<Line<'static>>, md: impl Fn(&str) -> Vec<Line<'static>>) -> usize {
+        let (v, w, h) = self.heights[i];
+        if v == self.vers[i] && w == width {
+            return h as usize;
+        }
+        self.lines(i, width, streaming, render, md).len()
+    }
+
+    /// Cached rendered lines for block `i` at `width`. A reply still streaming
+    /// re-renders only its tail past the last safe cut, so long replies stay linear.
+    pub fn lines(&mut self, i: usize, width: u16, streaming: bool, render: impl FnOnce(&Block) -> Vec<Line<'static>>, md: impl Fn(&str) -> Vec<Line<'static>>) -> &[Line<'static>] {
         let v = self.vers[i];
         let fresh = matches!(&self.cache[i], Some((cv, cw, _)) if *cv == v && *cw == width);
         if !fresh {
-            let lines = render(&self.blocks[i]);
+            if self.cache[i].is_none() {
+                self.cached += 1;
+            }
+            let lines = match (&self.blocks[i], streaming) {
+                (Block::Assistant(text), true) => {
+                    let mut c = match self.stream {
+                        Some(c) if c.block == i && c.width == width => c,
+                        _ => StreamCache { block: i, width, upto: 0, prefix_lines: 0, scanned: 0, in_fence: false, safe: 0 },
+                    };
+                    let mut out = match self.cache[i].take() {
+                        Some((_, cw, l)) if cw == width && c.upto > 0 => l,
+                        _ => {
+                            c.upto = 0;
+                            c.prefix_lines = 0;
+                            Vec::new()
+                        }
+                    };
+                    out.truncate(c.prefix_lines);
+                    advance_cut(text, &mut c);
+                    if c.safe > c.upto {
+                        let more = md(&text[c.upto..c.safe]);
+                        if !out.is_empty() && !more.is_empty() {
+                            out.push(Line::default());
+                        }
+                        out.extend(more);
+                        c.upto = c.safe;
+                        c.prefix_lines = out.len();
+                    }
+                    let tail = md(&text[c.upto..]);
+                    if !out.is_empty() && !tail.is_empty() {
+                        out.push(Line::default());
+                    }
+                    out.extend(tail);
+                    self.stream = Some(c);
+                    out
+                }
+                (b, _) => {
+                    if self.stream.is_some_and(|c| c.block == i) {
+                        self.stream = None;
+                    }
+                    render(b)
+                }
+            };
+            self.heights[i] = (v, width, lines.len() as u32);
             self.cache[i] = Some((v, width, lines));
         }
         &self.cache[i].as_ref().unwrap().2
+    }
+
+    /// Forget rendered lines for blocks outside `keep` once many are cached;
+    /// heights stay, so scrolling math never re-renders them.
+    pub fn evict(&mut self, keep: std::ops::Range<usize>) {
+        if self.cached <= 256 {
+            return;
+        }
+        for k in 0..self.cache.len() {
+            if !keep.contains(&k) && self.cache[k].take().is_some() {
+                self.cached -= 1;
+            }
+        }
     }
 
     /// Drop every cached render (palette switch).
@@ -192,6 +341,7 @@ impl Thread {
         for v in self.vers.iter_mut() {
             *v += 1;
         }
+        self.stream = None;
     }
 
     pub fn needs_you(&self) -> bool {
@@ -205,6 +355,7 @@ pub enum View {
 }
 
 pub struct App {
+    idle_after: Option<Duration>,
     pub pal: Pal,
     pub threads: Vec<Thread>,
     pub focus: usize,
@@ -241,8 +392,13 @@ impl App {
         let mut threads = Vec::new();
         if let Some(s) = &store {
             if let Ok(saved) = s.load() {
-                for (m, b) in saved {
-                    threads.push(Thread::new(m, b));
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                for (m, updated) in saved {
+                    let mut t = Thread::new(m, Vec::new(), false);
+                    // Room clocks continue from when the thread last changed, not from launch.
+                    let ago = Duration::from_secs(now.saturating_sub(updated));
+                    t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
+                    threads.push(t);
                 }
             }
         }
@@ -251,7 +407,13 @@ impl App {
         let mut installed: Vec<(String, bool)> =
             Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
         installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
-        App {
+        let idle_after = match std::env::var("HOSH_IDLE_MIN").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(m) if m <= 0.0 => None,
+            Some(m) => Some(Duration::from_secs_f64(m * 60.0)),
+            None => Some(Duration::from_secs(600)),
+        };
+        let mut app = App {
+            idle_after,
             pal,
             threads,
             focus,
@@ -278,7 +440,9 @@ impl App {
             split: None,
             panes: Vec::new(),
             rooms: Vec::new(),
-        }
+        };
+        app.ensure_loaded(app.focus);
+        app
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -339,10 +503,47 @@ impl App {
         self.flash = Some((s.into(), Instant::now()));
     }
 
+    /// Persist thread `i`: its row, plus only the blocks changed since the last save.
     fn save(&mut self, i: usize) {
-        if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get(i)) {
-            let _ = store.save(&t.meta, &t.blocks);
+        if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get_mut(i)) {
+            let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
+            if store.save(&t.meta, &t.blocks, from).is_ok() {
+                t.dirty_from = usize::MAX;
+            }
         }
+    }
+
+    /// Stop agent processes idle longer than `HOSH_IDLE_MIN` (default 10) whose
+    /// sessions resume, freeing their memory; returns when the next one falls due.
+    /// A one-shot deadline, so an idle hosh still wakes zero times per second.
+    pub fn reap(&mut self) -> Option<Duration> {
+        let after = self.idle_after?;
+        let mut next: Option<Duration> = None;
+        for t in &mut self.threads {
+            if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() {
+                continue;
+            }
+            let idle = t.since.elapsed().min(t.heard.elapsed());
+            if idle >= after {
+                t.tx = None; // closes the command channel; the provider task exits and kills the process
+                t.asleep = true;
+                self.dirty = true;
+            } else {
+                let left = after - idle;
+                next = Some(next.map_or(left, |n| n.min(left)));
+            }
+        }
+        next
+    }
+
+    /// Read a thread's transcript the first time it is needed.
+    pub fn ensure_loaded(&mut self, i: usize) {
+        let Some(t) = self.threads.get_mut(i) else { return };
+        if t.loaded {
+            return;
+        }
+        let blocks = self.store.as_ref().and_then(|s| s.blocks(t.meta.id).ok()).unwrap_or_default();
+        t.set_blocks(blocks);
     }
 
     pub fn save_all(&mut self) {
@@ -382,28 +583,38 @@ impl App {
 
     fn on_agent(&mut self, id: ThreadId, ev: AgentEvent) {
         let Some(i) = self.idx(id) else { return };
+        self.ensure_loaded(i);
         let bucket = self.bucket();
         let focused = i == self.focus;
         let t = &mut self.threads[i];
         match ev {
-            AgentEvent::Ready { session } => {
+            AgentEvent::Ready { session, resumable } => {
+                crate::perf::mark("ready", id);
                 t.starting = false;
+                t.resumable = resumable;
+                t.asleep = false;
                 if !session.is_empty() {
                     t.meta.session = Some(session);
                 }
                 self.save(i);
             }
             AgentEvent::TextDelta(s) => {
+                crate::perf::mark("delta", s.len() as u64);
                 t.heard = Instant::now();
+                t.first_at.get_or_insert(t.heard);
+                t.out_bytes += s.len();
                 t.trail.add(bucket, s.len() as f32);
                 t.append_text(&s);
             }
             AgentEvent::ThinkingDelta(s) => {
+                t.first_at.get_or_insert_with(Instant::now);
+                t.out_bytes += s.len();
                 t.trail.add(bucket, s.len() as f32 * 0.5);
                 t.append_thinking(&s);
             }
             AgentEvent::ToolStart { id, title, detail } => {
                 t.heard = Instant::now();
+                t.first_at.get_or_insert(t.heard);
                 t.trail.add(bucket, 60.0);
                 t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
             }
@@ -428,18 +639,29 @@ impl App {
             }
             AgentEvent::ApprovalGone => t.approvals.clear(),
             AgentEvent::TurnDone { usage } => {
+                crate::perf::mark("done", id);
                 if std::mem::take(&mut t.interrupting) {
                     t.push(Block::Notice("interrupted".into()));
                 }
                 t.busy = false;
                 t.since = Instant::now();
+                if let (Some(sent), Some(first)) = (t.sent_at.take(), t.first_at.take()) {
+                    let secs = t.since.duration_since(first).as_secs_f32();
+                    // ~4 bytes per token: an estimate, labelled as one.
+                    let rate = if secs > 0.3 { format!(" · ~{:.0} tok/s", t.out_bytes as f32 / 4.0 / secs) } else { String::new() };
+                    t.pace = Some(format!("first word {:.1}s{rate}", first.duration_since(sent).as_secs_f32()));
+                }
                 if usage.is_some() {
                     t.usage = usage;
                 }
-                for b in t.blocks.iter_mut() {
-                    if let Block::Tool { state: s @ ToolState::Running, .. } = b {
+                for j in 0..t.blocks.len() {
+                    if let Block::Tool { state: s @ ToolState::Running, .. } = &mut t.blocks[j] {
                         *s = ToolState::Failed;
+                        t.touch(j);
                     }
+                }
+                if let Some(c) = t.stream.take() {
+                    t.touch(c.block);
                 }
                 t.unread = !focused;
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
@@ -489,6 +711,11 @@ impl App {
             resume: t.meta.session.clone(),
         };
         t.starting = true;
+        t.asleep = false;
+        if !t.busy {
+            t.since = Instant::now();
+        }
+        crate::perf::mark("spawn", t.meta.id);
         t.tx = Some(provider::spawn(t.meta.id, spec, self.out.clone()));
     }
 
@@ -503,6 +730,9 @@ impl App {
         t.interrupting = false;
         t.busy = true;
         t.since = Instant::now();
+        t.sent_at = Some(t.since);
+        t.first_at = None;
+        t.out_bytes = 0;
         t.scroll = 0;
         t.heard = Instant::now();
         t.trail.add(bucket, 20.0);
@@ -513,7 +743,9 @@ impl App {
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Prompt { text, images });
         }
+        crate::perf::mark("send", t.meta.id);
         self.save(i);
+        crate::perf::mark("saved", 0);
     }
 
     fn new_thread(&mut self, kind: Kind, model: Option<String>, worktree: bool, bili: bool, cwd: Option<PathBuf>) -> usize {
@@ -543,7 +775,7 @@ impl App {
             session: None,
             bili,
         };
-        let mut t = Thread::new(meta, Vec::new());
+        let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
             t.push(Block::Error("bili not found — install with: npm install -g billion-context --prefix=~/.local".into()));
         } else if bili && t.meta.kind == Kind::Claude {
@@ -567,6 +799,7 @@ impl App {
                 }
             }
             self.focus = i;
+            self.ensure_loaded(i);
             self.threads[i].unread = false;
             self.deferred = false;
             self.view = View::Chat;
@@ -1044,6 +1277,7 @@ impl App {
                     let _ = s.delete(t.meta.id);
                 }
                 self.focus = self.focus.min(self.threads.len().saturating_sub(1));
+                self.ensure_loaded(self.focus);
                 if self.split == Some(t.meta.id) || self.threads.len() < 2 {
                     self.split = None;
                 }
@@ -1161,12 +1395,19 @@ pub fn image_paths(s: &str) -> Vec<String> {
 /// Extra ACP agents from ~/.config/hosh/agents.json (or the old tama path):
 /// {"name": ["cmd", "arg"]}.
 fn load_agents() -> HashMap<String, Vec<String>> {
-    let base = dirs::config_dir();
-    base.as_ref()
-        .map(|d| d.join("hosh").join("agents.json"))
-        .filter(|p| p.exists())
-        .or_else(|| base.map(|d| d.join("tama").join("agents.json")))
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    // README documents ~/.config/hosh; also accept the platform config dir, the data dir
+    // ($HOSH_DATA, used by the benchmarks) and the pre-rename tama location.
+    let mut paths = vec![crate::store::data_dir().join("agents.json")];
+    if let Some(h) = dirs::home_dir() {
+        paths.push(h.join(".config/hosh/agents.json"));
+    }
+    if let Some(d) = dirs::config_dir() {
+        paths.push(d.join("hosh/agents.json"));
+        paths.push(d.join("tama/agents.json"));
+    }
+    paths
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }

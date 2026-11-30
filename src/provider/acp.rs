@@ -60,6 +60,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     // Permission requests still waiting on the user; answered `cancelled` on interrupt.
     let mut asks: Vec<Value> = Vec::new();
     let mut auth_methods: Vec<String> = Vec::new();
+    let mut resumable = false;
     let mut tried_auth = false;
 
     loop {
@@ -111,6 +112,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             let caps = &v["result"]["agentCapabilities"];
                             let can_load = caps["loadSession"].as_bool().unwrap_or(false);
                             let can_resume = caps["sessionCapabilities"].get("resume").is_some();
+                            resumable = can_load || can_resume;
                             can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                             auth_methods = v["result"]["authMethods"].as_array().into_iter().flatten()
                                 .filter_map(|m| m["id"].as_str().map(String::from)).collect();
@@ -168,7 +170,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                 session = Some(s.to_string());
                             }
                             let s = session.clone().unwrap_or_default();
-                            emit.send(AgentEvent::Ready { session: s.clone() });
+                            emit.send(AgentEvent::Ready { session: s.clone(), resumable });
                             let models = models(&v["result"]);
                             if !models.is_empty() {
                                 emit.send(AgentEvent::Models(models));

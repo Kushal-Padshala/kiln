@@ -76,7 +76,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         }
                         Some(THREAD) => {
                             let t = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
-                            emit.send(AgentEvent::Ready { session: t.clone() });
+                            emit.send(AgentEvent::Ready { session: t.clone(), resumable: true });
                             for (text, images) in queued.drain(..) {
                                 next_id += 1;
                                 p.send(&turn_start(next_id, &t, &text, &images, &model)).await?;

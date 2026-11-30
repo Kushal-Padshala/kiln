@@ -10,8 +10,14 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "7.0.0"
 futures = "0.3.34"
 pulldown-cmark = "0.13.6"
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", features = ["unstable-backend-writer"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
 unicode-width = "0.2.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+# unwind (not abort) so kill_on_drop still reaps agents on a panic

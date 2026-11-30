@@ -9,6 +9,7 @@ mod event;
 mod git;
 mod hl;
 mod md;
+mod perf;
 mod provider;
 mod store;
 mod theme;
@@ -32,8 +33,46 @@ const TICK: Duration = Duration::from_millis(app::STEP_MS);
 /// Motion (eased scrolling): ~120 fps, only while something glides.
 const GLIDE: Duration = Duration::from_millis(8);
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Buffered stdout that counts bytes and only reaches the terminal on `push`,
+/// so a whole synchronized frame leaves in one write.
+struct Out {
+    buf: Vec<u8>,
+    pub sent: u64,
+}
+
+impl std::io::Write for Out {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Out {
+    fn push(&mut self) -> std::io::Result<usize> {
+        use std::io::Write;
+        let n = self.buf.len();
+        let mut o = stdout().lock();
+        o.write_all(&self.buf)?;
+        o.flush()?;
+        self.buf.clear();
+        self.sent += n as u64;
+        Ok(n)
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    perf::init();
+    // Two workers: one for the UI loop, one for agent I/O. More threads only cost memory.
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let r = rt.block_on(run());
+    perf::flush();
+    r
+}
+
+async fn run() -> anyhow::Result<()> {
     let mut night = !std::env::var("HOSH_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
@@ -55,12 +94,18 @@ async fn main() -> anyhow::Result<()> {
     }
     let pal = if night { theme::Pal::night() } else { theme::Pal::day() };
     let store = if ephemeral { None } else { store::Store::open().ok() };
+    perf::mark("init.store", 0);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = app::App::new(pal, cwd, tx, store);
+    perf::mark("init.app", 0);
 
-    let mut terminal = ratatui::init();
+    drop(ratatui::init());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Out { buf: Vec::with_capacity(64 * 1024), sent: 0 }))?;
+    perf::mark("init.term", 0);
+    let exit_after_first = std::env::var_os("HOSH_EXIT_AFTER_FIRST_FRAME").is_some();
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    perf::mark("init.kbd", 0);
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
     if enhanced {
         let _ = execute!(
@@ -83,19 +128,33 @@ async fn main() -> anyhow::Result<()> {
         loop {
             if app.dirty && last_draw.elapsed() >= FRAME {
                 // Synchronized output: the terminal shows the whole frame at once (no tearing).
-                let _ = execute!(stdout(), crossterm::terminal::BeginSynchronizedUpdate);
+                let t0 = Instant::now();
+                let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate);
                 terminal.draw(|f| ui::draw(f, &mut app))?;
-                let _ = execute!(stdout(), crossterm::terminal::EndSynchronizedUpdate);
+                let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate);
+                let n = terminal.backend_mut().writer_mut().push()?;
                 app.dirty = false;
                 last_draw = Instant::now();
+                if perf::on() {
+                    perf::mark("draw_us", (last_draw - t0).as_micros() as u64);
+                    perf::mark("frame", n as u64);
+                }
+                if exit_after_first {
+                    app.quit = true;
+                }
             }
             if app.quit {
                 break;
             }
             let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
+            let reap_in = app.reap();
+            let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
+                    if matches!(ev, crossterm::event::Event::Key(_)) {
+                        perf::mark("key", 0);
+                    }
                     app.on_event(ev);
                     // Keys feel instant: draw right away instead of waiting out the frame gate.
                     // (Never poll the EventStream with a no-op waker: it loses its wakeup.)
@@ -107,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
                     None => break,
                 },
                 Some(msg) = rx.recv() => {
+                    perf::mark("msg", 0);
                     app.on_msg(msg);
                     // Coalesce bursts of streamed deltas into one frame.
                     while let Ok(m) = rx.try_recv() {
@@ -116,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
                 _ = glide.tick(), if app.motion() => app.on_tick(),
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
+                _ = reap_due, if reap_in.is_some() => {}
                 _ = hup.recv() => app.quit = true,
                 _ = term.recv() => app.quit = true,
             }
@@ -124,7 +185,9 @@ async fn main() -> anyhow::Result<()> {
     }
     .await;
 
-    app.save_all();
+    if !exit_after_first {
+        app.save_all();
+    }
     if enhanced {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }

@@ -45,6 +45,7 @@ impl Store {
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS threads(
                 id INTEGER PRIMARY KEY, title TEXT, kind TEXT, acp_cmd TEXT, model TEXT, cwd TEXT,
                 wt_branch TEXT, session TEXT, bili INTEGER, updated INTEGER);
@@ -55,7 +56,8 @@ impl Store {
         Ok(Store { db })
     }
 
-    pub fn save(&mut self, m: &ThreadMeta, blocks: &[Block]) -> anyhow::Result<()> {
+    /// Write the thread row, and blocks from index `from` on (`None`: row only).
+    pub fn save(&mut self, m: &ThreadMeta, blocks: &[Block], from: Option<usize>) -> anyhow::Result<()> {
         let tx = self.db.transaction()?;
         let acp = match &m.kind {
             Kind::Acp { cmd, .. } => Some(serde_json::to_string(cmd)?),
@@ -77,10 +79,10 @@ impl Store {
                 now
             ],
         )?;
-        tx.execute("DELETE FROM blocks WHERE thread=?1", params![m.id as i64])?;
-        {
-            let mut ins = tx.prepare("INSERT INTO blocks VALUES (?1,?2,?3,?4,?5,?6)")?;
-            for (i, b) in blocks.iter().enumerate() {
+        if let Some(from) = from {
+            tx.execute("DELETE FROM blocks WHERE thread=?1 AND seq>=?2", params![m.id as i64, blocks.len() as i64])?;
+            let mut ins = tx.prepare_cached("INSERT OR REPLACE INTO blocks VALUES (?1,?2,?3,?4,?5,?6)")?;
+            for (i, b) in blocks.iter().enumerate().skip(from) {
                 let (k, a, bb, c): (&str, &str, &str, String) = match b {
                     Block::User(t) => ("user", t, "", String::new()),
                     Block::Image(p) => ("image", p, "", String::new()),
@@ -110,11 +112,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, Vec<Block>)>> {
+    /// The 40 most recent threads (metadata and last-changed time; blocks load lazily).
+    pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
-            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili FROM threads ORDER BY updated DESC LIMIT 40",
+            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated FROM threads ORDER BY updated DESC LIMIT 40",
         )?;
-        let metas: Vec<ThreadMeta> = q
+        let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map([], |r| {
                 let kind_s: String = r.get(2)?;
                 let acp: Option<String> = r.get(3)?;
@@ -122,7 +125,7 @@ impl Store {
                     Some(j) => Kind::Acp { name: kind_s.clone(), cmd: serde_json::from_str(&j).unwrap_or_default() },
                     None => Kind::parse(&kind_s).unwrap_or(Kind::Claude),
                 };
-                Ok(ThreadMeta {
+                Ok((ThreadMeta {
                     id: r.get::<_, i64>(0)? as u64,
                     title: r.get(1)?,
                     kind,
@@ -131,14 +134,17 @@ impl Store {
                     branch: r.get(6)?,
                     session: r.get(7)?,
                     bili: r.get::<_, i64>(8)? != 0,
-                })
+                }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
-        let mut bq = self.db.prepare("SELECT kind,a,b,c FROM blocks WHERE thread=?1 ORDER BY seq")?;
-        let mut out = Vec::new();
-        for m in metas {
-            let blocks = bq
-                .query_map(params![m.id as i64], |r| {
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn blocks(&self, id: u64) -> anyhow::Result<Vec<Block>> {
+        let mut bq = self.db.prepare_cached("SELECT kind,a,b,c FROM blocks WHERE thread=?1 ORDER BY seq")?;
+        let blocks = bq
+                .query_map(params![id as i64], |r| {
                     let k: String = r.get(0)?;
                     let a: String = r.get(1)?;
                     let b: String = r.get(2)?;
@@ -163,10 +169,7 @@ impl Store {
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            out.push((m, blocks));
-        }
-        out.reverse();
-        Ok(out)
+        Ok(blocks)
     }
 }
 
@@ -193,12 +196,18 @@ mod tests {
             Block::User("hi".into()),
             Block::Tool { id: "x".into(), title: "run".into(), detail: "ls".into(), state: ToolState::Ok, output: "a\nb".into() },
         ];
-        s.save(&m, &blocks).unwrap();
+        s.save(&m, &blocks, Some(0)).unwrap();
         let got = s.load().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0.title, "fix auth");
         assert!(got[0].0.bili);
-        assert!(matches!(&got[0].1[1], Block::Tool { output, .. } if output == "a\nb"));
+        let b = s.blocks(7).unwrap();
+        assert!(matches!(&b[1], Block::Tool { output, .. } if output == "a\nb"));
+        // Incremental: rewrite from index 1, shrink to one block, row-only save keeps blocks.
+        s.save(&m, &blocks[..1], Some(1)).unwrap();
+        assert_eq!(s.blocks(7).unwrap().len(), 1);
+        s.save(&m, &[], None).unwrap();
+        assert_eq!(s.blocks(7).unwrap().len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 }

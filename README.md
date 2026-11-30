@@ -104,6 +104,36 @@ noon palette, `HOSH_COLOR=256` to force 256-colour output.
 - Two clocks: ambient light (blinks, spinners) at ~8 fps, motion (eased
   scrolling) at ~120 fps only while something glides. Nothing ticks while
   nothing moves: 0% CPU idle.
-- Rendered markdown and highlighting are cached per message and width; only
-  the message still streaming is re-laid out, and only visible lines are drawn.
-  A 3,600-block thread scrolls and resizes in well under a millisecond a frame.
+- Rendered markdown and highlighting are cached per message and width. A
+  streaming reply re-renders only its tail after the last closed paragraph, so
+  a long answer costs the same per token at the end as at the start.
+- The transcript is measured from the bottom up, only as far as the view
+  reaches, and line caches far off screen are dropped: a 3,600-block thread
+  draws like a short one and stays ~15 MB.
+- Threads load their transcript on first view; relaunch reads metadata only.
+- Saves are incremental (changed blocks only, WAL, `synchronous=NORMAL`).
+- Agent processes that sit idle (default 10 min, `HOSH_IDLE_MIN`, `0` = never)
+  are stopped when their session can resume — claude, codex, and ACP agents
+  that advertise resume/load. The next message wakes them with full context.
+  This is where the memory is: each signed-in agent CLI is 200–550 MB with its
+  MCP servers; hosh itself is ~5 MB.
+
+## Performance
+
+`python3 bench/run.py <label>` drives the release binary in tmux against a
+fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`;
+`--real` adds one turn each on claude, codex and agy. Apple M4:
+
+| | before | after |
+|---|---|---|
+| cold start → first frame | 5.6 ms | 6.6 ms |
+| relaunch, 40 threads / 7.5k blocks | 61 ms | 9.7 ms |
+| hosh RSS, 40 threads loaded | 37 MB | 9.9 MB |
+| key → frame p99, 3 agents streaming | 44 ms | 1.5 ms |
+| hosh CPU, 3 agents × 300 tok/s | 16.6 % | 11.0 % |
+| 20k-token reply, draw at end | 3.0 ms | 1.2 ms |
+| long thread scroll draw p99 | 42 ms | 5.2 ms |
+| idle CPU | 0 % | 0 % |
+| first token → on screen (hosh's part) | | 0.5–10 ms |
+| codex / claude tree after idle reap | 556 / 509 MB | 4 / 5 MB |
+

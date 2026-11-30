@@ -204,6 +204,7 @@ impl Proc {
         s.push('\n');
         self.stdin.write_all(s.as_bytes()).await?;
         self.stdin.flush().await?;
+        crate::perf::mark("stdin", s.len() as u64);
         Ok(())
     }
 
