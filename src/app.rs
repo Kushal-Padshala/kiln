@@ -1672,7 +1672,9 @@ impl App {
             KeyCode::Char('4') if ctrl => self.toggle_panel(), // some terminals send ctrl-\\ as ctrl-4
             KeyCode::Char('o') if ctrl => {
                 // Hop between the room and its side panel.
-                if let Some((l, Some(r))) = self.panel() {
+                if self.launcher {
+                    self.launcher_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                } else if let Some((l, Some(r))) = self.panel() {
                     self.set_focus(if self.focus == r { l } else { r });
                 }
             }
@@ -2385,15 +2387,20 @@ impl App {
                     // Answer the pane that asked without taking the user's typing away.
                     let back = self.focus;
                     let view = std::mem::replace(&mut self.view, View::Chat);
+                    let deferred = self.deferred;
                     self.set_focus(room);
                     self.answer(c);
                     if back < self.threads.len() {
                         self.set_focus(back);
                     }
                     self.view = view;
+                    self.deferred = deferred;
                 }
             }
             Hit::Composer { room, x, y } => {
+                if self.launcher {
+                    self.launcher_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                }
                 if let Some(r) = room.filter(|&r| r != self.focus) {
                     self.set_focus(r);
                 }

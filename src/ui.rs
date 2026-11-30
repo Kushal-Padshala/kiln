@@ -633,7 +633,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let ti = stack.flatten();
     let live = match stack {
         Some(None) => true,
-        Some(Some(i)) => i == app.focus,
+        // The Open list takes the keys while it is up.
+        Some(Some(i)) => i == app.focus && !app.launcher,
         None => false,
     };
     let (approval, input_lines, cur, attach) = if stack.is_some() {
@@ -1412,7 +1413,8 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
     let w = w.max(8) as usize;
     let t = ti.and_then(|i| app.threads.get(i));
     let (text, at) = match t {
-        Some(t) if !live => (t.draft.as_str(), t.draft_cur),
+        Some(_) if ti == Some(app.focus) => (app.input.as_str(), app.cursor),
+        Some(t) => (t.draft.as_str(), t.draft_cur),
         _ => (app.input.as_str(), app.cursor),
     };
     let hue = t.map(|t| pal.hue(&t.meta.kind)).unwrap_or(pal.ink);
