@@ -22,6 +22,26 @@ pub struct ApprovalReq {
     pub choices: Vec<Choice>,
 }
 
+/// A model an agent offers, for the picker.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub desc: String,
+    /// Reasoning levels the model accepts (empty: no choice).
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+impl ModelInfo {
+    pub fn bare(id: &str) -> ModelInfo {
+        ModelInfo { id: id.into(), label: id.into(), desc: String::new(), efforts: Vec::new(), default_effort: None }
+    }
+}
+
 /// What a provider reports back to the UI.
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
@@ -41,7 +61,7 @@ pub enum AgentEvent {
     /// Context window fill, when the agent reports it.
     Context { used: u64, size: u64 },
     /// Models the agent says it can switch to.
-    Models(Vec<String>),
+    Models(Vec<ModelInfo>),
     Notice(String),
     Error(String),
     Exited(String),
@@ -54,6 +74,8 @@ pub enum Cmd {
     Prompt { text: String, images: Vec<String> },
     Interrupt,
     SetModel(String),
+    /// Reasoning effort for the next turn and after.
+    SetEffort(String),
     Answer { token: Value, value: Value },
 }
 

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{command, one_line, preview, tail_lines, Emitter, Kind, Proc, Spec};
-use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
 
 enum Purpose {
     Init,
@@ -84,6 +84,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
                         }
                     }
+                    Cmd::SetEffort(_) => {}
                     Cmd::SetModel(m) => {
                         if let Some(s) = &session {
                             let req = send_req(&mut pending, "session/set_config_option",
@@ -337,7 +338,7 @@ fn prompt(text: &str, images: &[String], can_image: bool) -> Value {
 
 /// Model ids from a session/new result: the `model` config option if present,
 /// otherwise the older `models.availableModels`.
-fn models(r: &Value) -> Vec<String> {
+fn models(r: &Value) -> Vec<ModelInfo> {
     let from_config = r["configOptions"].as_array().into_iter().flatten()
         .find(|o| o["id"] == "model" || o["category"] == "model")
         .and_then(|o| o["options"].as_array())
@@ -345,12 +346,23 @@ fn models(r: &Value) -> Vec<String> {
             // Options may be flat or grouped ({group, options:[...]}).
             os.iter()
                 .flat_map(|o| o["options"].as_array().cloned().unwrap_or_else(|| vec![o.clone()]))
-                .filter_map(|o| o["value"].as_str().map(String::from))
+                .filter_map(|o| {
+                    let id = o["value"].as_str()?;
+                    let mut m = ModelInfo::bare(id);
+                    if let Some(n) = o["name"].as_str() { m.label = n.into(); }
+                    m.desc = o["description"].as_str().unwrap_or("").into();
+                    Some(m)
+                })
                 .collect::<Vec<_>>()
         });
     match from_config {
         Some(v) if !v.is_empty() => v,
         _ => r["models"]["availableModels"].as_array().into_iter().flatten()
-            .filter_map(|m| m["modelId"].as_str().map(String::from)).collect(),
+            .filter_map(|m| {
+                let mut i = ModelInfo::bare(m["modelId"].as_str()?);
+                if let Some(n) = m["name"].as_str() { i.label = n.into(); }
+                i.desc = m["description"].as_str().unwrap_or("").into();
+                Some(i)
+            }).collect(),
     }
 }

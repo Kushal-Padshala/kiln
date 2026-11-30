@@ -96,7 +96,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         draw_hint(buf, hint, app, &pal);
         let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
+        // Menus float over the transcript, docked to the composer; never over an approval.
+        app.menu_rows.clear();
         if !pending {
+            let bounds = Rect::new(main.x, main.y, main.width, rule.y.saturating_sub(main.y));
+            if let Some(mut m) = app.menu.take() {
+                let data = app.menu_data(&m);
+                app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, &pal);
+                app.menu = Some(m);
+            } else {
+                let data = app.menu_data(&app.slash);
+                if !data.items.is_empty() {
+                    let mut m = std::mem::replace(&mut app.slash, crate::menu::Menu::new(crate::menu::Kind::Slash));
+                    app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, &pal);
+                    app.slash = m;
+                }
+            }
+        }
+        if !pending && app.menu.is_none() {
             let (cx, cy) = cursor;
             let cy = cy.saturating_sub(skip as u16);
             f.set_cursor_position(Position::new(input.x + 4 + cx, input.y + cy.min(input_h - 1)));
@@ -1021,7 +1038,9 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     if app.input.is_empty() {
         let who = app.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_else(|| "an agent".into());
         let busy = app.focused().is_some_and(|t| t.busy);
-        let ph = if busy { format!("{who} is digging — type to queue the next message") } else { format!("message {who} · / for commands · drop an image to attach") };
+        let ph = if app.threads.is_empty() {
+            format!("type anything to start {} · / for commands · ctrl-k for everything", app.default_kind().name())
+        } else if busy { format!("{who} is digging — type to queue the next message") } else { format!("message {who} · / for commands · drop an image to attach") };
         return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1069,9 +1088,9 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
     let keys: &[(&str, &str)] = if matches!(app.view, View::Diff { .. }) {
         &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
     } else if app.split.is_some() {
-        &[("enter", "send"), ("ctrl-o", "other pane"), ("ctrl-\\", "unsplit"), ("tab", "next room"), ("ctrl-y", "copy")]
+        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-o", "other pane"), ("ctrl-\\", "unsplit"), ("tab", "next room"), ("ctrl-p", "model")]
     } else {
-        &[("enter", "send"), ("tab", "next room"), ("ctrl-\\", "split"), ("ctrl-d", "diff"), ("ctrl-y", "copy"), ("ctrl-c", "stop"), ("/help", "")]
+        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("/", "commands"), ("tab", "next room"), ("ctrl-\\", "split"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
     };
     let mut spans: Vec<Span> = Vec::new();
     // Point at another room that is signalling.

@@ -53,6 +53,8 @@ impl Store {
                 thread INTEGER, seq INTEGER, kind TEXT, a TEXT, b TEXT, c TEXT,
                 PRIMARY KEY(thread, seq));",
         )?;
+        // Added after the first release; older databases gain the column here.
+        let _ = db.execute("ALTER TABLE threads ADD COLUMN effort TEXT", []);
         Ok(Store { db })
     }
 
@@ -65,7 +67,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 m.id as i64,
                 m.title,
@@ -76,7 +79,8 @@ impl Store {
                 m.branch,
                 m.session,
                 m.bili as i64,
-                now
+                now,
+                m.effort
             ],
         )?;
         if let Some(from) = from {
@@ -115,7 +119,7 @@ impl Store {
     /// The 40 most recent threads (metadata and last-changed time; blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
-            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated FROM threads ORDER BY updated DESC LIMIT 40",
+            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort FROM threads ORDER BY updated DESC LIMIT 40",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map([], |r| {
@@ -134,6 +138,7 @@ impl Store {
                     branch: r.get(6)?,
                     session: r.get(7)?,
                     bili: r.get::<_, i64>(8)? != 0,
+                    effort: r.get(10)?,
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -191,6 +196,7 @@ mod tests {
             branch: Some("hosh/fix".into()),
             session: Some("abc".into()),
             bili: true,
+            effort: Some("high".into()),
         };
         let blocks = vec![
             Block::User("hi".into()),
@@ -201,6 +207,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0.title, "fix auth");
         assert!(got[0].0.bili);
+        assert_eq!(got[0].0.effort.as_deref(), Some("high"));
         let b = s.blocks(7).unwrap();
         assert!(matches!(&b[1], Block::Tool { output, .. } if output == "a\nb"));
         // Incremental: rewrite from index 1, shrink to one block, row-only save keeps blocks.

@@ -101,6 +101,8 @@ pub struct Spec {
     pub bili: bool,
     /// Provider session id to resume.
     pub resume: Option<String>,
+    /// Reasoning effort (claude: `--effort`; codex: per turn).
+    pub effort: Option<String>,
 }
 
 /// Start a provider task. Returns the command sender for it.

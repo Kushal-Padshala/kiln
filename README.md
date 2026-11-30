@@ -43,10 +43,33 @@ shows agent, model, branch, context fill and usage.
 Light and dark are carried by brightness, not hue, so states stay readable
 in 256-colour terminals (Terminal.app) as well as truecolor.
 
+## Getting started
+
+```
+cargo install --path .        # puts `hosh` in ~/.cargo/bin
+cd your-project && hosh
+```
+
+Type anything and press enter: hosh starts your first installed agent and
+sends it. Everything else is one of three menus, so there is nothing to
+memorise:
+
+- **`/`** — commands autocomplete as you type, arguments too (`/new ` lists
+  your agents, `/model ` lists models, `/bili ` offers on/off). ↑↓ choose,
+  tab completes, enter runs.
+- **ctrl-p** — the model picker. One tab per agent plus ★ starred; type to
+  search, ←→ sets the reasoning level, ctrl-s stars a model, enter uses it.
+  Picking a model on another agent's tab opens a new room with it (a
+  conversation can't change provider). Model lists come live from each agent
+  and are cached, so the picker opens instantly.
+- **ctrl-k** — everything: jump to a room by name, start a room on any agent,
+  change model, split, diff, commit, push, PR, rename, close, theme.
+
 ## Keys
 
 ```
 enter            send (queues if the agent is mid-turn)
+ctrl-k           command palette     ctrl-p  model picker     /  commands
 alt-enter/ctrl-j newline
 tab / shift-tab  next / previous room   (mouse: click a room)
 y a n (or 1-9)   answer an approval;  esc defers it, ctrl-g brings it back
@@ -68,7 +91,7 @@ images.
 /new [claude|codex|agy|opencode|<agent>] [wt] [bili] [model]
         wt   – give the thread its own git worktree on branch hosh/tN
         bili – route through billion-context compression
-/model [name|n]        list models / switch mid-thread
+/model [name] [effort] pick a model (opens the picker with no name)
 /handoff <agent> [note] start a new thread on another agent with this transcript
 /bili on|off           toggle compression (agent restarts, session resumes)
 /split  /image <path>  /copy

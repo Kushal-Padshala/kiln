@@ -9,6 +9,7 @@ mod event;
 mod git;
 mod hl;
 mod md;
+mod menu;
 mod perf;
 mod provider;
 mod store;

@@ -10,7 +10,8 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::event::{AgentEvent, ApprovalReq, Cmd, Msg, ThreadId};
+use crate::event::{AgentEvent, ApprovalReq, Cmd, ModelInfo, Msg, ThreadId};
+use crate::menu::{self, Act, Data as MenuData, Item, Kind as MenuKind, Menu};
 use crate::git;
 use crate::provider::{self, Kind, Spec};
 use crate::store::Store;
@@ -30,6 +31,8 @@ pub struct ThreadMeta {
     pub branch: Option<String>,
     pub session: Option<String>,
     pub bili: bool,
+    /// Reasoning effort chosen in the picker (`None`: the model's default).
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +131,7 @@ pub struct Thread {
     pub shown: f32,
     pub queue: Vec<(String, Vec<String>)>,
     /// Models the agent offered, for `/model`.
-    pub models: Vec<String>,
+    pub models: Vec<crate::event::ModelInfo>,
     /// Context window fill (used, size) when the agent reports it.
     pub ctx: Option<(u64, u64)>,
     /// Last time any token or tool event arrived.
@@ -385,6 +388,17 @@ pub struct App {
     /// Screen areas from the last frame, for the mouse: transcript panes and rooms.
     pub panes: Vec<(Rect, usize)>,
     pub rooms: Vec<(Rect, usize)>,
+    /// Model picker or command palette, when open.
+    pub menu: Option<Menu>,
+    /// Slash-command popup state (shown while the composer starts with `/`).
+    pub slash: Menu,
+    slash_off: bool,
+    /// Menu rows from the last frame, for the mouse.
+    pub menu_rows: Vec<(Rect, usize)>,
+    /// Last model list each agent reported, kept on disk so the picker opens instantly.
+    catalog: HashMap<String, Vec<ModelInfo>>,
+    /// Starred models, as "agent/model".
+    stars: Vec<String>,
 }
 
 impl App {
@@ -440,6 +454,12 @@ impl App {
             split: None,
             panes: Vec::new(),
             rooms: Vec::new(),
+            menu: None,
+            slash: Menu::new(MenuKind::Slash),
+            slash_off: false,
+            menu_rows: Vec::new(),
+            catalog: read_json("models.json").unwrap_or_default(),
+            stars: read_json("favorites.json").unwrap_or_default(),
         };
         app.ensure_loaded(app.focus);
         app
@@ -672,7 +692,14 @@ impl App {
             }
             AgentEvent::Quota(q) => t.quota = Some(q),
             AgentEvent::Context { used, size } => t.ctx = Some((used, size)),
-            AgentEvent::Models(m) => t.models = m,
+            AgentEvent::Models(m) => {
+                let name = t.meta.kind.name().to_string();
+                t.models = m.clone();
+                if self.catalog.get(&name) != Some(&m) {
+                    self.catalog.insert(name, m);
+                    write_json("models.json", &self.catalog);
+                }
+            }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
             AgentEvent::Error(e) => {
                 if !t.interrupting {
@@ -709,6 +736,7 @@ impl App {
             model: t.meta.model.clone(),
             bili: t.meta.bili,
             resume: t.meta.session.clone(),
+            effort: t.meta.effort.clone(),
         };
         t.starting = true;
         t.asleep = false;
@@ -749,6 +777,18 @@ impl App {
     }
 
     fn new_thread(&mut self, kind: Kind, model: Option<String>, worktree: bool, bili: bool, cwd: Option<PathBuf>) -> usize {
+        self.new_thread_with(kind, model, None, worktree, bili, cwd)
+    }
+
+    fn new_thread_with(
+        &mut self,
+        kind: Kind,
+        model: Option<String>,
+        effort: Option<String>,
+        worktree: bool,
+        bili: bool,
+        cwd: Option<PathBuf>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let mut cwd = cwd.unwrap_or_else(|| self.cwd.clone());
@@ -774,6 +814,7 @@ impl App {
             branch,
             session: None,
             bili,
+            effort,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -864,6 +905,31 @@ impl App {
             }
             Event::Mouse(m) => {
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+                let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
+                match (m.kind, on_menu) {
+                    (MouseEventKind::Down(MouseButton::Left), Some(k)) => {
+                        self.menu_click(k);
+                        self.dirty = true;
+                        return;
+                    }
+                    (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown, Some(_)) => {
+                        let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
+                        let key = KeyEvent::new(code, KeyModifiers::NONE);
+                        if self.menu.is_some() {
+                            self.menu_key(key);
+                        } else {
+                            self.slash_key(key);
+                        }
+                        self.dirty = true;
+                        return;
+                    }
+                    (MouseEventKind::Down(MouseButton::Left), None) if self.menu.is_some() => {
+                        self.menu = None;
+                        self.dirty = true;
+                        return;
+                    }
+                    _ => {}
+                }
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
@@ -903,7 +969,6 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
-        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
 
         if !(ctrl && k.code == KeyCode::Char('c')) {
             self.quit_armed = None;
@@ -911,6 +976,24 @@ impl App {
 
         // Approval capture: plain keys answer the signal.
         let pending = self.focused().is_some_and(|t| t.needs_you());
+        if !(pending && !self.deferred) {
+            if self.menu.is_some() {
+                self.menu_key(k);
+                return;
+            }
+            let before = self.input.clone();
+            if !self.slash_key(k) {
+                self.plain_key(k);
+            }
+            if self.input != before {
+                self.slash.sel = 0;
+                self.slash.top = 0;
+                if !self.input.starts_with('/') {
+                    self.slash_off = false;
+                }
+            }
+            return;
+        }
         if pending && !self.deferred && !ctrl && !alt {
             match k.code {
                 KeyCode::Char(c) => {
@@ -925,8 +1008,16 @@ impl App {
                 _ => return,
             }
         }
+        self.plain_key(k);
+    }
 
+    fn plain_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
+            KeyCode::Char('k') if ctrl => self.open_menu(MenuKind::Palette),
+            KeyCode::Char('p') if ctrl => self.open_menu(MenuKind::Model),
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
                 View::Diff { .. } => self.view = View::Chat,
@@ -1011,6 +1102,478 @@ impl App {
         }
     }
 
+    // ----------------------------------------------------------------- menus
+
+    /// Agents that are installed, in tab order.
+    fn ready_agents(&self) -> Vec<String> {
+        self.installed.iter().filter(|(_, ok)| *ok).map(|(n, _)| n.clone()).collect()
+    }
+
+    fn agent_hue(&self, name: &str) -> ratatui::style::Color {
+        match self.parse_kind(name) {
+            Some(k) => self.pal.hue(&k),
+            None => self.pal.dim,
+        }
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) {
+        let mut m = Menu::new(kind);
+        if kind == MenuKind::Model {
+            let agents = self.ready_agents();
+            let cur = self.focused().map(|t| (t.meta.kind.name().to_string(), t.meta.model.clone(), t.meta.effort.clone()));
+            if let Some((agent, model, effort)) = cur {
+                if let Some(p) = agents.iter().position(|a| *a == agent) {
+                    m.tab = p + 1;
+                }
+                m.effort = effort;
+                let models = self.catalog.get(&agent).cloned().unwrap_or_default();
+                if let Some(model) = model {
+                    if let Some(p) = models.iter().position(|x| x.id == model) {
+                        m.sel = p;
+                    }
+                }
+            } else if !agents.is_empty() {
+                m.tab = 1;
+            }
+            if m.tab == 0 && self.stars.is_empty() && !agents.is_empty() {
+                m.tab = 1;
+            }
+        }
+        self.menu = Some(m);
+        self.fix_effort();
+    }
+
+    /// The model item under the cursor in the picker: (agent, model).
+    fn picked(&self) -> Option<(String, ModelInfo)> {
+        let m = self.menu.as_ref()?;
+        let data = self.menu_data(m);
+        match &data.items.get(m.sel)?.act {
+            Act::Model(a, id) => {
+                let info = self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == *id)).cloned()
+                    .unwrap_or_else(|| ModelInfo::bare(id));
+                Some((a.clone(), info))
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep the chosen reasoning level valid for the selected model.
+    fn fix_effort(&mut self) {
+        let Some((agent, info)) = self.picked() else { return };
+        let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
+        let Some(m) = self.menu.as_mut() else { return };
+        if info.efforts.is_empty() {
+            m.effort = None;
+        } else if !m.effort.as_ref().is_some_and(|e| info.efforts.contains(e)) {
+            m.effort = cur.filter(|e| info.efforts.contains(e))
+                .or(info.default_effort.clone())
+                .or_else(|| info.efforts.iter().find(|e| *e == "medium").cloned())
+                .or_else(|| info.efforts.first().cloned());
+        }
+    }
+
+    /// Everything a menu shows, built fresh (a few dozen rows at most).
+    pub fn menu_data(&self, m: &Menu) -> MenuData {
+        match m.kind {
+            MenuKind::Slash => self.slash_data(),
+            MenuKind::Model => self.model_data(m),
+            MenuKind::Palette => self.palette_data(m),
+        }
+    }
+
+    fn model_data(&self, m: &Menu) -> MenuData {
+        let agents = self.ready_agents();
+        let mut tabs = vec![("★".to_string(), self.pal.beacon)];
+        tabs.extend(agents.iter().map(|a| (a.clone(), self.agent_hue(a))));
+        let focus = self.focused();
+        let cur_agent = focus.map(|t| t.meta.kind.name().to_string());
+        let cur_model = focus.and_then(|t| t.meta.model.clone());
+        let row = |agent: &str, x: &ModelInfo, show_agent: bool| {
+            let star = self.stars.contains(&format!("{agent}/{}", x.id));
+            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+            let mut it = Item::new(label, x.desc.clone(), Act::Model(agent.to_string(), x.id.clone()));
+            if cur_agent.as_deref() == Some(agent) && cur_model.as_deref() == Some(x.id.as_str()) {
+                it.hint = "current".into();
+            } else if show_agent {
+                it.hint = agent.to_string();
+            }
+            if show_agent {
+                it = it.dot(self.agent_hue(agent));
+            }
+            it.star = star;
+            it
+        };
+        let (items, agent) = if m.tab == 0 {
+            let items = self.stars.iter().filter_map(|s| {
+                let (a, id) = s.split_once('/')?;
+                let x = self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == id)).cloned()
+                    .unwrap_or_else(|| ModelInfo::bare(id));
+                Some(row(a, &x, true))
+            }).collect();
+            (items, None)
+        } else {
+            let agent = agents.get(m.tab - 1).cloned().unwrap_or_default();
+            let mut items: Vec<Item> = self.catalog.get(&agent).into_iter().flatten().map(|x| row(&agent, x, false)).collect();
+            if items.is_empty() {
+                items.push(Item::new("default model", "the list appears after this agent's first start", Act::Model(agent.clone(), String::new())));
+            }
+            (items, Some(agent))
+        };
+        let items = menu::filter(items, &m.query);
+        let sel_agent = match items.get(m.sel).map(|i| &i.act) {
+            Some(Act::Model(a, _)) => Some(a.clone()),
+            _ => agent.clone(),
+        };
+        let efforts = match items.get(m.sel).map(|i| &i.act) {
+            Some(Act::Model(a, id)) => self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == *id)).map(|x| x.efforts.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut info = Vec::new();
+        if let Some(a) = &sel_agent {
+            let q = self.threads.iter().filter(|t| t.meta.kind.name() == a).find_map(|t| t.quota.clone());
+            if let Some(q) = q {
+                info.push(("Account".to_string(), q));
+            }
+            if let Some((used, size)) = focus.filter(|t| t.meta.kind.name() == a).and_then(|t| t.ctx) {
+                info.push(("Context".to_string(), format!("{}% of {}k", used * 100 / size.max(1), size / 1000)));
+            }
+        }
+        let same = sel_agent.is_some() && sel_agent == cur_agent;
+        let enter = match &sel_agent {
+            Some(a) if !same || focus.is_none() => format!("new {a} room"),
+            _ => "use".to_string(),
+        };
+        let mut keys = vec![("↵".to_string(), enter), ("⇥".to_string(), "agent".to_string())];
+        if !efforts.is_empty() {
+            keys.push(("←→".into(), "reasoning".into()));
+        }
+        keys.push(("^s".into(), "star".into()));
+        keys.push(("esc".into(), "close".into()));
+        let placeholder = match &agent {
+            Some(a) => format!("Search {a} models…"),
+            None => if self.stars.is_empty() { "no stars yet — ^s on any model".into() } else { "Search starred models…".into() },
+        };
+        MenuData { items, tabs, placeholder, info, efforts, keys }
+    }
+
+    fn palette_data(&self, m: &Menu) -> MenuData {
+        let mut items = Vec::new();
+        for (i, t) in self.threads.iter().enumerate() {
+            let state = if t.needs_you() { "needs you" } else if t.busy { "working" } else if t.failed { "failed" } else { "" };
+            let detail = format!("{}{}{}", t.meta.kind.name(), if state.is_empty() { "" } else { " · " }, state);
+            let mut it = Item::new(t.meta.title.clone(), detail, Act::Focus(i)).dot(self.pal.hue(&t.meta.kind));
+            if i == self.focus {
+                it.hint = "here".into();
+            }
+            items.push(it);
+        }
+        for a in self.ready_agents() {
+            let c = self.agent_hue(&a);
+            items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
+        }
+        let acts: [(&str, &str, &str, Act); 15] = [
+            ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
+            ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
+            ("Split view", "two rooms side by side", "^\\", Act::Run("split".into())),
+            ("Review changes", "diff of this room's work", "^d", Act::Run("diff".into())),
+            ("Copy last reply", "", "^y", Act::Run("copy".into())),
+            ("Commit…", "", "", Act::Complete("/commit ".into())),
+            ("Push", "", "", Act::Run("push".into())),
+            ("Open pull request", "", "", Act::Run("pr".into())),
+            ("Hand off to another agent…", "", "", Act::Complete("/handoff ".into())),
+            ("Stop the turn", "", "^c", Act::Run("stop".into())),
+            ("Rename room…", "", "", Act::Complete("/rename ".into())),
+            ("Close room", "", "", Act::Run("close".into())),
+            ("Day theme", "", "", Act::Run("day".into())),
+            ("Night theme", "", "", Act::Run("night".into())),
+            ("Quit", "", "^c ^c", Act::Run("quit".into())),
+        ];
+        for (l, d, h, a) in acts {
+            items.push(Item::new(l, d, a).hint(h));
+        }
+        let items = menu::filter(items, &m.query);
+        MenuData {
+            items,
+            placeholder: "Jump to a room, start one, or run a command…".into(),
+            keys: vec![("↵".into(), "go".into()), ("↑↓".into(), "move".into()), ("esc".into(), "close".into())],
+            ..Default::default()
+        }
+    }
+
+    /// Popup items for what's typed after `/`.
+    fn slash_data(&self) -> MenuData {
+        let mut d = MenuData::default();
+        let s = &self.input;
+        if self.slash_off || !s.starts_with('/') || s.contains('\n') {
+            return d;
+        }
+        let body = &s[1..];
+        match body.split_once(' ') {
+            None => {
+                let items = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
+                    let act = if a.starts_with('<') { Act::Complete(format!("/{n} ")) } else { Act::Run(n.to_string()) };
+                    let hint = if al.is_empty() { a.to_string() } else { format!("{a}  /{al}") };
+                    Item::new(format!("/{n}"), *desc, act).hint(hint.trim().to_string())
+                }).collect();
+                d.items = menu::filter(items, body);
+                // An exact alias goes first.
+                if let Some(c) = menu::command(body) {
+                    if let Some(p) = d.items.iter().position(|i| i.label == format!("/{c}")) {
+                        let it = d.items.remove(p);
+                        d.items.insert(0, it);
+                    }
+                }
+            }
+            Some((cmd, rest)) => {
+                let cmd = menu::command(cmd).unwrap_or(cmd);
+                let words: Vec<&str> = rest.split(' ').collect();
+                let last = *words.last().unwrap_or(&"");
+                let head = &s[..s.len() - last.len()];
+                let items: Vec<Item> = match (cmd, words.len()) {
+                    ("new", _) | ("handoff", 1) => {
+                        let have_kind = words[..words.len() - 1].iter().any(|w| self.parse_kind(w).is_some());
+                        let mut v = Vec::new();
+                        if !have_kind {
+                            for a in self.ready_agents() {
+                                let c = self.agent_hue(&a);
+                                v.push(Item::new(a.clone(), "", Act::Complete(format!("{head}{a} "))).dot(c));
+                            }
+                        }
+                        if cmd == "new" {
+                            for (w, desc) in [("wt", "its own git worktree"), ("bili", "through billion-context")] {
+                                if !words.contains(&w) {
+                                    v.push(Item::new(w, desc, Act::Complete(format!("{head}{w} "))));
+                                }
+                            }
+                        }
+                        v
+                    }
+                    ("model", 1) => {
+                        let agent = self.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_default();
+                        self.catalog.get(&agent).into_iter().flatten().map(|x| {
+                            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+                            Item::new(x.id.clone(), if label == x.id { x.desc.clone() } else { label }, Act::Run(format!("model {}", x.id)))
+                        }).collect()
+                    }
+                    ("bili", 1) => vec![
+                        Item::new("on", "route through billion-context", Act::Run("bili on".into())),
+                        Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
+                    ],
+                    _ => Vec::new(),
+                };
+                d.items = menu::filter(items, last);
+            }
+        }
+        d.keys = vec![("↵".into(), "run".into()), ("⇥".into(), "complete".into()), ("esc".into(), "hide".into())];
+        d
+    }
+
+    pub fn slash_visible(&self) -> bool {
+        self.menu.is_none() && !self.slash_data().items.is_empty()
+    }
+
+    /// Keys for the slash popup; false when the popup isn't showing or the key isn't its.
+    fn slash_key(&mut self, k: KeyEvent) -> bool {
+        if !self.slash_visible() || k.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        let items = self.slash_data().items;
+        let n = items.len();
+        match k.code {
+            KeyCode::Up => self.slash.step(-1, n),
+            KeyCode::Down => self.slash.step(1, n),
+            KeyCode::Esc => self.slash_off = true,
+            KeyCode::Tab | KeyCode::Enter => {
+                let Some(it) = items.get(self.slash.sel.min(n - 1)) else { return false };
+                // Enter on what's already typed in full runs the line as typed.
+                if k.code == KeyCode::Enter {
+                    if let Act::Complete(c) = &it.act {
+                        if c.trim_end() == self.input.trim_end() {
+                            return false;
+                        }
+                    }
+                }
+                let complete = |a: &Act| match a {
+                    Act::Complete(s) => s.clone(),
+                    Act::Run(s) => format!("/{s}"),
+                    _ => String::new(),
+                };
+                if k.code == KeyCode::Tab {
+                    let mut c = complete(&it.act);
+                    // Completing a command that takes arguments leaves room to type them.
+                    if matches!(it.act, Act::Run(_)) && !c.contains(' ') {
+                        if let Some(cmd) = menu::COMMANDS.iter().find(|x| format!("/{}", x.0) == c) {
+                            if !cmd.2.is_empty() {
+                                c.push(' ');
+                            }
+                        }
+                    }
+                    self.input = c;
+                    self.cursor = self.input.len();
+                } else {
+                    match it.act.clone() {
+                        Act::Run(s) => {
+                            self.input.clear();
+                            self.cursor = 0;
+                            self.history.push(format!("/{s}"));
+                            self.slash(&s);
+                        }
+                        a => {
+                            self.input = complete(&a);
+                            self.cursor = self.input.len();
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn menu_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(m) = self.menu.as_ref() else { return };
+        let data = self.menu_data(m);
+        let n = data.items.len();
+        let tabs = data.tabs.len();
+        let m = self.menu.as_mut().unwrap();
+        match k.code {
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Char('c') | KeyCode::Char('k') | KeyCode::Char('p') if ctrl => self.menu = None,
+            KeyCode::Char('s') if ctrl => {
+                if let Some(Act::Model(a, id)) = data.items.get(m.sel).map(|i| i.act.clone()) {
+                    if !id.is_empty() {
+                        let key = format!("{a}/{id}");
+                        match self.stars.iter().position(|s| *s == key) {
+                            Some(p) => {
+                                self.stars.remove(p);
+                            }
+                            None => self.stars.push(key),
+                        }
+                        write_json("favorites.json", &self.stars);
+                    }
+                }
+            }
+            KeyCode::Up => m.step(-1, n),
+            KeyCode::Down => m.step(1, n),
+            KeyCode::PageUp => m.sel = m.sel.saturating_sub(8),
+            KeyCode::PageDown => m.sel = (m.sel + 8).min(n.saturating_sub(1)),
+            KeyCode::Tab | KeyCode::BackTab if tabs > 0 => {
+                let d = if k.code == KeyCode::Tab { 1 } else { -1 };
+                m.tab = (m.tab as isize + d).rem_euclid(tabs as isize) as usize;
+                m.sel = 0;
+                m.top = 0;
+            }
+            KeyCode::Left | KeyCode::Right if !data.efforts.is_empty() => {
+                let cur = m.effort.as_ref().and_then(|e| data.efforts.iter().position(|x| x == e)).unwrap_or(0);
+                let d = if k.code == KeyCode::Right { 1 } else { -1 };
+                let next = (cur as isize + d).clamp(0, data.efforts.len() as isize - 1) as usize;
+                m.effort = Some(data.efforts[next].clone());
+                return;
+            }
+            KeyCode::Backspace => {
+                m.query.pop();
+                m.sel = 0;
+            }
+            KeyCode::Char('u') if ctrl => {
+                m.query.clear();
+                m.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                m.query.push(c);
+                m.sel = 0;
+                m.top = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(it) = data.items.get(m.sel) {
+                    let effort = m.effort.clone();
+                    let act = it.act.clone();
+                    self.menu = None;
+                    self.act(act, effort);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.fix_effort();
+    }
+
+    /// Click on a menu row: select it, and run it.
+    fn menu_click(&mut self, k: usize) {
+        if let Some(m) = self.menu.as_mut() {
+            m.sel = k;
+            self.fix_effort();
+            self.menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        } else {
+            self.slash.sel = k;
+            self.slash_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+    }
+
+    fn act(&mut self, act: Act, effort: Option<String>) {
+        match act {
+            Act::Complete(s) => {
+                self.input = s;
+                self.cursor = self.input.len();
+            }
+            Act::Run(s) => self.slash(&s),
+            Act::Focus(i) => self.set_focus(i),
+            Act::OpenModels => self.open_menu(MenuKind::Model),
+            Act::Model(agent, id) => self.use_model(&agent, &id, effort),
+        }
+    }
+
+    /// Use a model (and reasoning level) — on this room if it's the same agent,
+    /// otherwise in a new room, since a conversation can't change provider.
+    fn use_model(&mut self, agent: &str, id: &str, effort: Option<String>) {
+        let model = (!id.is_empty()).then(|| id.to_string());
+        let same = self.focused().is_some_and(|t| t.meta.kind.name() == agent);
+        if !same {
+            let Some(kind) = self.parse_kind(agent) else {
+                self.say(format!("{agent} isn't available"));
+                return;
+            };
+            self.new_thread_with(kind, model, effort, false, false, None);
+            return;
+        }
+        let i = self.focus;
+        let t = &mut self.threads[i];
+        let mut notes = Vec::new();
+        if let Some(m) = &model {
+            if t.meta.model.as_ref() != Some(m) {
+                t.meta.model = Some(m.clone());
+                match &t.tx {
+                    Some(tx) => {
+                        let _ = tx.send(Cmd::SetModel(m.clone()));
+                    }
+                    None => notes.push(format!("model → {m}")),
+                }
+            }
+        }
+        if effort.is_some() && effort != t.meta.effort {
+            let e = effort.clone().unwrap();
+            t.meta.effort = effort;
+            match (&t.meta.kind, &t.tx) {
+                (Kind::Codex, Some(tx)) => {
+                    let _ = tx.send(Cmd::SetEffort(e));
+                }
+                // Claude takes reasoning as a launch flag: restart it on the next
+                // message, resuming the same session.
+                (Kind::Claude, Some(_)) if !t.busy => {
+                    t.tx = None;
+                    notes.push(format!("reasoning → {e} (applies from your next message)"));
+                }
+                (Kind::Claude, Some(_)) => notes.push(format!("reasoning → {e} (after this turn, on restart)")),
+                (Kind::Codex | Kind::Claude, None) => notes.push(format!("reasoning → {e}")),
+                _ => notes.push(format!("{} doesn't take a reasoning level", t.meta.kind.name())),
+            }
+        }
+        for n in notes {
+            t.push(Block::Notice(n));
+        }
+        self.save(i);
+    }
+
     fn recall(&mut self, d: isize) {
         if self.history.is_empty() {
             return;
@@ -1074,6 +1637,10 @@ impl App {
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
         if text.is_empty() && self.attach.is_empty() {
+            if self.threads.is_empty() {
+                let kind = self.default_kind();
+                self.new_thread(kind, None, false, false, None);
+            }
             return;
         }
         let text = if text.is_empty() { "What is in this image?".to_string() } else { text };
@@ -1146,7 +1713,7 @@ impl App {
         self.say(format!("copied reply ({} chars) — shift-drag also selects text", text.chars().count()));
     }
 
-    fn default_kind(&self) -> Kind {
+    pub fn default_kind(&self) -> Kind {
         Kind::all().into_iter().find(|k| provider::which(k.name())).unwrap_or(Kind::Claude)
     }
 
@@ -1161,8 +1728,8 @@ impl App {
         let cmd = parts.next().unwrap_or("");
         let args: Vec<&str> = parts.collect();
         let rest = line[cmd.len()..].trim().to_string();
-        match cmd {
-            "new" | "n" => {
+        match menu::command(cmd).unwrap_or(cmd) {
+            "new" => {
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);
                 for a in &args {
@@ -1178,34 +1745,15 @@ impl App {
                 let kind = kind.unwrap_or_else(|| self.default_kind());
                 self.new_thread(kind, model, wt, bili, None);
             }
-            "model" | "m" => {
-                let offered = self.focused().map(|t| t.models.clone()).unwrap_or_default();
+            "model" => {
                 let Some(m) = args.first() else {
-                    let list = if offered.is_empty() {
-                        "usage: /model <name> — this agent hasn't listed its models".to_string()
-                    } else {
-                        let l: Vec<String> = offered.iter().enumerate().map(|(n, m)| format!("{} {m}", n + 1)).collect();
-                        format!("models: {}  — /model <number|name>", l.join("   "))
-                    };
-                    match self.threads.get_mut(self.focus) {
-                        Some(t) => t.push(Block::Notice(list)),
-                        None => self.say(list),
-                    }
+                    self.open_menu(MenuKind::Model);
                     return;
                 };
-                let m = match m.parse::<usize>() {
-                    Ok(n) if n >= 1 && n <= offered.len() => offered[n - 1].as_str(),
-                    _ => m,
-                };
-                if let Some(t) = self.threads.get_mut(self.focus) {
-                    t.meta.model = Some(m.to_string());
-                    match &t.tx {
-                        Some(tx) => {
-                            let _ = tx.send(Cmd::SetModel(m.to_string()));
-                        }
-                        None => t.push(Block::Notice(format!("model → {m}"))),
-                    }
-                    self.save(self.focus);
+                let effort = args.get(1).map(|e| e.to_string());
+                match self.focused().map(|t| t.meta.kind.name().to_string()) {
+                    Some(agent) => self.use_model(&agent, m, effort),
+                    None => self.say("no room yet — /new an agent first, or ctrl-p to pick one"),
                 }
             }
             "bili" => {
@@ -1223,7 +1771,7 @@ impl App {
                     self.save(self.focus);
                 }
             }
-            "handoff" | "h" => {
+            "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
                     self.say("usage: /handoff <claude|codex|agy|opencode|…> [note]");
                     return;
@@ -1241,8 +1789,8 @@ impl App {
                 );
                 self.send_prompt(i, prompt, Vec::new());
             }
-            "diff" | "d" => self.open_diff(),
-            "image" | "img" => {
+            "diff" => self.open_diff(),
+            "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
                     self.say("usage: /image <path.png|jpg|gif|webp> — or drag the file into the terminal");
@@ -1252,7 +1800,7 @@ impl App {
             }
             "split" => self.toggle_split(),
             "copy" => self.copy_last(),
-            "commit" | "c" => {
+            "commit" => {
                 if rest.is_empty() {
                     self.say("usage: /commit <message>");
                     return;
@@ -1268,7 +1816,7 @@ impl App {
                     self.save(self.focus);
                 }
             }
-            "close" | "x" => {
+            "close" => {
                 if self.threads.is_empty() {
                     return;
                 }
@@ -1285,14 +1833,17 @@ impl App {
             }
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),
-            "quit" | "q" => self.quit = true,
+            "quit" => self.quit = true,
             _ => {
-                let more = provider::installed_presets().join("|");
-                let help = format!("/new [claude|codex|agy|opencode|{more}] [wt] [bili] [model]   /model [n|name]   \
-                            /handoff <agent> [note]   /image <path>   /split   /copy   /bili on|off   /diff   \
-                            /commit <msg>   /push   /pr   /rename <title>   /close   /day   /night   /quit\n\
-                            tab next room · enter send · alt-enter newline · ctrl-c stop · ctrl-y copy reply · \
-                            ctrl-\\ split · ctrl-o other pane · ctrl-d diff · ctrl-g answer a deferred request · pgup/pgdn dig");
+                let mut help: Vec<String> = menu::COMMANDS
+                    .iter()
+                    .map(|(n, _, a, d)| format!("/{n}{}{a} — {d}", if a.is_empty() { "" } else { " " }))
+                    .collect();
+                help.push("ctrl-k everything · ctrl-p models · tab next room · enter send · alt-enter newline · \
+                    ctrl-c stop · ctrl-y copy reply · ctrl-\\ split · ctrl-o other pane · ctrl-d diff · \
+                    ctrl-g answer a deferred request · pgup/pgdn dig"
+                    .into());
+                let help = help.join("\n");
                 match self.threads.get_mut(self.focus) {
                     Some(t) => t.push(Block::Notice(help)),
                     None => self.say("/new claude · /new codex · /new agy · /new opencode"),
@@ -1438,5 +1989,21 @@ mod tests {
         assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
         assert!(image_paths("hello world").is_empty());
         assert!(image_paths(&format!("{fs} and text")).is_empty());
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    let s = std::fs::read_to_string(crate::store::data_dir().join(name)).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+fn write_json<T: serde::Serialize>(name: &str, v: &T) {
+    let dir = crate::store::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(s) = serde_json::to_string(v) {
+        let tmp = dir.join(format!(".{name}.tmp"));
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(tmp, dir.join(name));
+        }
     }
 }

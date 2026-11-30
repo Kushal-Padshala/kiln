@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
-use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     let mut args: Vec<String> = [
@@ -29,6 +29,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     if let Some(m) = &spec.model {
         args.push("--model".into());
         args.push(m.clone());
+    }
+    if let Some(e) = &spec.effort {
+        args.push("--effort".into());
+        args.push(e.clone());
     }
     if let Some(r) = &spec.resume {
         args.push("--resume".into());
@@ -69,6 +73,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             "request":{"subtype":"set_model","model":m}})).await?;
                         emit.send(AgentEvent::Notice(format!("model → {m}")));
                     }
+                    // Effort is a launch flag; the app restarts the process to change it.
+                    Cmd::SetEffort(_) => {}
                     Cmd::Answer { token, value } => {
                         let (req_id, input, tool) = (
                             token["id"].clone(),
@@ -104,6 +110,28 @@ fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> 
     match v["type"].as_str()? {
         "system" if v["subtype"] == "init" => {
             emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
+        }
+        "control_response" if v["response"]["request_id"] == "hosh-init" => {
+            let r = &v["response"]["response"];
+            // Claude only announces its session on the first message; the answer to
+            // initialize is the earliest sign it's up and listening.
+            emit.send(AgentEvent::Ready { session: String::new(), resumable: true });
+            let models: Vec<ModelInfo> = r["models"].as_array().into_iter().flatten().filter_map(|m| {
+                Some(ModelInfo {
+                    id: m["value"].as_str()?.into(),
+                    label: m["displayName"].as_str().unwrap_or("").into(),
+                    desc: m["description"].as_str().unwrap_or("").into(),
+                    efforts: m["supportedEffortLevels"].as_array().into_iter().flatten()
+                        .filter_map(|e| e.as_str().map(String::from)).collect(),
+                    default_effort: None,
+                })
+            }).collect();
+            if !models.is_empty() {
+                emit.send(AgentEvent::Models(models));
+            }
+            if let Some(plan) = r["account"]["subscriptionType"].as_str() {
+                emit.send(AgentEvent::Quota(format!("{plan} plan")));
+            }
         }
         "stream_event" => {
             let e = &v["event"];

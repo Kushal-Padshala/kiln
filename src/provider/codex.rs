@@ -6,12 +6,14 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
-use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
 
 const INIT: i64 = 1;
 const THREAD: i64 = 2;
+const MODELS: i64 = 3;
+const LIMITS: i64 = 4;
 
-pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     let args = vec!["app-server".to_string()];
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
@@ -22,6 +24,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut thread_id: Option<String> = None;
     let mut turn_id: Option<String> = None;
     let mut model = spec.model.clone();
+    let mut effort = spec.effort.clone();
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
 
     loop {
@@ -32,7 +35,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                     Cmd::Prompt { text, images } => match &thread_id {
                         Some(t) => {
                             next_id += 1;
-                            p.send(&turn_start(next_id, t, &text, &images, &model)).await?;
+                            p.send(&turn_start(next_id, t, &text, &images, &model, &effort)).await?;
                         }
                         None => queued.push((text, images)),
                     },
@@ -47,6 +50,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         emit.send(AgentEvent::Notice(format!("model → {m} (from next turn)")));
                         model = Some(m);
                     }
+                    Cmd::SetEffort(e) => {
+                        emit.send(AgentEvent::Notice(format!("reasoning → {e} (from next turn)")));
+                        effort = Some(e);
+                    }
                     Cmd::Answer { token, value } => {
                         p.send(&json!({"jsonrpc":"2.0","id":token,"result":{"decision":value}})).await?;
                     }
@@ -58,6 +65,14 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 // Responses to our own requests.
                 if v.get("method").is_none() {
                     if let Some(err) = v.get("error") {
+                        // A thread with no turns has nothing saved to resume; start a fresh one.
+                        if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
+                            p.send(&json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
+                                "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
+                                    "sandbox":"workspace-write"}})).await?;
+                            spec.resume = None;
+                            continue;
+                        }
                         emit.send(AgentEvent::Error(one_line(&err["message"].as_str().unwrap_or("request failed").to_string(), 300)));
                         continue;
                     }
@@ -73,13 +88,36 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                         "sandbox":"workspace-write"}}),
                             };
                             p.send(&req).await?;
+                            p.send(&json!({"jsonrpc":"2.0","id":MODELS,"method":"model/list","params":{}})).await?;
+                            p.send(&json!({"jsonrpc":"2.0","id":LIMITS,"method":"account/rateLimits/read"})).await?;
+                        }
+                        Some(MODELS) => {
+                            let ms: Vec<ModelInfo> = v["result"]["data"].as_array().into_iter().flatten()
+                                .filter(|m| m["hidden"] != true)
+                                .filter_map(|m| Some(ModelInfo {
+                                    id: m["model"].as_str().or(m["id"].as_str())?.into(),
+                                    label: m["displayName"].as_str().unwrap_or("").into(),
+                                    desc: m["description"].as_str().unwrap_or("").into(),
+                                    efforts: m["supportedReasoningEfforts"].as_array().into_iter().flatten()
+                                        .filter_map(|e| e["reasoningEffort"].as_str().map(String::from)).collect(),
+                                    default_effort: m["defaultReasoningEffort"].as_str().map(String::from),
+                                }))
+                                .collect();
+                            if !ms.is_empty() {
+                                emit.send(AgentEvent::Models(ms));
+                            }
+                        }
+                        Some(LIMITS) => {
+                            if let Some(pct) = v["result"]["rateLimits"]["primary"]["usedPercent"].as_f64() {
+                                emit.send(AgentEvent::Quota(format!("{pct:.0}% of plan window used")));
+                            }
                         }
                         Some(THREAD) => {
                             let t = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
                             emit.send(AgentEvent::Ready { session: t.clone(), resumable: true });
                             for (text, images) in queued.drain(..) {
                                 next_id += 1;
-                                p.send(&turn_start(next_id, &t, &text, &images, &model)).await?;
+                                p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
                             }
                             thread_id = Some(t);
                         }
@@ -118,11 +156,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     }
 }
 
-fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>) -> Value {
+fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>, effort: &Option<String>) -> Value {
     let mut input: Vec<Value> = images.iter().map(|p| json!({"type":"localImage","path":p})).collect();
     input.push(json!({"type":"text","text":text}));
     json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
-        "threadId":thread,"model":model,"input":input}})
+        "threadId":thread,"model":model,"effort":effort,"input":input}})
 }
 
 fn approval(method: &str, p: &Value) -> Option<(String, String)> {
