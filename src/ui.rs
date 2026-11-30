@@ -879,13 +879,12 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     }
     // Leading chips that act when clicked: stop while working, the project's todos.
     let cwd = t.meta.cwd.clone();
-    let busy = t.busy || t.starting;
     let project = app.project_for(&cwd);
     let open = app.todo_open(&project);
     let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
-    if busy && t.meta.lane.is_none() {
+    if t.busy && t.meta.lane.is_none() {
         lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
     }
     if open > 0 || ringing {
@@ -1383,7 +1382,7 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         // Right side: when it rings, the project (in "all"), and a delete.
         let mut right = String::new();
         if let Some(d) = t.due.filter(|_| !t.done) {
-            right.push_str(&format!("⏰ {}", crate::todo::when_label(d, now, off)));
+            right.push_str(&format!("⏰ {}", crate::todo::at_label(d, now, off)));
         }
         if all {
             if !right.is_empty() {

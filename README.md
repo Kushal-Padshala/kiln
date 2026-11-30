@@ -144,20 +144,21 @@ The `☐ 3` chip in a room's header opens the list (also `/todo`, ctrl-\ then
 `t`). Click ☐ to tick, × to delete; type in the composer to add, with an
 optional `@10m`, `@3pm` or `@tomorrow 9:00`. A reminder rings once at its
 time: terminal bell, a desktop notification (OSC 9: iTerm2, kitty, WezTerm,
-Ghostty; passed through tmux), and the chip lights. One timer is armed for the
+Ghostty; inside tmux it needs `set -g allow-passthrough on`), and the chip lights. One timer is armed for the
 earliest reminder, so nothing ticks while you wait. kiln can't ring while it
 isn't running; reminders that came due while it was closed are flagged on the
 next launch.
 
 ## Clicking
 
-Everything you can do with a key you can do with the mouse: rooms, lane tabs,
+Nearly everything you can do with a key you can do with the mouse: rooms, lane tabs,
 `+`/`×`, header chips (model, cost, Δ changes, ■ stop, ☐ todo), approval
 buttons, code blocks (copy), the go-to-bottom pill and the scrollbar (click or
 drag), hint-bar keys, slash and palette rows, model-picker tabs and reasoning
 levels, usage ranges and scope, the diff mode, launcher rows, todo checkboxes,
 and × on attachments and queued messages (a queued message comes back to the
-composer for editing).
+composer for editing). Still keyboard-only: composer editing keys and history
+(↑), and the todo view's space/del (the row's ☐ and × do the same).
 
 ## Commands
 

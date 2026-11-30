@@ -28,8 +28,10 @@ pub fn now() -> i64 {
 }
 
 /// The project a folder belongs to: its git root, else the folder itself.
+/// A room's project: its repo, with linked worktrees mapped back to the main
+/// checkout (same rule as the usage view), so a `wt` room shares the list.
 pub fn project_of(dir: &Path) -> String {
-    crate::git::root(dir).unwrap_or_else(|| dir.to_path_buf()).to_string_lossy().into_owned()
+    crate::usage::project_of(&dir.to_string_lossy(), &mut std::collections::HashMap::new())
 }
 
 pub fn open(data: &Path) -> rusqlite::Result<Connection> {
@@ -159,6 +161,22 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// "in 12m", "in 3h", "overdue 5m", "tomorrow 09:00", "Dec 3 15:30".
+/// A label that stays true without ticking: wall-clock times, not countdowns.
+/// The todo view uses it, since nothing redraws it every second.
+pub fn at_label(due: i64, now: i64, off: i64) -> String {
+    let local = due + off;
+    let (hh, mm) = (local.rem_euclid(86400) / 3600, local.rem_euclid(86400) % 3600 / 60);
+    let day = local.div_euclid(86400) - (now + off).div_euclid(86400);
+    let at = match day {
+        0 => format!("{hh:02}:{mm:02}"),
+        1 => format!("tomorrow {hh:02}:{mm:02}"),
+        -1 => format!("yesterday {hh:02}:{mm:02}"),
+        d if d < 0 => format!("{}d ago", -d),
+        d => format!("in {d}d · {hh:02}:{mm:02}"),
+    };
+    if due <= now { format!("rang {at}") } else { at }
+}
+
 pub fn when_label(due: i64, now: i64, off: i64) -> String {
     let d = due - now;
     let short = |s: i64| {

@@ -2649,13 +2649,22 @@ impl App {
         match h {
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
-                if self.threads.get(i).is_some_and(|t| t.busy || t.starting) {
+                // Only a running turn can be stopped; never fall through to ctrl-c's
+                // clear-the-draft or quit paths.
+                if !self.threads.get(i).is_some_and(|t| t.busy) {
+                    return;
+                }
+                if i == self.focus {
+                    self.ctrl_c();
+                } else {
                     let back = self.focus;
+                    let view = std::mem::replace(&mut self.view, View::Chat);
+                    let deferred = self.deferred;
                     self.set_focus(i);
                     self.ctrl_c();
-                    if back != i && back < self.threads.len() {
-                        self.set_focus(back);
-                    }
+                    self.set_focus(back);
+                    self.view = view;
+                    self.deferred = deferred;
                 }
             }
             Hit::Type(s) => {

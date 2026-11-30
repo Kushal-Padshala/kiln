@@ -117,7 +117,7 @@ pub fn today(off: i64) -> i64 {
 
 /// Repo a directory belongs to: its git root, with linked worktrees (kiln's,
 /// Zeron's, anyone's) mapped back to the main checkout.
-fn project_of(cwd: &str, cache: &mut HashMap<String, String>) -> String {
+pub fn project_of(cwd: &str, cache: &mut HashMap<String, String>) -> String {
     if let Some(p) = cache.get(cwd) {
         return p.clone();
     }
