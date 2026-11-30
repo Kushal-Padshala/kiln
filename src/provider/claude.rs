@@ -2,7 +2,7 @@
 //! Agent SDK uses). Tool approvals come back to us as `can_use_tool`
 //! control requests because of `--permission-prompt-tool stdio`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 use serde_json::{json, Value};
@@ -37,6 +37,9 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     if let Some(r) = &spec.resume {
         args.push("--resume".into());
         args.push(r.clone());
+        if spec.fork {
+            args.push("--fork-session".into());
+        }
     }
     let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
     p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
@@ -46,6 +49,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut always: HashSet<String> = HashSet::new();
     // `total_cost_usd` is cumulative for this process; report the growth.
     let mut cost_seen = 0.0f64;
+    let mut tasks: HashMap<String, String> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -99,7 +103,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             }
             line = p.lines.recv() => {
                 let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
-                if let Some(reply) = handle(&v, &emit, &always, &mut cost_seen) {
+                if let Some(reply) = handle(&v, &emit, &always, &mut cost_seen, &mut tasks) {
                     p.send(&reply).await?;
                 }
             }
@@ -108,8 +112,57 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
 }
 
 /// Translate one stdout line. Returns a message to write back, if any.
-fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>, cost_seen: &mut f64) -> Option<Value> {
+/// `tasks` maps a subagent's task id to the tool call that launched it (its lane key).
+fn handle(
+    v: &Value,
+    emit: &Emitter,
+    always: &HashSet<String>,
+    cost_seen: &mut f64,
+    tasks: &mut HashMap<String, String>,
+) -> Option<Value> {
+    // A subagent's own messages carry the id of the tool call that launched it.
+    // They belong to its lane, never to the room's transcript.
+    if let Some(lane) = v["parent_tool_use_id"].as_str().filter(|s| !s.is_empty()) {
+        sub_line(v, lane, emit);
+        return None;
+    }
     match v["type"].as_str()? {
+        // Background shell commands are tasks too (task_type local_bash); only agents get a lane.
+        "system" if v["subtype"] == "task_started" && (v["task_type"] == "local_agent" || v["subagent_type"].is_string()) => {
+            let key = v["tool_use_id"].as_str().unwrap_or("").to_string();
+            if let Some(task) = v["task_id"].as_str() {
+                tasks.insert(task.into(), key.clone());
+            }
+            emit.send(AgentEvent::LaneStart {
+                key,
+                title: v["description"].as_str().unwrap_or("subagent").into(),
+                agent: v["subagent_type"].as_str().unwrap_or("agent").into(),
+                prompt: v["prompt"].as_str().unwrap_or("").into(),
+            });
+        }
+        "system" if v["subtype"] == "task_updated" => {
+            let st = v["patch"]["status"].as_str().unwrap_or("");
+            if matches!(st, "failed" | "killed" | "cancelled" | "error") {
+                if let Some(key) = v["task_id"].as_str().and_then(|t| tasks.get(t)) {
+                    emit.send(AgentEvent::LaneDone { key: key.clone(), ok: false, summary: st.into() });
+                }
+            }
+        }
+        "system" if v["subtype"] == "task_notification" => {
+            let key = v["tool_use_id"].as_str().map(String::from)
+                .or_else(|| v["task_id"].as_str().and_then(|t| tasks.get(t)).cloned())
+                .unwrap_or_default();
+            let u = &v["usage"];
+            // The lane already shows the subagent's reply; the summary is the bill.
+            let ok = v["status"].as_str().is_none_or(|s| s == "completed");
+            let mut summary = if ok { "finished".to_string() } else { format!("stopped: {}", v["status"].as_str().unwrap_or("")) };
+            if let Some(n) = u["tool_uses"].as_u64() {
+                let secs = u["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+                let toks = u["total_tokens"].as_u64().unwrap_or(0);
+                summary.push_str(&format!(" · {n} tool{} · {}k tokens · {secs:.0}s", if n == 1 { "" } else { "s" }, toks / 1000));
+            }
+            emit.send(AgentEvent::LaneDone { key, ok: v["status"].as_str().is_none_or(|s| s == "completed"), summary });
+        }
         "system" if v["subtype"] == "init" => {
             emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
         }
@@ -166,15 +219,7 @@ fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>, cost_seen: &mut f
         "user" => {
             for b in v["message"]["content"].as_array()? {
                 if b["type"] == "tool_result" {
-                    let text = match &b["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(parts) => parts
-                            .iter()
-                            .filter_map(|p| p["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
-                    };
+                    let text = result_text(&b["content"]);
                     emit.send(AgentEvent::ToolEnd {
                         id: b["tool_use_id"].as_str().unwrap_or("").into(),
                         ok: !b["is_error"].as_bool().unwrap_or(false),
@@ -223,6 +268,50 @@ fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>, cost_seen: &mut f
     None
 }
 
+/// One line from inside a subagent: whole messages (subagents don't stream).
+fn sub_line(v: &Value, lane: &str, emit: &Emitter) {
+    let to_lane = |ev| emit.send(AgentEvent::Lane { key: lane.into(), ev: Box::new(ev) });
+    let Some(content) = v["message"]["content"].as_array() else { return };
+    match v["type"].as_str() {
+        Some("assistant") => {
+            for b in content {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        let t = b["text"].as_str().unwrap_or("");
+                        if !t.trim().is_empty() {
+                            to_lane(AgentEvent::TextDelta(t.into()));
+                        }
+                    }
+                    Some("tool_use") => to_lane(AgentEvent::ToolStart {
+                        id: b["id"].as_str().unwrap_or("").into(),
+                        title: b["name"].as_str().unwrap_or("tool").to_lowercase(),
+                        detail: preview(&b["input"]),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        Some("user") => {
+            for b in content.iter().filter(|b| b["type"] == "tool_result") {
+                to_lane(AgentEvent::ToolEnd {
+                    id: b["tool_use_id"].as_str().unwrap_or("").into(),
+                    ok: !b["is_error"].as_bool().unwrap_or(false),
+                    output: tail_lines(&result_text(&b["content"]), 8),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn result_text(c: &Value) -> String {
+    match c {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn approval_detail(input: &Value) -> String {
     if let Some(c) = input["command"].as_str() {
         return c.to_string();
@@ -236,4 +325,46 @@ fn approval_detail(input: &Value) -> String {
         return s;
     }
     serde_json::to_string_pretty(input).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(lines: &[&str]) -> Vec<AgentEvent> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let (mut cost, mut tasks) = (0.0, HashMap::new());
+        for l in lines {
+            handle(&serde_json::from_str(l).unwrap(), &emit, &HashSet::new(), &mut cost, &mut tasks);
+        }
+        let mut out = Vec::new();
+        while let Ok(crate::event::Msg::Agent(_, ev)) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn subagent_lines_go_to_their_lane() {
+        let evs = run(&[
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"look"}}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_A","description":"look around","subagent_type":"Explore","prompt":"find x"}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"text","text":"checking"},{"type":"tool_use","id":"toolu_B","name":"Grep","input":{"pattern":"x"}}]}}"#,
+            r#"{"type":"user","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_B","content":"hit"}]}}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"toolu_A","status":"completed","summary":"found x","usage":{"total_tokens":10,"tool_uses":1,"duration_ms":2000}}"#,
+            r#"{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_A","content":"x is here"}]}}"#,
+        ]);
+        // Room sees only its own Agent call start and end.
+        let room: Vec<_> = evs.iter().filter(|e| matches!(e, AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. })).collect();
+        assert_eq!(room.len(), 2);
+        assert!(matches!(room[0], AgentEvent::ToolStart { id, .. } if id == "toolu_A"));
+        assert!(matches!(room[1], AgentEvent::ToolEnd { id, .. } if id == "toolu_A"));
+        let lane: Vec<_> = evs.iter().filter_map(|e| match e { AgentEvent::Lane { key, ev } => Some((key.as_str(), ev.as_ref())), _ => None }).collect();
+        assert_eq!(lane.len(), 3);
+        assert!(lane.iter().all(|(k, _)| *k == "toolu_A"));
+        assert!(matches!(lane[1].1, AgentEvent::ToolStart { id, .. } if id == "toolu_B"));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneStart { key, agent, .. } if key == "toolu_A" && agent == "Explore")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneDone { ok: true, summary, .. } if summary.starts_with("finished · 1 tool"))));
+    }
 }

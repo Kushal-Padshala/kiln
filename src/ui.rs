@@ -271,20 +271,19 @@ fn draw_court(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     // Rooms, low: rows of two, three lines each, a lattice row between.
     let inner = r.width - 3;
     let room_w = (inner - 1) / 2;
-    let n = app.threads.len();
+    let tops = app.top();
+    let n = tops.len();
     let max_rows = ((r.height.saturating_sub(8)) / 4).max(1) as usize;
     let rows_needed = n.div_ceil(2);
     let rows = rows_needed.min(max_rows);
-    let focus_row = app.focus / 2;
+    let root = app.root_of(app.focus);
+    let focus_row = tops.iter().position(|&i| i == root).unwrap_or(0) / 2;
     let first_row = if focus_row >= rows { focus_row + 1 - rows } else { 0 };
     let rooms_h = if rows == 0 { 0 } else { rows as u16 * 4 - 1 };
     let rooms_top = r.bottom().saturating_sub(rooms_h + 1);
     for row in 0..rows {
         for col in 0..2 {
-            let i = (first_row + row) * 2 + col;
-            if i >= n {
-                break;
-            }
+            let Some(&i) = tops.get((first_row + row) * 2 + col) else { break };
             let rr = Rect::new(r.x + 2 + col as u16 * (room_w + 1), rooms_top + row as u16 * 4, room_w, 3);
             draw_room(buf, rr, app, i, pal);
             app.rooms.push((rr, i));
@@ -341,7 +340,7 @@ fn draw_court(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 fn draw_room(buf: &mut Buffer, r: Rect, app: &App, i: usize, pal: &Pal) {
     let t = &app.threads[i];
     let (bg, fg) = window(pal, light(t, app));
-    let focused = i == app.focus;
+    let focused = i == app.root_of(app.focus);
     let base = Style::new().bg(bg).fg(fg);
     for y in r.top()..r.bottom() {
         buf.set_string(r.x, y, " ".repeat(r.width as usize), base);
@@ -356,11 +355,27 @@ fn draw_room(buf: &mut Buffer, r: Rect, app: &App, i: usize, pal: &Pal) {
     buf.set_string(r.x + 2, r.y, fit(name, w - 3), base.add_modifier(Modifier::BOLD));
     let title_style = if focused { base.add_modifier(Modifier::BOLD) } else { base };
     buf.set_string(r.x + 2, r.y + 1, fit(&t.meta.title, w - 3), title_style);
-    buf.set_string(r.x + 2, r.y + 2, fit(&state_word(t), w - 3), base.add_modifier(Modifier::DIM));
+    let lanes = app.lanes(t.meta.id).len();
+    let badge = if lanes == 0 {
+        String::new()
+    } else {
+        match app.lanes_busy(t.meta.id) {
+            0 => format!(" ⑃ {lanes}"),
+            b => format!(" ⑃ {b}/{lanes}"),
+        }
+    };
+    let room = w.saturating_sub(3 + badge.width());
+    buf.set_string(r.x + 2, r.y + 2, fit(&state_word(t), room), base.add_modifier(Modifier::DIM));
     if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
         let s = format!("{}%", used * 100 / size);
         let x = r.right().saturating_sub(s.width() as u16 + 1);
         buf.set_string(x, r.y, s, base);
+    }
+    // Lanes: how many side chats and subagents, and how many are still at work.
+    if lanes > 0 {
+        let x = r.right().saturating_sub(badge.width() as u16 + 1);
+        let st = if app.lanes_busy(t.meta.id) > 0 { base.add_modifier(Modifier::BOLD) } else { base.add_modifier(Modifier::DIM) };
+        buf.set_string(x, r.y + 2, badge, st);
     }
 }
 
@@ -396,17 +411,20 @@ fn statement(app: &App, pal: &Pal) -> (Vec<String>, String, Color) {
 
 /// One-row strip of windows for narrow terminals.
 fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
-    let n = app.threads.len();
-    let widths: Vec<u16> = app
-        .threads
-        .iter()
-        .map(|t| (t.meta.title.width().min(16) + t.meta.kind.name().width().min(8) + 4) as u16)
-        .collect();
+    let tops = app.top();
+    let n = tops.len();
+    if n == 0 {
+        return;
+    }
+    let widths: Vec<u16> =
+        tops.iter().map(|&i| &app.threads[i]).map(|t| (t.meta.title.width().min(16) + t.meta.kind.name().width().min(8) + 4) as u16).collect();
+    let root = app.root_of(app.focus);
+    let fpos = tops.iter().position(|&i| i == root).unwrap_or(0);
     // Start far enough left that the focused window is on screen.
     let mut first = 0;
     loop {
-        let used: u16 = widths[first..=app.focus.min(n - 1)].iter().map(|w| w + 1).sum();
-        if used <= r.width || first >= app.focus {
+        let used: u16 = widths[first..=fpos].iter().map(|w| w + 1).sum();
+        if used <= r.width || first >= fpos {
             break;
         }
         first += 1;
@@ -416,15 +434,15 @@ fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x, r.y, "‹", Style::new().fg(pal.dim));
         x += 1;
     }
-    for i in first..n {
-        let w = widths[i];
+    for p in first..n {
+        let (i, w) = (tops[p], widths[p]);
         if x + w > r.right() {
             buf.set_string(r.right() - 1, r.y, "›", Style::new().fg(pal.dim));
             break;
         }
         let t = &app.threads[i];
         let (bg, fg) = window(pal, light(t, app));
-        let focused = i == app.focus;
+        let focused = i == root;
         let base = Style::new().bg(bg).fg(fg);
         buf.set_string(x, r.y, " ".repeat(w as usize), base);
         buf.set_string(x, r.y, if focused { "█" } else { "▌" }, Style::new().fg(if focused { pal.ink } else { pal.hue(&t.meta.kind) }).bg(bg));
@@ -435,6 +453,67 @@ fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         app.rooms.push((rr, i));
         x += w + 1;
     }
+}
+
+/// The room's lanes under its header: the room itself, then each side chat and
+/// subagent, newest last, with a light for its state; then what the room's turn
+/// has changed so far. Click a tab to open it; click the changes to review them.
+/// Returns false (draws nothing) when the room has neither.
+fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) -> bool {
+    let root = app.root_of(i);
+    let lanes = app.lanes(app.threads[root].meta.id);
+    let live = app.threads[root].live.filter(|l| l.0 > 0);
+    if lanes.is_empty() && live.is_none() {
+        return false;
+    }
+    let step = app.step();
+    let base = Style::new().bg(pal.ground).fg(pal.dim);
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), base);
+    let mut x = r.x + 2;
+    // Changes chip at the far right, so tabs never push it off.
+    let mut right = r.right();
+    if let Some((files, adds, dels)) = live {
+        let s = format!(" Δ {files} file{} +{adds} −{dels} ", if files == 1 { "" } else { "s" });
+        let w = s.width() as u16;
+        if w + 12 < r.width {
+            right = r.right() - w - 1;
+            let ink = Style::new().bg(pal.wall).fg(pal.ink);
+            buf.set_string(right, r.y, &s, ink);
+            let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+            app.hits.push((Rect::new(right, r.y, w, 1), Hit::Key(ctrl_d)));
+        }
+    }
+    let mut all = vec![root];
+    all.extend(lanes);
+    let n = all.len();
+    for (k, &j) in all.iter().enumerate() {
+        let t = &app.threads[j];
+        let here = j == i;
+        let (glyph, gst) = if k == 0 {
+            ("◆", base.fg(pal.ink))
+        } else if t.busy || t.starting {
+            (SPIN[((step + k as u64) % 8) as usize], base.fg(pal.beacon))
+        } else if t.meta.done == Some(false) || t.failed {
+            ("✗", base.fg(pal.ember))
+        } else if t.meta.lane.is_some() {
+            ("✓", base.fg(if t.unread { pal.beacon } else { pal.dim }))
+        } else {
+            ("◇", base.fg(if t.unread { pal.beacon } else { pal.dim }))
+        };
+        let name = if k == 0 { "main".to_string() } else { fit(&t.meta.title, 22) };
+        let w = name.width() as u16 + 4;
+        if x + w + 2 > right {
+            buf.set_string(x, r.y, format!("+{}", n - k), base);
+            break;
+        }
+        let st = if here { Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD) } else if t.unread { base.fg(pal.ink) } else { base };
+        buf.set_string(x, r.y, " ".repeat(w as usize), st);
+        buf.set_string(x + 1, r.y, glyph, if here { gst.bg(pal.wall) } else { gst });
+        buf.set_string(x + 3, r.y, &name, st);
+        app.hits.push((Rect::new(x, r.y, w, 1), Hit::Focus(j)));
+        x += w + 1;
+    }
+    true
 }
 
 // ───────────────────────────── big type ─────────────────────────────
@@ -581,7 +660,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     let split = app.split.is_some();
     let step = app.step();
     let header = Rect::new(r.x, r.y, r.width, 1);
-    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let tabs = r.height > 6 && lane_tabs(buf, Rect::new(r.x, r.y + 1, r.width, 1), app, i, pal);
+    let skip = 1 + tabs as u16;
+    let body = Rect::new(r.x, r.y + skip, r.width, r.height.saturating_sub(skip));
     let in_focus = i == app.focus;
     let lightv = light(&app.threads[i], app);
     let t = &mut app.threads[i];
@@ -1191,7 +1272,10 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     if app.input.is_empty() {
         let who = app.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_else(|| "an agent".into());
         let busy = app.focused().is_some_and(|t| t.busy);
-        let ph = if app.threads.is_empty() {
+        let sub = app.focused().is_some_and(|t| t.meta.lane.is_some());
+        let ph = if sub {
+            "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
+        } else if app.threads.is_empty() {
             format!("type anything to start {} · / for commands · ctrl-k for everything", app.default_kind().name())
         } else if busy { format!("{who} is digging — type to queue the next message") } else { format!("message {who} · / for commands · drop an image to attach") };
         return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));

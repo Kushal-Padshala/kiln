@@ -68,6 +68,14 @@ pub enum AgentEvent {
     Notice(String),
     Error(String),
     Exited(String),
+    /// A subagent began. `key` names it in later `Lane`/`LaneDone` events; `tool` is the
+    /// parent's tool call that launched it, so its block can open the lane.
+    LaneStart { key: String, title: String, agent: String, prompt: String },
+    /// Something a subagent did (text, tool start/end, notice, error).
+    Lane { key: String, ev: Box<AgentEvent> },
+    LaneDone { key: String, ok: bool, summary: String },
+    /// The whole turn's diff, when the agent reports one itself (codex).
+    TurnDiff,
 }
 
 /// What the UI asks a provider to do.
@@ -85,7 +93,10 @@ pub enum Cmd {
 /// Everything the main loop can receive besides terminal input.
 pub enum Msg {
     Agent(ThreadId, AgentEvent),
-    Diff(ThreadId, String),
+    /// A fresh turn baseline (a tree id) for a room.
+    Base(ThreadId, String),
+    /// A diff for a room: `turn` (against its baseline) or everything uncommitted.
+    Live(ThreadId, bool, String),
     Usage(Vec<crate::usage::Row>, i64),
     Imports(Vec<crate::import::Found>),
     GitDone(ThreadId, Result<String, String>),

@@ -15,6 +15,8 @@ use crate::theme::{mix, Pal};
 pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("new", "n", "[agent] [wt] [bili] [model]", "start a new room"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
+    ("side", "", "", "open a side chat beside this room"),
+    ("fork", "", "", "branch this conversation into a side chat"),
     ("handoff", "h", "<agent> [note]", "pass this conversation to another agent"),
     ("import", "", "", "open a claude or codex session from this project"),
     ("export", "", "[md|json]", "save this room as Markdown or JSON"),

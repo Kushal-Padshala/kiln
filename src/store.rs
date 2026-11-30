@@ -74,6 +74,13 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN tokens INTEGER", []);
             db.execute_batch("PRAGMA user_version = 1")?;
         }
+        if v < 2 {
+            // Lanes: side chats and subagents hang off a parent room.
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN parent INTEGER", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN lane TEXT", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN done INTEGER", []);
+            db.execute_batch("PRAGMA user_version = 2")?;
+        }
         Ok(Store { db })
     }
 
@@ -86,8 +93,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 m.id as i64,
                 m.title,
@@ -101,7 +108,10 @@ impl Store {
                 now,
                 m.effort,
                 m.spend,
-                m.tokens as i64
+                m.tokens as i64,
+                m.parent.map(|p| p as i64),
+                m.lane,
+                m.done.map(|d| d as i64)
             ],
         )?;
         if let Some(from) = from {
@@ -137,10 +147,13 @@ impl Store {
         Ok(())
     }
 
-    /// The 40 most recent threads (metadata and last-changed time; blocks load lazily).
+    /// The 40 most recent rooms and their lanes (metadata and last-changed time;
+    /// blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
-            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens FROM threads ORDER BY updated DESC LIMIT 40",
+            "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done
+             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map([], |r| {
@@ -162,6 +175,9 @@ impl Store {
                     effort: r.get(10)?,
                     spend: r.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
                     tokens: r.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u64,
+                    parent: r.get::<_, Option<i64>>(13)?.map(|p| p as u64),
+                    lane: r.get(14)?,
+                    done: r.get::<_, Option<i64>>(15)?.map(|d| d != 0),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -222,6 +238,9 @@ mod tests {
             effort: Some("high".into()),
             spend: 0.25,
             tokens: 1234,
+            parent: None,
+            lane: None,
+            done: None,
         };
         let blocks = vec![
             Block::User("hi".into()),

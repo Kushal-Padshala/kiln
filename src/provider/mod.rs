@@ -103,6 +103,8 @@ pub struct Spec {
     pub resume: Option<String>,
     /// Reasoning effort (claude: `--effort`; codex: per turn).
     pub effort: Option<String>,
+    /// Start as a copy of `resume` under a new session id (a fork), leaving the original as it was.
+    pub fork: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.
@@ -126,8 +128,8 @@ pub fn spawn(id: ThreadId, spec: Spec, out: UnboundedSender<Msg>) -> UnboundedSe
 
 #[derive(Clone)]
 pub(crate) struct Emitter {
-    id: ThreadId,
-    out: UnboundedSender<Msg>,
+    pub(crate) id: ThreadId,
+    pub(crate) out: UnboundedSender<Msg>,
 }
 
 impl Emitter {

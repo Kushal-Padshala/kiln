@@ -26,6 +26,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let mut model = spec.model.clone();
     let mut effort = spec.effort.clone();
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
+    // Child threads (spawned subagents) reporting on this connection, by thread id.
+    let mut lanes: std::collections::HashSet<String> = Default::default();
 
     loop {
         tokio::select! {
@@ -80,6 +82,9 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         Some(INIT) => {
                             p.send(&json!({"jsonrpc":"2.0","method":"initialized"})).await?;
                             let req = match &spec.resume {
+                                Some(r) if spec.fork => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/fork",
+                                    "params":{"threadId":r,"cwd":spec.cwd,"model":model,
+                                        "approvalPolicy":"on-request","sandbox":"workspace-write"}}),
                                 Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
                                         "approvalPolicy":"on-request","sandbox":"workspace-write"}}),
@@ -150,7 +155,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                     continue;
                 }
 
-                notification(method, params, &emit, &mut turn_id);
+                route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes);
             }
         }
     }
@@ -185,9 +190,82 @@ fn approval(method: &str, p: &Value) -> Option<(String, String)> {
     }
 }
 
-fn notification(method: &str, p: &Value, emit: &Emitter, turn_id: &mut Option<String>) {
+/// Send a notification to the room, or to a subagent's lane when it names
+/// another thread: a child's `turn/completed` must never end the parent turn.
+fn route(
+    method: &str,
+    p: &Value,
+    emit: &Emitter,
+    turn_id: &mut Option<String>,
+    main: Option<&str>,
+    lanes: &mut std::collections::HashSet<String>,
+) {
+    // Spawned agents appear as collabAgentToolCall items on the parent.
+    if matches!(method, "item/started" | "item/completed") && p["item"]["type"] == "collabAgentToolCall" {
+        let it = &p["item"];
+        for r in it["receiverThreadIds"].as_array().into_iter().flatten() {
+            let Some(key) = r.as_str() else { continue };
+            if it["tool"] == "spawnAgent" && lanes.insert(key.to_string()) {
+                let prompt = it["prompt"].as_str().unwrap_or("").to_string();
+                emit.send(AgentEvent::LaneStart {
+                    key: key.into(),
+                    title: one_line(&prompt, 60),
+                    agent: it["model"].as_str().unwrap_or("agent").into(),
+                    prompt,
+                });
+            }
+            if let Some(st) = it["agentsStates"][key]["status"].as_str() {
+                if matches!(st, "completed" | "errored" | "interrupted" | "shutdown" | "notFound") {
+                    let summary = it["agentsStates"][key]["message"].as_str().unwrap_or("").to_string();
+                    emit.send(AgentEvent::LaneDone { key: key.into(), ok: st == "completed", summary });
+                }
+            }
+        }
+        return;
+    }
+    let tid = p["threadId"].as_str();
+    match (tid, main) {
+        (Some(t), Some(m)) if t != m => {
+            if lanes.insert(t.to_string()) {
+                emit.send(AgentEvent::LaneStart {
+                    key: t.into(), title: "subagent".into(), agent: "codex".into(), prompt: String::new(),
+                });
+            }
+            if method == "turn/completed" {
+                let ok = p["turn"]["status"] != "failed";
+                emit.send(AgentEvent::LaneDone { key: t.into(), ok, summary: String::new() });
+                return;
+            }
+            notification(method, p, &LaneSink(emit, t.to_string()), &mut None);
+        }
+        _ => notification(method, p, &Direct(emit), turn_id),
+    }
+}
+
+trait Sink {
+    fn send(&self, ev: AgentEvent);
+}
+struct Direct<'a>(&'a Emitter);
+impl Sink for Direct<'_> {
+    fn send(&self, ev: AgentEvent) {
+        self.0.send(ev)
+    }
+}
+struct LaneSink<'a>(&'a Emitter, String);
+impl Sink for LaneSink<'_> {
+    fn send(&self, ev: AgentEvent) {
+        match ev {
+            // Only the room's own turn has approvals to clear and a turn to end.
+            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } => {}
+            ev => self.0.send(AgentEvent::Lane { key: self.1.clone(), ev: Box::new(ev) }),
+        }
+    }
+}
+
+fn notification(method: &str, p: &Value, emit: &dyn Sink, turn_id: &mut Option<String>) {
     match method {
         "turn/started" => *turn_id = p["turn"]["id"].as_str().map(String::from),
+        "turn/diff/updated" => emit.send(AgentEvent::TurnDiff),
         "item/agentMessage/delta" => {
             if let Some(d) = p["delta"].as_str() {
                 emit.send(AgentEvent::TextDelta(d.into()));

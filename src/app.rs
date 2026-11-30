@@ -70,6 +70,12 @@ pub struct ThreadMeta {
     /// API-equivalent dollars and tokens this room has used.
     pub spend: f64,
     pub tokens: u64,
+    /// Lanes hang off a room: a side chat (`lane: None`) or a subagent the
+    /// agent spawned (`lane: Some(key)`, read-only, never has a process).
+    pub parent: Option<ThreadId>,
+    pub lane: Option<String>,
+    /// Subagent outcome: `None` while running.
+    pub done: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +182,16 @@ pub struct Thread {
     pub since: Instant,
     /// An interrupt was sent; the error that ends this turn is expected.
     interrupting: bool,
+    /// The tree at the start of the current turn: the baseline its diff is taken from.
+    pub base: Option<String>,
+    /// This turn's changes so far: files, lines added, lines removed.
+    pub live: Option<(usize, usize, usize)>,
+    diffing: bool,
+    diff_again: bool,
+    /// A file the first message should point at (an ACP fork's earlier conversation).
+    pub pending_note: Option<String>,
+    /// Next start resumes `meta.session` as a copy (fork) rather than the session itself.
+    pub fork: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +262,12 @@ impl Thread {
             heard: Instant::now(),
             since: Instant::now(),
             interrupting: false,
+            base: None,
+            live: None,
+            diffing: false,
+            diff_again: false,
+            fork: false,
+            pending_note: None,
         }
     }
 
@@ -391,7 +413,8 @@ impl Thread {
 
 pub enum View {
     Chat,
-    Diff { tid: ThreadId, text: String, scroll: usize, cache: Option<(u16, Vec<Line<'static>>)> },
+    /// Changes in a room, live. `turn`: since its current turn began; else all uncommitted.
+    Diff { tid: ThreadId, text: String, scroll: usize, cache: Option<(u16, Vec<Line<'static>>)>, turn: bool },
     /// Spend from every agent's own logs. `range`: 0 today, 1 week, 2 month, 3 all.
     Usage { rows: Option<(Vec<crate::usage::Row>, i64)>, range: usize, all: bool, scroll: usize },
 }
@@ -450,7 +473,10 @@ impl App {
         if let Some(s) = &store {
             if let Ok(saved) = s.load() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                for (m, updated) in saved {
+                for (mut m, updated) in saved {
+                    if m.lane.is_some() && m.done.is_none() {
+                        m.done = Some(false); // was running when kiln last quit
+                    }
                     let mut t = Thread::new(m, Vec::new(), false);
                     // Room clocks continue from when the thread last changed, not from launch.
                     let ago = Duration::from_secs(now.saturating_sub(updated));
@@ -460,7 +486,7 @@ impl App {
             }
         }
         let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0) + 1;
-        let focus = threads.len().saturating_sub(1);
+        let focus = threads.iter().rposition(|t| t.meta.parent.is_none()).unwrap_or(0);
         let mut installed: Vec<(String, bool)> =
             Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
         installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
@@ -584,7 +610,13 @@ impl App {
     pub fn reap(&mut self) -> Option<Duration> {
         let after = self.idle_after?;
         let mut next: Option<Duration> = None;
+        // A room with a subagent still running keeps its process: stopping it would kill the agent.
+        let running: Vec<ThreadId> =
+            self.threads.iter().filter(|t| t.meta.lane.is_some() && t.meta.done.is_none()).filter_map(|t| t.meta.parent).collect();
         for t in &mut self.threads {
+            if running.contains(&t.meta.id) {
+                continue;
+            }
             if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() {
                 continue;
             }
@@ -636,9 +668,28 @@ impl App {
                     self.open_menu(MenuKind::Import);
                 }
             }
-            Msg::Diff(id, text) => {
-                if self.focused().map(|t| t.meta.id) == Some(id) {
-                    self.view = View::Diff { tid: id, text, scroll: 0, cache: None };
+            Msg::Base(id, tree) => {
+                if let Some(i) = self.idx(id) {
+                    self.threads[i].base = Some(tree);
+                }
+            }
+            Msg::Live(id, turn, text) => {
+                let Some(i) = self.idx(id) else { return };
+                let t = &mut self.threads[i];
+                t.diffing = false;
+                if turn {
+                    let stat = diff_stat(&text);
+                    t.live = (stat.0 > 0).then_some(stat);
+                }
+                let again = std::mem::take(&mut t.diff_again);
+                if let View::Diff { tid, text: shown, cache, turn: mode, .. } = &mut self.view {
+                    if *tid == id && *mode == turn && *shown != text {
+                        *shown = text;
+                        *cache = None;
+                    }
+                }
+                if again {
+                    self.refresh_live(id);
                 }
             }
             Msg::GitDone(id, res) => {
@@ -650,11 +701,7 @@ impl App {
                     }
                     self.save(i);
                 }
-                if let View::Diff { tid, .. } = self.view {
-                    if tid == id {
-                        self.open_diff();
-                    }
-                }
+                self.refresh_live(id);
             }
         }
     }
@@ -705,6 +752,10 @@ impl App {
                     }
                     t.touch(j);
                 }
+                if t.meta.lane.is_none() {
+                    let room = t.meta.id;
+                    self.refresh_live(room);
+                }
             }
             AgentEvent::Approval(req) => {
                 t.trail.add(bucket, 80.0);
@@ -751,6 +802,7 @@ impl App {
                 t.unread = !focused;
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
+                self.refresh_live(id);
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
                 }
@@ -786,8 +838,119 @@ impl App {
                     t.push(Block::Error(format!("{} {why}", t.meta.kind.name())));
                 }
                 self.save(i);
+                for j in self.lanes(id) {
+                    let l = &mut self.threads[j];
+                    if l.meta.lane.is_some() && l.meta.done.is_none() {
+                        l.meta.done = Some(false);
+                        l.busy = false;
+                        self.save(j);
+                    }
+                }
             }
+            AgentEvent::LaneStart { key, title, agent, prompt } => {
+                if self.lane(id, &key).is_some() {
+                    return;
+                }
+                let n = self.next_id;
+                self.next_id += 1;
+                let p = &self.threads[i].meta;
+                let meta = ThreadMeta {
+                    id: n,
+                    title: if title.is_empty() { agent.clone() } else { title },
+                    kind: p.kind.clone(),
+                    model: Some(agent),
+                    cwd: p.cwd.clone(),
+                    branch: p.branch.clone(),
+                    session: None,
+                    bili: false,
+                    effort: None,
+                    spend: 0.0,
+                    tokens: 0,
+                    parent: Some(id),
+                    lane: Some(key),
+                    done: None,
+                };
+                let mut l = Thread::new(meta, Vec::new(), true);
+                if !prompt.is_empty() {
+                    l.push(Block::User(prompt));
+                }
+                l.busy = true;
+                l.since = Instant::now();
+                self.threads.push(l);
+                let j = self.threads.len() - 1;
+                self.save(j);
+            }
+            AgentEvent::Lane { key, ev } => {
+                self.threads[i].trail.add(bucket, 20.0);
+                let Some(j) = self.lane(id, &key) else { return };
+                let refresh = matches!(*ev, AgentEvent::ToolEnd { .. } | AgentEvent::TurnDiff);
+                match *ev {
+                    ev @ (AgentEvent::TextDelta(_)
+                    | AgentEvent::ThinkingDelta(_)
+                    | AgentEvent::ToolStart { .. }
+                    | AgentEvent::ToolEnd { .. }
+                    | AgentEvent::Notice(_)
+                    | AgentEvent::Error(_)) => {
+                        let lid = self.threads[j].meta.id;
+                        self.on_agent(lid, ev);
+                    }
+                    _ => {}
+                }
+                if refresh {
+                    self.refresh_live(id);
+                }
+            }
+            AgentEvent::LaneDone { key, ok, summary } => {
+                let Some(j) = self.lane(id, &key) else { return };
+                let shown = self.on_screen(j);
+                let l = &mut self.threads[j];
+                for b in 0..l.blocks.len() {
+                    if let Block::Tool { state: s @ ToolState::Running, .. } = &mut l.blocks[b] {
+                        *s = ToolState::Failed;
+                        l.touch(b);
+                    }
+                }
+                if !summary.is_empty() {
+                    l.push(Block::Notice(summary));
+                }
+                l.meta.done = Some(ok);
+                l.busy = false;
+                l.since = Instant::now();
+                l.unread = !shown;
+                self.save(j);
+                self.refresh_live(id);
+            }
+            AgentEvent::TurnDiff => self.refresh_live(id),
         }
+    }
+
+    /// Lanes (side chats and subagents) of room `id`, by index.
+    pub fn lanes(&self, id: ThreadId) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.threads.len()).filter(|&j| self.threads[j].meta.parent == Some(id)).collect();
+        v.sort_by_key(|&j| self.threads[j].meta.id); // birth order, however the store returned them
+        v
+    }
+
+    fn lane(&self, id: ThreadId, key: &str) -> Option<usize> {
+        self.threads.iter().position(|t| t.meta.parent == Some(id) && t.meta.lane.as_deref() == Some(key))
+    }
+
+    /// Top-level room a thread belongs to.
+    pub fn root_of(&self, i: usize) -> usize {
+        match self.threads.get(i).and_then(|t| t.meta.parent).and_then(|p| self.idx(p)) {
+            Some(r) => r,
+            None => i,
+        }
+    }
+
+    /// Running subagents plus working side chats under room `i`.
+    pub fn lanes_busy(&self, id: ThreadId) -> usize {
+        self.threads.iter().filter(|t| t.meta.parent == Some(id) && (t.busy || t.starting)).count()
+    }
+
+    fn on_screen(&self, j: usize) -> bool {
+        let id = self.threads[j].meta.id;
+        j == self.focus || self.split == Some(id)
     }
 
     fn ensure_running(&mut self, i: usize) {
@@ -802,6 +965,7 @@ impl App {
             bili: t.meta.bili,
             resume: t.meta.session.clone(),
             effort: t.meta.effort.clone(),
+            fork: std::mem::take(&mut t.fork),
         };
         t.starting = true;
         t.asleep = false;
@@ -832,6 +996,16 @@ impl App {
         t.push(Block::User(text.clone()));
         for p in &images {
             t.push(Block::Image(p.clone()));
+        }
+        // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
+        if t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
+            t.live = None;
+            let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Ok(tree) = git::snapshot(&dir) {
+                    let _ = out.send(Msg::Base(id, tree));
+                }
+            });
         }
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Prompt { text, images });
@@ -882,6 +1056,9 @@ impl App {
             effort,
             spend: 0.0,
             tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -915,13 +1092,110 @@ impl App {
     }
 
     /// Jump to the lane that most needs the user, else cycle.
+    /// Next or previous top-level room (lanes are reached from their room).
     fn focus_step(&mut self, dir: isize) {
-        let n = self.threads.len();
-        if n == 0 {
+        let rooms = self.top();
+        if rooms.is_empty() {
             return;
         }
-        let i = (self.focus as isize + dir).rem_euclid(n as isize) as usize;
+        let here = self.root_of(self.focus);
+        let k = rooms.iter().position(|&r| r == here).unwrap_or(0) as isize;
+        let i = rooms[(k + dir).rem_euclid(rooms.len() as isize) as usize];
         self.set_focus(i);
+    }
+
+    /// Top-level rooms, by index.
+    pub fn top(&self) -> Vec<usize> {
+        (0..self.threads.len()).filter(|&j| self.threads[j].meta.parent.is_none()).collect()
+    }
+
+    /// ctrl-l: through the focused room's lanes and back to the room.
+    fn lane_step(&mut self) {
+        let Some(t) = self.threads.get(self.focus) else { return };
+        let root = self.root_of(self.focus);
+        let mut ring = vec![root];
+        ring.extend(self.lanes(self.threads[root].meta.id));
+        if ring.len() == 1 {
+            self.say(format!("no lanes yet: /side for a side chat, /fork to branch this {}", t.meta.kind.name()));
+            return;
+        }
+        let k = ring.iter().position(|&r| r == self.focus).unwrap_or(0);
+        self.set_focus(ring[(k + 1) % ring.len()]);
+    }
+
+    /// A side chat (`fork`: false), or a fork that starts as a copy of this conversation.
+    fn open_lane(&mut self, fork: bool) {
+        let Some(t) = self.threads.get(self.focus) else {
+            self.say("start a room first");
+            return;
+        };
+        let root = self.root_of(self.focus);
+        let src = if t.meta.lane.is_some() { root } else { self.focus };
+        let s = &self.threads[src];
+        if fork && s.busy {
+            self.say("wait for the turn to finish, then fork");
+            return;
+        }
+        if fork && s.meta.session.is_none() {
+            self.say("nothing to fork yet — send a message first");
+            return;
+        }
+        let (kind, model, effort, bili, cwd, parent, session) = (
+            s.meta.kind.clone(),
+            s.meta.model.clone(),
+            s.meta.effort.clone(),
+            s.meta.bili,
+            s.meta.cwd.clone(),
+            self.threads[root].meta.id,
+            s.meta.session.clone(),
+        );
+        let native = matches!(kind, Kind::Claude | Kind::Codex);
+        let blocks = if fork { s.blocks.clone() } else { Vec::new() };
+        let n = self.lanes(parent).iter().filter(|&&j| self.threads[j].meta.lane.is_none()).count() + 1;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut t = Thread::new(
+            ThreadMeta {
+                id,
+                title: if fork { format!("fork {n}") } else { format!("side {n}") },
+                kind,
+                model,
+                cwd,
+                branch: None,
+                session: None,
+                bili,
+                effort,
+                spend: 0.0,
+                tokens: 0,
+                parent: Some(parent),
+                lane: None,
+                done: None,
+            },
+            Vec::new(),
+            true,
+        );
+        t.meta.branch = self.threads[root].meta.branch.clone();
+        if fork {
+            t.set_blocks(blocks);
+            t.dirty_from = 0;
+            if native {
+                t.meta.session = session;
+                t.fork = true;
+            }
+            t.push(Block::Notice("forked here — the room above is untouched".into()));
+        }
+        t.push(Block::Notice("shares the room's folder: edits here land in the same files".into()));
+        self.threads.push(t);
+        let i = self.threads.len() - 1;
+        self.set_focus(i);
+        if fork && !native {
+            // ACP has no fork: hand the transcript over as a file.
+            if let Some(p) = self.export_of(src) {
+                self.threads[i].pending_note = Some(p.display().to_string());
+            }
+        }
+        self.ensure_running(i);
+        self.save(i);
     }
 
     fn answer(&mut self, key: char) -> bool {
@@ -936,11 +1210,50 @@ impl App {
         true
     }
 
+    /// ctrl-d: this turn's changes → everything uncommitted → back to the chat.
     fn open_diff(&mut self) {
-        let Some(t) = self.focused() else { return };
+        let next = match &self.view {
+            View::Diff { turn: true, .. } => Some(false),
+            View::Diff { .. } => None,
+            _ => Some(true),
+        };
+        self.show_diff(next);
+    }
+
+    fn show_diff(&mut self, turn: Option<bool>) {
+        let Some(turn) = turn else {
+            self.view = View::Chat;
+            return;
+        };
+        let r = self.root_of(self.focus);
+        let Some(t) = self.threads.get(r) else { return };
+        let id = t.meta.id;
+        self.view = View::Diff { tid: id, text: "looking at changes…".into(), scroll: 0, cache: None, turn };
+        self.refresh_live(id);
+    }
+
+    /// Recompute a room's diff off the UI thread. Called on edits, turn ends and git
+    /// actions, never on a timer; at most one git run per room, the rest coalesced.
+    pub fn refresh_live(&mut self, id: ThreadId) {
+        let Some(i) = self.idx(id) else { return };
+        let r = self.root_of(i);
+        let turn = match &self.view {
+            View::Diff { tid, turn, .. } if *tid == self.threads[r].meta.id => *turn,
+            _ => true,
+        };
+        let t = &mut self.threads[r];
+        if crate::git::root(&t.meta.cwd).is_none() {
+            return;
+        }
+        if t.diffing {
+            t.diff_again = true;
+            return;
+        }
+        t.diffing = true;
         let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
+        let base = if turn { t.base.clone() } else { None };
         tokio::task::spawn_blocking(move || {
-            let _ = out.send(Msg::Diff(id, git::diff(&dir)));
+            let _ = out.send(Msg::Live(id, turn, git::diff_from(&dir, base.as_deref())));
         });
     }
 
@@ -994,6 +1307,9 @@ impl App {
             effort: None,
             spend: 0.0,
             tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
         };
         let mut t = Thread::new(meta, blocks, true);
         t.push(Block::Notice(format!("resumed {} session {} — the agent keeps its own context", f.kind.name(), short_id(&f.id))));
@@ -1006,7 +1322,15 @@ impl App {
 
     /// Write the focused room to data_dir/exports; returns the path.
     fn export(&mut self, json: bool) -> Option<PathBuf> {
-        let t = self.focused()?;
+        self.export_at(self.focus, json)
+    }
+
+    fn export_of(&mut self, i: usize) -> Option<PathBuf> {
+        self.export_at(i, false)
+    }
+
+    fn export_at(&mut self, i: usize, json: bool) -> Option<PathBuf> {
+        let t = self.threads.get(i)?;
         let dir = crate::store::data_dir().join("exports");
         let _ = std::fs::create_dir_all(&dir);
         let slug: String = t.meta.title.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(40).collect();
@@ -1231,6 +1555,7 @@ impl App {
                 self.cursor = s;
             }
             KeyCode::Char('j') if ctrl => self.insert('\n'),
+            KeyCode::Char('l') if ctrl => self.lane_step(),
             KeyCode::Char('y') if ctrl => self.copy_last(),
             KeyCode::Char('\\') if ctrl => self.toggle_split(),
             KeyCode::Char('4') if ctrl => self.toggle_split(), // some terminals send ctrl-\\ as ctrl-4
@@ -1277,8 +1602,13 @@ impl App {
             KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
             KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
             KeyCode::Esc => {
+                let at_bottom = self.threads.get(self.focus).is_some_and(|t| t.scroll == 0);
                 if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
+                } else if at_bottom && self.focus != self.root_of(self.focus) {
+                    // From a lane, esc goes back to its room.
+                    let r = self.root_of(self.focus);
+                    self.set_focus(r);
                 } else if let Some(t) = self.threads.get_mut(self.focus) {
                     if t.scroll == 0 && self.split.is_some() {
                         self.split = None;
@@ -1850,7 +2180,17 @@ impl App {
             self.new_thread(kind, None, false, false, None);
         }
         let i = self.focus;
+        if self.threads[i].meta.lane.is_some() {
+            self.say("a subagent is read-only — ctrl-l back to its room");
+            self.input = text;
+            self.cursor = self.input.len();
+            return;
+        }
         let images = std::mem::take(&mut self.attach);
+        let text = match self.threads[i].pending_note.take() {
+            Some(p) => format!("Earlier conversation (read this file for context): {p}\n\n{text}"),
+            None => text,
+        };
         if self.threads[i].busy {
             self.threads[i].queue.push((text, images));
             let n = self.threads[i].queue.len();
@@ -2014,6 +2354,8 @@ impl App {
                     self.save(self.focus);
                 }
             }
+            "side" => self.open_lane(false),
+            "fork" => self.open_lane(true),
             "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
                     self.say("usage: /handoff <claude|codex|agy|opencode|…> [note]");
@@ -2294,4 +2636,19 @@ fn ago(secs: i64) -> String {
 
 fn short_id(id: &str) -> &str {
     &id[..id.len().min(8)]
+}
+
+/// Files, added and removed lines in a unified diff.
+pub fn diff_stat(text: &str) -> (usize, usize, usize) {
+    let (mut f, mut a, mut d) = (0, 0, 0);
+    for l in text.lines() {
+        if l.starts_with("diff --git") {
+            f += 1;
+        } else if l.starts_with('+') && !l.starts_with("+++") {
+            a += 1;
+        } else if l.starts_with('-') && !l.starts_with("---") {
+            d += 1;
+        }
+    }
+    (f, a, d)
 }

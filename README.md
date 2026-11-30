@@ -76,7 +76,8 @@ y a n (or 1-9)   answer an approval;  esc defers it, ctrl-g brings it back
 ctrl-c           stop the focused agent (queued messages return to the composer);
                  on an idle screen, quit
 ctrl-\           split: two threads side by side;  ctrl-o switches pane
-ctrl-d           diff of the thread's working tree
+ctrl-d           live diff: this turn → everything uncommitted → back to chat
+ctrl-l           next lane (subagents, side chats, forks);  esc back to the room
 ctrl-y           copy the last reply (OSC 52, works over ssh/tmux)
 pgup / pgdn      scroll;  esc jumps back to the bottom
 ```
@@ -88,6 +89,35 @@ the composer to place the cursor, and a click on any code block to copy it.
 Drag an image file onto the window (or `/image <path>`) to attach it; it is
 sent with the next message to claude, codex or any ACP agent that accepts
 images.
+
+## Lanes and live diffs
+
+A room can grow lanes, shown as tabs under its header (`◆ main  ⡿ Explore…
+✓ Fix tests  ◇ side 2`) and as `⑃ 1/3` on the room in the courtyard.
+
+- **Subagents.** When claude calls its Agent tool, the subagent's own messages
+  and tool calls go to a read-only lane instead of filling the main
+  transcript. The tab spins while it works and turns ✓/✗ when the task ends;
+  its final line is the bill (tools, tokens, time). Background subagents keep
+  their room awake: idle reaping skips a room with a lane still running.
+  Codex child threads are routed the same way (their `turn/completed` no longer
+  ends the parent's turn); codex spawning is behind an unstable feature flag,
+  so that path is untested live.
+- **Side chats** (`/side`) are a fresh session of the same agent in the same
+  folder: ask a question without polluting the main thread.
+- **Forks** (`/fork`) copy the conversation (claude `--fork-session`, codex
+  `thread/fork`, ACP agents get the transcript as a handoff file) so you can
+  try another approach; the room above is left untouched.
+
+Side chats and forks share the room's folder, and say so. Start the room with
+`wt` if lanes should not touch each other's files.
+
+The `Δ 2 files +14 −3` chip on the lane row is the live diff of the current
+turn. At each send kiln snapshots the working tree into a tree object through a
+temporary index (your staging is untouched), then diffs against it after every
+file-touching tool call, so your own uncommitted edits never show as the
+agent's. It runs only on events, one git run at a time, never on a timer.
+`ctrl-d` (or a click on the chip) opens it; again shows all uncommitted work.
 
 ## Commands
 
@@ -103,6 +133,8 @@ images.
 /import                resume a claude or codex session from this project as a room
 /export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
+/side                  a side chat: same agent and folder, fresh context
+/fork                  a copy of this conversation to try another direction
 /split  /image <path>  /copy
 /diff  /commit <msg>  /push  /pr     review and ship from the thread's tree
 /rename <title>  /close  /day  /night  /quit
