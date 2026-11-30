@@ -103,6 +103,8 @@ pub struct Thread {
     pub scroll: usize,
     pub queue: Vec<String>,
     pub since: Instant,
+    /// An interrupt was sent; the error that ends this turn is expected.
+    interrupting: bool,
 }
 
 impl Thread {
@@ -125,6 +127,7 @@ impl Thread {
             scroll: 0,
             queue: Vec::new(),
             since: Instant::now(),
+            interrupting: false,
         }
     }
 
@@ -216,7 +219,9 @@ impl App {
         }
         let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0) + 1;
         let focus = threads.len().saturating_sub(1);
-        let installed = Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
+        let mut installed: Vec<(String, bool)> =
+            Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
+        installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
         App {
             pal,
             threads,
@@ -375,6 +380,9 @@ impl App {
             }
             AgentEvent::ApprovalGone => t.approvals.clear(),
             AgentEvent::TurnDone { usage } => {
+                if std::mem::take(&mut t.interrupting) {
+                    t.push(Block::Notice("interrupted".into()));
+                }
                 t.busy = false;
                 t.since = Instant::now();
                 if usage.is_some() {
@@ -395,8 +403,10 @@ impl App {
             AgentEvent::Quota(q) => t.quota = Some(q),
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
             AgentEvent::Error(e) => {
-                t.failed = true;
-                t.push(Block::Error(e));
+                if !t.interrupting {
+                    t.failed = true;
+                    t.push(Block::Error(e));
+                }
             }
             AgentEvent::Exited(why) => {
                 // A restarted thread already has a live sender; this exit is the old process.
@@ -440,6 +450,7 @@ impl App {
             t.meta.title = provider::one_line(&text, 40);
         }
         t.failed = false;
+        t.interrupting = false;
         t.busy = true;
         t.since = Instant::now();
         t.scroll = 0;
@@ -698,6 +709,7 @@ impl App {
                 if let Some(tx) = &t.tx {
                     let _ = tx.send(Cmd::Interrupt);
                 }
+                t.interrupting = true;
                 t.queue.clear();
                 self.say("interrupt sent");
                 return;
@@ -750,7 +762,9 @@ impl App {
     }
 
     fn parse_kind(&self, s: &str) -> Option<Kind> {
-        Kind::parse(s).or_else(|| self.agents.get(s).map(|cmd| Kind::Acp { name: s.to_string(), cmd: cmd.clone() }))
+        Kind::parse(s)
+            .or_else(|| self.agents.get(s).map(|cmd| Kind::Acp { name: s.to_string(), cmd: cmd.clone() }))
+            .or_else(|| provider::preset(s))
     }
 
     fn slash(&mut self, line: &str) {
@@ -856,13 +870,14 @@ impl App {
             "day" => self.pal = Pal::day(),
             "quit" | "q" => self.quit = true,
             _ => {
-                let help = "/new [claude|codex|gemini|opencode|<agent>] [wt] [bili] [model]   /model <name>   \
+                let more = provider::installed_presets().join("|");
+                let help = format!("/new [claude|codex|gemini|opencode|{more}] [wt] [bili] [model]   /model <name>   \
                             /handoff <agent> [note]   /bili on|off   /diff   /commit <msg>   /push   /pr   \
                             /rename <title>   /close   /day   /night   /quit\n\
                             tab / shift-tab: next lane · enter send · alt-enter newline · ctrl-c stop · \
-                            ctrl-d diff · ctrl-g answer a deferred signal · pgup/pgdn scroll";
+                            ctrl-d diff · ctrl-g answer a deferred signal · pgup/pgdn scroll");
                 match self.threads.get_mut(self.focus) {
-                    Some(t) => t.push(Block::Notice(help.into())),
+                    Some(t) => t.push(Block::Notice(help)),
                     None => self.say("/new claude · /new codex · /new gemini · /new opencode"),
                 }
             }

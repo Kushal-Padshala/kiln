@@ -12,6 +12,7 @@ your existing subscriptions — no API keys, no token resale:
 | gemini   | `gemini --acp` (Agent Client Protocol)                 | Google login            |
 | opencode | `opencode acp`                                         | whatever opencode has   |
 | any ACP  | `~/.config/tama/agents.json` → `{"name": ["cmd","arg"]}` | its own                 |
+| cursor, copilot, grok, droid, goose, kiro, kimi, qwen, … | ACP, launch args from the public ACP registry; listed when the binary is on PATH | each agent's own login |
 
 ## The screen
 

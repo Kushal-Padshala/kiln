@@ -7,16 +7,21 @@ use rusqlite::{params, Connection};
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
 
+/// Where tama keeps its database and worktrees (`$TAMA_DATA` overrides).
+pub fn data_dir() -> PathBuf {
+    match std::env::var_os("TAMA_DATA") {
+        Some(d) => PathBuf::from(d),
+        None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("tama"),
+    }
+}
+
 pub struct Store {
     db: Connection,
 }
 
 impl Store {
     pub fn open() -> anyhow::Result<Store> {
-        let dir = match std::env::var_os("TAMA_DATA") {
-            Some(d) => PathBuf::from(d),
-            None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("tama"),
-        };
+        let dir = data_dir();
         std::fs::create_dir_all(&dir)?;
         Store::at(dir.join("tama.db"))
     }

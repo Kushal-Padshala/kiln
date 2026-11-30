@@ -52,6 +52,45 @@ impl Kind {
     }
 }
 
+/// More ACP agents, launch args taken from the public ACP registry
+/// (cdn.agentclientprotocol.com/registry/v1/latest/registry.json).
+/// A preset is offered only when its binary is on PATH.
+pub const PRESETS: &[(&str, &str, &[&str])] = &[
+    ("cursor", "cursor-agent", &["acp"]),
+    ("copilot", "copilot", &["--acp"]),
+    ("grok", "grok", &["agent", "stdio"]),
+    ("droid", "droid", &["exec", "--output-format", "acp-daemon"]),
+    ("goose", "goose", &["acp"]),
+    ("kiro", "kiro-cli", &["acp"]),
+    ("kimi", "kimi", &["acp"]),
+    ("muse", "muse", &["acp"]),
+    ("devin", "devin", &["acp"]),
+    ("auggie", "auggie", &["--acp"]),
+    ("cline", "cline", &["--acp"]),
+    ("qwen", "qwen", &["--acp"]),
+    ("kilo", "kilo", &["acp"]),
+    ("codebuddy", "codebuddy", &["--acp"]),
+    ("qoder", "qodercli", &["--acp"]),
+    ("vibe", "vibe-acp", &[]),
+    ("amp", "amp-acp", &[]),
+    ("stakpak", "stakpak", &["acp"]),
+    ("vtcode", "vtcode", &["acp"]),
+];
+
+/// Clients the billion-context launcher knows by name.
+const BILI_CLIENTS: &[&str] = &["copilot", "kiro", "kimi", "goose", "qwen", "qoder", "codebuddy", "amp"];
+
+pub fn preset(name: &str) -> Option<Kind> {
+    PRESETS.iter().find(|(n, bin, _)| *n == name && which(bin)).map(|(n, bin, args)| Kind::Acp {
+        name: n.to_string(),
+        cmd: std::iter::once(bin.to_string()).chain(args.iter().map(|a| a.to_string())).collect(),
+    })
+}
+
+pub fn installed_presets() -> Vec<&'static str> {
+    PRESETS.iter().filter(|(_, bin, _)| which(bin)).map(|(n, _, _)| *n).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub kind: Kind,

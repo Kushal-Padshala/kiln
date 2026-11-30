@@ -69,6 +69,9 @@ async fn main() -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_draw = Instant::now() - FRAME;
+    // Closing the terminal tab (SIGHUP) or a kill (SIGTERM) still saves threads.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     let result: anyhow::Result<()> = async {
         loop {
@@ -96,6 +99,8 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ = tick.tick(), if app.animating() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
+                _ = hup.recv() => app.quit = true,
+                _ = term.recv() => app.quit = true,
             }
         }
         Ok(())

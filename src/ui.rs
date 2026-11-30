@@ -402,10 +402,14 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
         let cmd = format!("/new {name}");
         let col = (cmd.width() as u16 + 4).max(16);
         if cx + col > r.right() {
+            cx = x;
+            y += 3;
+        }
+        if y + 1 >= r.bottom() {
             break;
         }
         buf.set_string(cx, y, &cmd, Style::new().fg(pal.ink));
-        let (mark, c) = if *ok { ("ready", pal.ok) } else { ("not installed", pal.dim) };
+        let (mark, c) = if *ok { ("installed", pal.ok) } else { ("not installed", pal.dim) };
         buf.set_string(cx, y + 1, fit(mark, col as usize - 2), Style::new().fg(c));
         cx += col;
     }

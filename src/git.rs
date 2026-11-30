@@ -30,7 +30,7 @@ pub fn branch(dir: &Path) -> Option<String> {
 /// New worktree on branch `tama/<slug>` under the data dir.
 pub fn add_worktree(repo: &Path, slug: &str) -> Result<(PathBuf, String), String> {
     let name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("tama").join("worktrees");
+    let base = crate::store::data_dir().join("worktrees");
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let mut n = 0;
     loop {

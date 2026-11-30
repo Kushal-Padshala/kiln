@@ -66,7 +66,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&json!({"jsonrpc":"2.0","method":"initialized"})).await?;
                             let req = match &spec.resume {
                                 Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
-                                    "params":{"threadId":r}}),
+                                    "params":{"threadId":r,"cwd":spec.cwd,"model":model,
+                                        "approvalPolicy":"on-request","sandbox":"workspace-write"}}),
                                 None => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                     "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
                                         "sandbox":"workspace-write"}}),

@@ -36,7 +36,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         }
     }
     let mut cmd_spec = spec.clone();
-    if matches!(spec.kind, Kind::Acp { .. }) {
+    if matches!(spec.kind, Kind::Acp { .. }) && !super::BILI_CLIENTS.contains(&client.as_str()) {
         cmd_spec.bili = false; // bili only knows named clients
     }
     let mut p = Proc::start(command(&client, &program, &args, &cmd_spec))?;
