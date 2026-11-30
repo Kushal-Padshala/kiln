@@ -266,7 +266,8 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     m.top = m.top.min(n.saturating_sub(lh));
     let mut rows = Vec::new();
     if n == 0 {
-        buf.set_string(inner.x, y, "nothing matches", base.fg(pal.dim));
+        let empty = if m.kind == Kind::Model && m.tab == 0 && m.query.is_empty() { "nothing starred yet · ctrl-s on any model stars it" } else { "nothing matches" };
+        buf.set_string(inner.x, y, empty, base.fg(pal.dim));
     }
     let sel_bg = mix(pal.ground, pal.ink, 0.16);
     for (k, it) in v.items.iter().enumerate().skip(m.top).take(lh) {
