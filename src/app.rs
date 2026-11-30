@@ -1,0 +1,943 @@
+//! App state: threads ("lanes" on the street), the composer, and how input
+//! and agent events change them. Rendering lives in `ui.rs`.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use ratatui::text::Line;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::event::{AgentEvent, ApprovalReq, Cmd, Msg, ThreadId};
+use crate::git;
+use crate::provider::{self, Kind, Spec};
+use crate::store::Store;
+use crate::theme::Pal;
+
+pub const BUCKET_MS: u64 = 500;
+const TRAIL_LEN: usize = 480;
+pub const STEP_MS: u64 = 125;
+
+#[derive(Clone, Debug)]
+pub struct ThreadMeta {
+    pub id: ThreadId,
+    pub title: String,
+    pub kind: Kind,
+    pub model: Option<String>,
+    pub cwd: PathBuf,
+    pub branch: Option<String>,
+    pub session: Option<String>,
+    pub bili: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolState {
+    Running,
+    Ok,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    User(String),
+    Assistant(String),
+    Thinking(String),
+    Tool { id: String, title: String, detail: String, state: ToolState, output: String },
+    Notice(String),
+    Error(String),
+}
+
+/// Activity over time, one bucket per BUCKET_MS. Drawn as a light trail.
+pub struct Trail {
+    buckets: VecDeque<f32>,
+    last: u64,
+}
+
+impl Trail {
+    fn new() -> Trail {
+        Trail { buckets: VecDeque::from(vec![0.0; TRAIL_LEN]), last: 0 }
+    }
+    fn advance(&mut self, bucket: u64) {
+        let steps = bucket.saturating_sub(self.last).min(TRAIL_LEN as u64);
+        for _ in 0..steps {
+            self.buckets.pop_front();
+            self.buckets.push_back(0.0);
+        }
+        self.last = self.last.max(bucket);
+    }
+    pub fn add(&mut self, bucket: u64, amount: f32) {
+        self.advance(bucket);
+        if let Some(b) = self.buckets.back_mut() {
+            *b += amount;
+        }
+    }
+    /// Energy `age` buckets ago, as seen at `bucket`.
+    pub fn at(&self, bucket: u64, age: usize) -> f32 {
+        let shift = bucket.saturating_sub(self.last) as usize;
+        let idx = age.checked_sub(shift);
+        match idx {
+            Some(i) if i < TRAIL_LEN => self.buckets[TRAIL_LEN - 1 - i],
+            _ => 0.0,
+        }
+    }
+    pub fn lit(&self, bucket: u64, window: usize) -> bool {
+        (0..window).any(|a| self.at(bucket, a) > 0.0)
+    }
+}
+
+pub struct Thread {
+    pub meta: ThreadMeta,
+    pub blocks: Vec<Block>,
+    vers: Vec<u64>,
+    cache: Vec<Option<(u64, u16, Vec<Line<'static>>)>>,
+    pub tx: Option<UnboundedSender<Cmd>>,
+    pub busy: bool,
+    pub starting: bool,
+    pub approvals: VecDeque<ApprovalReq>,
+    pub unread: bool,
+    pub failed: bool,
+    pub trail: Trail,
+    pub quota: Option<String>,
+    pub usage: Option<String>,
+    pub scroll: usize,
+    pub queue: Vec<String>,
+    pub since: Instant,
+}
+
+impl Thread {
+    fn new(meta: ThreadMeta, blocks: Vec<Block>) -> Thread {
+        let n = blocks.len();
+        Thread {
+            meta,
+            blocks,
+            vers: vec![0; n],
+            cache: vec![None; n],
+            tx: None,
+            busy: false,
+            starting: false,
+            approvals: VecDeque::new(),
+            unread: false,
+            failed: false,
+            trail: Trail::new(),
+            quota: None,
+            usage: None,
+            scroll: 0,
+            queue: Vec::new(),
+            since: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, b: Block) {
+        self.blocks.push(b);
+        self.vers.push(0);
+        self.cache.push(None);
+    }
+
+    fn touch(&mut self, i: usize) {
+        self.vers[i] += 1;
+    }
+
+    fn append_text(&mut self, t: &str) {
+        if let Some(Block::Assistant(s)) = self.blocks.last_mut() {
+            s.push_str(t);
+            let i = self.blocks.len() - 1;
+            self.touch(i);
+        } else {
+            self.push(Block::Assistant(t.to_string()));
+        }
+    }
+
+    fn append_thinking(&mut self, t: &str) {
+        if let Some(Block::Thinking(s)) = self.blocks.last_mut() {
+            s.push_str(t);
+            let i = self.blocks.len() - 1;
+            self.touch(i);
+        } else {
+            self.push(Block::Thinking(t.to_string()));
+        }
+    }
+
+    /// Cached rendered lines for block `i` at `width`.
+    pub fn lines(&mut self, i: usize, width: u16, render: impl FnOnce(&Block) -> Vec<Line<'static>>) -> &[Line<'static>] {
+        let v = self.vers[i];
+        let fresh = matches!(&self.cache[i], Some((cv, cw, _)) if *cv == v && *cw == width);
+        if !fresh {
+            let lines = render(&self.blocks[i]);
+            self.cache[i] = Some((v, width, lines));
+        }
+        &self.cache[i].as_ref().unwrap().2
+    }
+
+    pub fn needs_you(&self) -> bool {
+        !self.approvals.is_empty()
+    }
+}
+
+pub enum View {
+    Chat,
+    Diff { tid: ThreadId, text: String, scroll: usize, cache: Option<(u16, Vec<Line<'static>>)> },
+}
+
+pub struct App {
+    pub pal: Pal,
+    pub threads: Vec<Thread>,
+    pub focus: usize,
+    pub input: String,
+    pub cursor: usize,
+    pub out: UnboundedSender<Msg>,
+    store: Option<Store>,
+    pub cwd: PathBuf,
+    start: Instant,
+    pub dirty: bool,
+    pub quit: bool,
+    quit_armed: Option<Instant>,
+    pub view: View,
+    pub deferred: bool,
+    pub flash: Option<(String, Instant)>,
+    next_id: ThreadId,
+    agents: HashMap<String, Vec<String>>,
+    history: Vec<String>,
+    hist: Option<usize>,
+    last_step: u64,
+    pub body_h: u16,
+    pub installed: Vec<(String, bool)>,
+}
+
+impl App {
+    pub fn new(pal: Pal, cwd: PathBuf, out: UnboundedSender<Msg>, store: Option<Store>) -> App {
+        let mut threads = Vec::new();
+        if let Some(s) = &store {
+            if let Ok(saved) = s.load() {
+                for (m, b) in saved {
+                    threads.push(Thread::new(m, b));
+                }
+            }
+        }
+        let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0) + 1;
+        let focus = threads.len().saturating_sub(1);
+        let installed = Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
+        App {
+            pal,
+            threads,
+            focus,
+            input: String::new(),
+            cursor: 0,
+            out,
+            store,
+            cwd,
+            start: Instant::now(),
+            dirty: true,
+            quit: false,
+            quit_armed: None,
+            view: View::Chat,
+            deferred: false,
+            flash: None,
+            next_id,
+            agents: load_agents(),
+            history: Vec::new(),
+            hist: None,
+            last_step: 0,
+            body_h: 20,
+            installed,
+        }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    pub fn bucket(&self) -> u64 {
+        self.now_ms() / BUCKET_MS
+    }
+    pub fn step(&self) -> u64 {
+        self.now_ms() / STEP_MS
+    }
+
+    pub fn focused(&self) -> Option<&Thread> {
+        self.threads.get(self.focus)
+    }
+
+    fn idx(&self, id: ThreadId) -> Option<usize> {
+        self.threads.iter().position(|t| t.meta.id == id)
+    }
+
+    /// Anything moving on screen? Only then does the main loop tick.
+    pub fn animating(&self) -> bool {
+        let b = self.bucket();
+        self.flash.is_some()
+            || self.threads.iter().any(|t| {
+                t.busy || t.starting || t.needs_you() || t.unread || t.trail.lit(b, 200)
+            })
+    }
+
+    pub fn on_tick(&mut self) {
+        let s = self.step();
+        if s != self.last_step {
+            self.last_step = s;
+            self.dirty = true;
+        }
+        if let Some((_, at)) = &self.flash {
+            if at.elapsed() > Duration::from_secs(4) {
+                self.flash = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn say(&mut self, s: impl Into<String>) {
+        self.flash = Some((s.into(), Instant::now()));
+    }
+
+    fn save(&mut self, i: usize) {
+        if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get(i)) {
+            let _ = store.save(&t.meta, &t.blocks);
+        }
+    }
+
+    pub fn save_all(&mut self) {
+        for i in 0..self.threads.len() {
+            self.save(i);
+        }
+    }
+
+    // ---------------------------------------------------------------- agents
+
+    pub fn on_msg(&mut self, msg: Msg) {
+        self.dirty = true;
+        match msg {
+            Msg::Agent(id, ev) => self.on_agent(id, ev),
+            Msg::Diff(id, text) => {
+                if self.focused().map(|t| t.meta.id) == Some(id) {
+                    self.view = View::Diff { tid: id, text, scroll: 0, cache: None };
+                }
+            }
+            Msg::GitDone(id, res) => {
+                if let Some(i) = self.idx(id) {
+                    let t = &mut self.threads[i];
+                    match res {
+                        Ok(s) => t.push(Block::Notice(s)),
+                        Err(e) => t.push(Block::Error(e)),
+                    }
+                    self.save(i);
+                }
+                if let View::Diff { tid, .. } = self.view {
+                    if tid == id {
+                        self.open_diff();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_agent(&mut self, id: ThreadId, ev: AgentEvent) {
+        let Some(i) = self.idx(id) else { return };
+        let bucket = self.bucket();
+        let focused = i == self.focus;
+        let t = &mut self.threads[i];
+        match ev {
+            AgentEvent::Ready { session } => {
+                t.starting = false;
+                if !session.is_empty() {
+                    t.meta.session = Some(session);
+                }
+                self.save(i);
+            }
+            AgentEvent::TextDelta(s) => {
+                t.trail.add(bucket, s.len() as f32);
+                t.append_text(&s);
+            }
+            AgentEvent::ThinkingDelta(s) => {
+                t.trail.add(bucket, s.len() as f32 * 0.5);
+                t.append_thinking(&s);
+            }
+            AgentEvent::ToolStart { id, title, detail } => {
+                t.trail.add(bucket, 60.0);
+                t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
+            }
+            AgentEvent::ToolEnd { id, ok, output } => {
+                t.trail.add(bucket, 30.0);
+                if let Some(j) = t.blocks.iter().rposition(|b| matches!(b, Block::Tool { id: bid, .. } if *bid == id)) {
+                    if let Block::Tool { state, output: o, .. } = &mut t.blocks[j] {
+                        *state = if ok { ToolState::Ok } else { ToolState::Failed };
+                        *o = output;
+                    }
+                    t.touch(j);
+                }
+            }
+            AgentEvent::Approval(req) => {
+                t.trail.add(bucket, 80.0);
+                t.approvals.push_back(req);
+                if focused {
+                    self.deferred = false;
+                } else {
+                    bell();
+                }
+            }
+            AgentEvent::ApprovalGone => t.approvals.clear(),
+            AgentEvent::TurnDone { usage } => {
+                t.busy = false;
+                t.since = Instant::now();
+                if usage.is_some() {
+                    t.usage = usage;
+                }
+                for b in t.blocks.iter_mut() {
+                    if let Block::Tool { state: s @ ToolState::Running, .. } = b {
+                        *s = ToolState::Failed;
+                    }
+                }
+                t.unread = !focused;
+                let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
+                self.save(i);
+                if let Some(text) = next {
+                    self.send_prompt(i, text);
+                }
+            }
+            AgentEvent::Quota(q) => t.quota = Some(q),
+            AgentEvent::Notice(s) => t.push(Block::Notice(s)),
+            AgentEvent::Error(e) => {
+                t.failed = true;
+                t.push(Block::Error(e));
+            }
+            AgentEvent::Exited(why) => {
+                // A restarted thread already has a live sender; this exit is the old process.
+                if t.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    return;
+                }
+                t.tx = None;
+                t.busy = false;
+                t.starting = false;
+                t.approvals.clear();
+                if why != "stopped" {
+                    t.failed = true;
+                    t.push(Block::Error(format!("{} {why}", t.meta.kind.name())));
+                }
+                self.save(i);
+            }
+        }
+    }
+
+    fn ensure_running(&mut self, i: usize) {
+        let t = &mut self.threads[i];
+        if t.tx.is_some() {
+            return;
+        }
+        let spec = Spec {
+            kind: t.meta.kind.clone(),
+            cwd: t.meta.cwd.clone(),
+            model: t.meta.model.clone(),
+            bili: t.meta.bili,
+            resume: t.meta.session.clone(),
+        };
+        t.starting = true;
+        t.tx = Some(provider::spawn(t.meta.id, spec, self.out.clone()));
+    }
+
+    fn send_prompt(&mut self, i: usize, text: String) {
+        self.ensure_running(i);
+        let bucket = self.bucket();
+        let t = &mut self.threads[i];
+        if t.meta.title.starts_with("new ") {
+            t.meta.title = provider::one_line(&text, 40);
+        }
+        t.failed = false;
+        t.busy = true;
+        t.since = Instant::now();
+        t.scroll = 0;
+        t.trail.add(bucket, 20.0);
+        t.push(Block::User(text.clone()));
+        if let Some(tx) = &t.tx {
+            let _ = tx.send(Cmd::Prompt(text));
+        }
+        self.save(i);
+    }
+
+    fn new_thread(&mut self, kind: Kind, model: Option<String>, worktree: bool, bili: bool, cwd: Option<PathBuf>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut cwd = cwd.unwrap_or_else(|| self.cwd.clone());
+        let mut branch = git::root(&cwd).and_then(|_| git::branch(&cwd));
+        if worktree {
+            match git::root(&cwd) {
+                Some(root) => match git::add_worktree(&root, &format!("t{id}")) {
+                    Ok((path, b)) => {
+                        cwd = path;
+                        branch = Some(b);
+                    }
+                    Err(e) => self.say(format!("worktree failed: {e}")),
+                },
+                None => self.say("not a git repo — worktree skipped"),
+            }
+        }
+        let meta = ThreadMeta {
+            id,
+            title: format!("new {}", kind.name()),
+            kind,
+            model,
+            cwd,
+            branch,
+            session: None,
+            bili,
+        };
+        let mut t = Thread::new(meta, Vec::new());
+        if bili && !provider::which("bili") {
+            t.push(Block::Error("bili not found — install with: npm install -g billion-context --prefix=~/.local".into()));
+        } else if bili && t.meta.kind == Kind::Claude {
+            t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
+        }
+        self.threads.push(t);
+        let i = self.threads.len() - 1;
+        self.set_focus(i);
+        self.ensure_running(i);
+        self.save(i);
+        i
+    }
+
+    fn set_focus(&mut self, i: usize) {
+        if i < self.threads.len() {
+            self.focus = i;
+            self.threads[i].unread = false;
+            self.deferred = false;
+            self.view = View::Chat;
+        }
+    }
+
+    /// Jump to the lane that most needs the user, else cycle.
+    fn focus_step(&mut self, dir: isize) {
+        let n = self.threads.len();
+        if n == 0 {
+            return;
+        }
+        let i = (self.focus as isize + dir).rem_euclid(n as isize) as usize;
+        self.set_focus(i);
+    }
+
+    fn answer(&mut self, key: char) -> bool {
+        let Some(t) = self.threads.get_mut(self.focus) else { return false };
+        let Some(req) = t.approvals.front() else { return false };
+        let Some(choice) = req.choices.iter().find(|c| c.key == key).cloned() else { return false };
+        let req = t.approvals.pop_front().unwrap();
+        if let Some(tx) = &t.tx {
+            let _ = tx.send(Cmd::Answer { token: req.token, value: choice.value });
+        }
+        t.push(Block::Notice(format!("{} — {}", req.title, choice.label)));
+        true
+    }
+
+    fn open_diff(&mut self) {
+        let Some(t) = self.focused() else { return };
+        let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(Msg::Diff(id, git::diff(&dir)));
+        });
+    }
+
+    fn git_job(&mut self, f: impl FnOnce(&std::path::Path) -> Result<String, String> + Send + 'static) {
+        let Some(t) = self.focused() else { return };
+        let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(Msg::GitDone(id, f(&dir)));
+        });
+    }
+
+    // ----------------------------------------------------------------- input
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(s) => {
+                let s = s.replace("\r\n", "\n").replace('\r', "\n");
+                self.input.insert_str(self.cursor, &s);
+                self.cursor += s.len();
+            }
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::ScrollUp => self.scroll(3),
+                MouseEventKind::ScrollDown => self.scroll(-3),
+                _ => return,
+            },
+            Event::Resize(..) => {}
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    fn scroll(&mut self, d: isize) {
+        match &mut self.view {
+            View::Diff { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Chat => {
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.scroll = (t.scroll as isize + d).max(0) as usize;
+                }
+            }
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+
+        if !(ctrl && k.code == KeyCode::Char('c')) {
+            self.quit_armed = None;
+        }
+
+        // Approval capture: plain keys answer the signal.
+        let pending = self.focused().is_some_and(|t| t.needs_you());
+        if pending && !self.deferred && !ctrl && !alt {
+            match k.code {
+                KeyCode::Char(c) => {
+                    self.answer(c);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.deferred = true;
+                    return;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {}
+                _ => return,
+            }
+        }
+
+        match k.code {
+            KeyCode::Char('c') if ctrl => self.ctrl_c(),
+            KeyCode::Char('d') if ctrl => match self.view {
+                View::Diff { .. } => self.view = View::Chat,
+                View::Chat => self.open_diff(),
+            },
+            KeyCode::Char('g') if ctrl => self.deferred = false,
+            KeyCode::Char('n') if ctrl => {
+                self.input = "/new ".into();
+                self.cursor = self.input.len();
+            }
+            KeyCode::Char('a') if ctrl => self.cursor = line_start(&self.input, self.cursor),
+            KeyCode::Char('e') if ctrl => self.cursor = line_end(&self.input, self.cursor),
+            KeyCode::Char('u') if ctrl => {
+                let s = line_start(&self.input, self.cursor);
+                self.input.replace_range(s..self.cursor, "");
+                self.cursor = s;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let before = &self.input[..self.cursor];
+                let trimmed = before.trim_end();
+                let s = trimmed.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+                self.input.replace_range(s..self.cursor, "");
+                self.cursor = s;
+            }
+            KeyCode::Char('j') if ctrl => self.insert('\n'),
+            KeyCode::Enter if alt || shift => self.insert('\n'),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Backspace => {
+                if let Some((i, _)) = self.input[..self.cursor].char_indices().last() {
+                    self.input.replace_range(i..self.cursor, "");
+                    self.cursor = i;
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(c) = self.input[self.cursor..].chars().next() {
+                    self.input.replace_range(self.cursor..self.cursor + c.len_utf8(), "");
+                }
+            }
+            KeyCode::Left => {
+                if let Some((i, _)) = self.input[..self.cursor].char_indices().last() {
+                    self.cursor = i;
+                }
+            }
+            KeyCode::Right => {
+                if let Some(c) = self.input[self.cursor..].chars().next() {
+                    self.cursor += c.len_utf8();
+                }
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Tab => self.focus_step(1),
+            KeyCode::BackTab => self.focus_step(-1),
+            KeyCode::Up if self.input.is_empty() || self.hist.is_some() => self.recall(1),
+            KeyCode::Down if self.hist.is_some() => self.recall(-1),
+            KeyCode::Up => self.scroll(3),
+            KeyCode::Down => self.scroll(-3),
+            KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
+            KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
+            KeyCode::Esc => {
+                if matches!(self.view, View::Diff { .. }) {
+                    self.view = View::Chat;
+                } else if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.scroll = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn recall(&mut self, d: isize) {
+        if self.history.is_empty() {
+            return;
+        }
+        let n = self.history.len() as isize;
+        let cur = self.hist.map(|h| h as isize).unwrap_or(-1);
+        let next = cur + d;
+        if next < 0 {
+            self.hist = None;
+            self.input.clear();
+        } else {
+            let next = next.min(n - 1);
+            self.hist = Some(next as usize);
+            self.input = self.history[(n - 1 - next) as usize].clone();
+        }
+        self.cursor = self.input.len();
+    }
+
+    fn insert(&mut self, c: char) {
+        self.hist = None;
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn ctrl_c(&mut self) {
+        if let Some(t) = self.threads.get_mut(self.focus) {
+            if t.busy {
+                if let Some(tx) = &t.tx {
+                    let _ = tx.send(Cmd::Interrupt);
+                }
+                t.queue.clear();
+                self.say("interrupt sent");
+                return;
+            }
+        }
+        if !self.input.is_empty() {
+            self.input.clear();
+            self.cursor = 0;
+            return;
+        }
+        let working = self.threads.iter().filter(|t| t.busy).count();
+        let armed = self.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if working > 0 && !armed {
+            self.quit_armed = Some(Instant::now());
+            self.say(format!("ctrl-c again to quit — {working} still working"));
+        } else {
+            self.quit = true;
+        }
+    }
+
+    fn submit(&mut self) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.hist = None;
+        self.history.push(text.clone());
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.slash(cmd);
+            return;
+        }
+        if self.threads.is_empty() {
+            let kind = self.default_kind();
+            self.new_thread(kind, None, false, false, None);
+        }
+        let i = self.focus;
+        if self.threads[i].busy {
+            self.threads[i].queue.push(text);
+            let n = self.threads[i].queue.len();
+            self.say(format!("queued ({n}) — sends when this turn ends"));
+        } else {
+            self.send_prompt(i, text);
+        }
+    }
+
+    fn default_kind(&self) -> Kind {
+        Kind::all().into_iter().find(|k| provider::which(k.name())).unwrap_or(Kind::Claude)
+    }
+
+    fn parse_kind(&self, s: &str) -> Option<Kind> {
+        Kind::parse(s).or_else(|| self.agents.get(s).map(|cmd| Kind::Acp { name: s.to_string(), cmd: cmd.clone() }))
+    }
+
+    fn slash(&mut self, line: &str) {
+        let mut parts = line.split_whitespace();
+        let cmd = parts.next().unwrap_or("");
+        let args: Vec<&str> = parts.collect();
+        let rest = line[cmd.len()..].trim().to_string();
+        match cmd {
+            "new" | "n" => {
+                let mut kind = None;
+                let (mut wt, mut bili, mut model) = (false, false, None);
+                for a in &args {
+                    match *a {
+                        "wt" | "worktree" => wt = true,
+                        "bili" => bili = true,
+                        _ => match self.parse_kind(a) {
+                            Some(k) if kind.is_none() => kind = Some(k),
+                            _ => model = Some(a.to_string()),
+                        },
+                    }
+                }
+                let kind = kind.unwrap_or_else(|| self.default_kind());
+                self.new_thread(kind, model, wt, bili, None);
+            }
+            "model" | "m" => {
+                let Some(m) = args.first() else {
+                    self.say("usage: /model <name>");
+                    return;
+                };
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.meta.model = Some(m.to_string());
+                    match &t.tx {
+                        Some(tx) => {
+                            let _ = tx.send(Cmd::SetModel(m.to_string()));
+                        }
+                        None => t.push(Block::Notice(format!("model → {m}"))),
+                    }
+                    self.save(self.focus);
+                }
+            }
+            "bili" => {
+                let on = args.first().map(|a| *a != "off").unwrap_or(true);
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.meta.bili = on;
+                    t.tx = None; // restart lazily on next prompt, resuming the session
+                    t.busy = false;
+                    let msg = if on {
+                        "billion-context on — the agent restarts through bili on your next message"
+                    } else {
+                        "billion-context off — next message talks to the provider directly"
+                    };
+                    t.push(Block::Notice(msg.into()));
+                    self.save(self.focus);
+                }
+            }
+            "handoff" | "h" => {
+                let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
+                    self.say("usage: /handoff <claude|codex|gemini|opencode> [note]");
+                    return;
+                };
+                let Some(src) = self.focused() else { return };
+                let note = args[1..].join(" ");
+                let ctx = transcript(src, 12_000);
+                let from = src.meta.kind.name().to_string();
+                let cwd = src.meta.cwd.clone();
+                let i = self.new_thread(k, None, false, false, Some(cwd));
+                self.threads[i].meta.title = format!("← {from}: {}", if note.is_empty() { "continue" } else { &note });
+                let prompt = format!(
+                    "You are taking over a coding session from another agent ({from}). Transcript so far:\n\n{ctx}\n\n{}",
+                    if note.is_empty() { "Continue from where it left off.".to_string() } else { note }
+                );
+                self.send_prompt(i, prompt);
+            }
+            "diff" | "d" => self.open_diff(),
+            "commit" | "c" => {
+                if rest.is_empty() {
+                    self.say("usage: /commit <message>");
+                    return;
+                }
+                self.git_job(move |d| git::commit(d, &rest));
+            }
+            "push" => self.git_job(git::push),
+            "pr" => self.git_job(|d| git::push(d).and_then(|_| git::pr(d))),
+            "stop" => self.ctrl_c(),
+            "rename" => {
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.meta.title = rest;
+                    self.save(self.focus);
+                }
+            }
+            "close" | "x" => {
+                if self.threads.is_empty() {
+                    return;
+                }
+                let t = self.threads.remove(self.focus);
+                if let Some(s) = self.store.as_mut() {
+                    let _ = s.delete(t.meta.id);
+                }
+                self.focus = self.focus.min(self.threads.len().saturating_sub(1));
+                self.view = View::Chat;
+            }
+            "night" => self.pal = Pal::night(),
+            "day" => self.pal = Pal::day(),
+            "quit" | "q" => self.quit = true,
+            _ => {
+                let help = "/new [claude|codex|gemini|opencode|<agent>] [wt] [bili] [model]   /model <name>   \
+                            /handoff <agent> [note]   /bili on|off   /diff   /commit <msg>   /push   /pr   \
+                            /rename <title>   /close   /day   /night   /quit\n\
+                            tab / shift-tab: next lane · enter send · alt-enter newline · ctrl-c stop · \
+                            ctrl-d diff · ctrl-g answer a deferred signal · pgup/pgdn scroll";
+                match self.threads.get_mut(self.focus) {
+                    Some(t) => t.push(Block::Notice(help.into())),
+                    None => self.say("/new claude · /new codex · /new gemini · /new opencode"),
+                }
+            }
+        }
+        // Invalidate every cached render after a palette switch.
+        if cmd == "night" || cmd == "day" {
+            for t in &mut self.threads {
+                for v in t.vers.iter_mut() {
+                    *v += 1;
+                }
+            }
+        }
+    }
+}
+
+fn line_start(s: &str, cur: usize) -> usize {
+    s[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn line_end(s: &str, cur: usize) -> usize {
+    s[cur..].find('\n').map(|i| cur + i).unwrap_or(s.len())
+}
+
+fn bell() {
+    use std::io::Write;
+    let mut o = std::io::stdout();
+    let _ = o.write_all(b"\x07");
+    let _ = o.flush();
+}
+
+/// Plain-text transcript for handing a session to another agent.
+fn transcript(t: &Thread, max: usize) -> String {
+    let mut s = String::new();
+    for b in &t.blocks {
+        match b {
+            Block::User(x) => s.push_str(&format!("USER: {x}\n\n")),
+            Block::Assistant(x) => s.push_str(&format!("ASSISTANT: {x}\n\n")),
+            Block::Tool { title, detail, state, .. } => {
+                s.push_str(&format!("[{title}] {detail} ({state:?})\n"));
+            }
+            Block::Error(x) => s.push_str(&format!("[error] {x}\n")),
+            _ => {}
+        }
+    }
+    if s.len() > max {
+        let mut cut = s.len() - max;
+        while !s.is_char_boundary(cut) {
+            cut += 1;
+        }
+        s = format!("…{}", &s[cut..]);
+    }
+    s
+}
+
+/// Extra ACP agents from ~/.config/tama/agents.json: {"name": ["cmd", "arg"]}.
+fn load_agents() -> HashMap<String, Vec<String>> {
+    dirs::config_dir()
+        .map(|d| d.join("tama").join("agents.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trail_shifts_with_time() {
+        let mut t = Trail::new();
+        t.add(10, 5.0);
+        assert_eq!(t.at(10, 0), 5.0);
+        assert_eq!(t.at(12, 2), 5.0);
+        assert_eq!(t.at(12, 0), 0.0);
+        assert!(t.lit(12, 5));
+        assert!(!t.lit(1000, 5));
+    }
+}

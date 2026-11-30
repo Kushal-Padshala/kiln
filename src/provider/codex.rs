@@ -1,0 +1,232 @@
+//! Codex over `codex app-server` (JSON-RPC 2.0 on stdio), the interface the
+//! Codex desktop app and T3 Code use. Works with a ChatGPT subscription login.
+
+use anyhow::anyhow;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+
+const INIT: i64 = 1;
+const THREAD: i64 = 2;
+
+pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+    let args = vec!["app-server".to_string()];
+    let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
+    p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
+        "params":{"clientInfo":{"name":"tama","version":env!("CARGO_PKG_VERSION")}}}))
+        .await?;
+
+    let mut next_id = 10i64;
+    let mut thread_id: Option<String> = None;
+    let mut turn_id: Option<String> = None;
+    let mut model = spec.model.clone();
+    let mut queued: Vec<String> = Vec::new();
+
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return Ok(()) };
+                match cmd {
+                    Cmd::Prompt(text) => match &thread_id {
+                        Some(t) => {
+                            next_id += 1;
+                            p.send(&turn_start(next_id, t, &text, &model)).await?;
+                        }
+                        None => queued.push(text),
+                    },
+                    Cmd::Interrupt => {
+                        if let (Some(t), Some(u)) = (&thread_id, &turn_id) {
+                            next_id += 1;
+                            p.send(&json!({"jsonrpc":"2.0","id":next_id,"method":"turn/interrupt",
+                                "params":{"threadId":t,"turnId":u}})).await?;
+                        }
+                    }
+                    Cmd::SetModel(m) => {
+                        emit.send(AgentEvent::Notice(format!("model → {m} (from next turn)")));
+                        model = Some(m);
+                    }
+                    Cmd::Answer { token, value } => {
+                        p.send(&json!({"jsonrpc":"2.0","id":token,"result":{"decision":value}})).await?;
+                    }
+                }
+            }
+            line = p.lines.recv() => {
+                let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
+
+                // Responses to our own requests.
+                if v.get("method").is_none() {
+                    if let Some(err) = v.get("error") {
+                        emit.send(AgentEvent::Error(one_line(&err["message"].as_str().unwrap_or("request failed").to_string(), 300)));
+                        continue;
+                    }
+                    match v["id"].as_i64() {
+                        Some(INIT) => {
+                            p.send(&json!({"jsonrpc":"2.0","method":"initialized"})).await?;
+                            let req = match &spec.resume {
+                                Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
+                                    "params":{"threadId":r}}),
+                                None => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
+                                    "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
+                                        "sandbox":"workspace-write"}}),
+                            };
+                            p.send(&req).await?;
+                        }
+                        Some(THREAD) => {
+                            let t = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
+                            emit.send(AgentEvent::Ready { session: t.clone() });
+                            for text in queued.drain(..) {
+                                next_id += 1;
+                                p.send(&turn_start(next_id, &t, &text, &model)).await?;
+                            }
+                            thread_id = Some(t);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                let method = v["method"].as_str().unwrap_or("");
+                let params = &v["params"];
+
+                // Requests from the server need an answer.
+                if let Some(id) = v.get("id") {
+                    match approval(method, params) {
+                        Some((title, detail)) => emit.send(AgentEvent::Approval(ApprovalReq {
+                            token: id.clone(),
+                            title,
+                            detail,
+                            choices: vec![
+                                Choice { key: 'y', label: "accept".into(), value: json!("accept") },
+                                Choice { key: 'a', label: "accept for this session".into(), value: json!("acceptForSession") },
+                                Choice { key: 'n', label: "decline".into(), value: json!("decline") },
+                            ],
+                        })),
+                        None => {
+                            p.send(&json!({"jsonrpc":"2.0","id":id,
+                                "error":{"code":-32601,"message":"not supported by tama"}})).await?;
+                        }
+                    }
+                    continue;
+                }
+
+                notification(method, params, &emit, &mut turn_id);
+            }
+        }
+    }
+}
+
+fn turn_start(id: i64, thread: &str, text: &str, model: &Option<String>) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
+        "threadId":thread,"model":model,"input":[{"type":"text","text":text}]}})
+}
+
+fn approval(method: &str, p: &Value) -> Option<(String, String)> {
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let cmd = match &p["command"] {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "),
+                _ => String::new(),
+            };
+            let mut detail = super::unwrap_shell(&cmd);
+            if let Some(r) = p["reason"].as_str() {
+                detail.push_str(&format!("\n— {r}"));
+            }
+            Some(("codex wants to run a command".into(), detail))
+        }
+        "item/fileChange/requestApproval" => {
+            let detail = p["reason"].as_str().unwrap_or("apply file changes").to_string();
+            Some(("codex wants to edit files".into(), detail))
+        }
+        _ => None,
+    }
+}
+
+fn notification(method: &str, p: &Value, emit: &Emitter, turn_id: &mut Option<String>) {
+    match method {
+        "turn/started" => *turn_id = p["turn"]["id"].as_str().map(String::from),
+        "item/agentMessage/delta" => {
+            if let Some(d) = p["delta"].as_str() {
+                emit.send(AgentEvent::TextDelta(d.into()));
+            }
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            if let Some(d) = p["delta"].as_str() {
+                emit.send(AgentEvent::ThinkingDelta(d.into()));
+            }
+        }
+        "item/started" => {
+            let it = &p["item"];
+            let id = it["id"].as_str().unwrap_or("").to_string();
+            let (title, detail) = match it["type"].as_str().unwrap_or("") {
+                "commandExecution" => ("run".to_string(), preview(&it["command"])),
+                "fileChange" => ("edit".to_string(), changed_paths(it)),
+                "mcpToolCall" => (
+                    format!("{}.{}", it["server"].as_str().unwrap_or("mcp"), it["tool"].as_str().unwrap_or("tool")),
+                    preview(&it["arguments"]),
+                ),
+                "webSearch" => ("search".to_string(), preview(&it["query"])),
+                _ => return,
+            };
+            emit.send(AgentEvent::ToolStart { id, title, detail });
+        }
+        "item/completed" => {
+            let it = &p["item"];
+            let id = it["id"].as_str().unwrap_or("").to_string();
+            match it["type"].as_str().unwrap_or("") {
+                "commandExecution" => {
+                    let ok = it["exitCode"].as_i64().map(|c| c == 0).unwrap_or(true)
+                        && it["status"].as_str() != Some("failed");
+                    let out = it["aggregatedOutput"].as_str().unwrap_or("");
+                    emit.send(AgentEvent::ToolEnd { id, ok, output: tail_lines(out, 8) });
+                }
+                "fileChange" | "mcpToolCall" | "webSearch" => {
+                    let ok = !matches!(it["status"].as_str(), Some("failed") | Some("declined"));
+                    emit.send(AgentEvent::ToolEnd { id, ok, output: String::new() });
+                }
+                _ => {}
+            }
+        }
+        "turn/completed" => {
+            let t = &p["turn"];
+            if t["status"] == "failed" {
+                let msg = t["error"]["message"].as_str().unwrap_or("turn failed");
+                emit.send(AgentEvent::Error(one_line(msg, 300)));
+            }
+            *turn_id = None;
+            emit.send(AgentEvent::ApprovalGone);
+            emit.send(AgentEvent::TurnDone { usage: None });
+        }
+        "thread/tokenUsage/updated" => {
+            let total = p["tokenUsage"]["total"]["totalTokens"].as_u64().unwrap_or(0);
+            emit.send(AgentEvent::Quota(format!("{}k ctx", total / 1000)));
+        }
+        "account/rateLimits/updated" => {
+            if let Some(pct) = p["rateLimits"]["primary"]["usedPercent"].as_f64() {
+                emit.send(AgentEvent::Quota(format!("{pct:.0}% of plan window used")));
+            }
+        }
+        "error" => {
+            if !p["willRetry"].as_bool().unwrap_or(false) {
+                let msg = p["error"]["message"].as_str().unwrap_or("error");
+                emit.send(AgentEvent::Error(one_line(msg, 300)));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn changed_paths(it: &Value) -> String {
+    it["changes"]
+        .as_array()
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| c["path"].as_str())
+                .map(|p| p.rsplit('/').next().unwrap_or(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}

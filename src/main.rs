@@ -1,0 +1,112 @@
+//! tama — a terminal control room for coding agents.
+//!
+//! Event-driven: the screen redraws only when something changed, at most
+//! once per frame (~120 fps cap), and ticks only while something animates.
+//! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
+
+mod app;
+mod event;
+mod git;
+mod md;
+mod provider;
+mod store;
+mod theme;
+mod ui;
+
+use std::io::stdout;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, EventStream,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+const FRAME: Duration = Duration::from_millis(8);
+const TICK: Duration = Duration::from_millis(app::STEP_MS / 2);
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut night = std::env::var("TAMA_THEME").is_ok_and(|v| v == "night");
+    let mut cwd = std::env::current_dir()?;
+    let mut ephemeral = false;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--night" => night = true,
+            "--day" => night = false,
+            "--ephemeral" => ephemeral = true,
+            "-h" | "--help" => {
+                println!("tama [dir] [--night|--day] [--ephemeral]\n\nDrives the coding-agent CLIs you are signed in to: claude, codex, gemini, opencode,\nand any ACP agent listed in ~/.config/tama/agents.json.");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("tama {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            p => cwd = PathBuf::from(p).canonicalize()?,
+        }
+    }
+    let pal = if night { theme::Pal::night() } else { theme::Pal::day() };
+    let store = if ephemeral { None } else { store::Store::open().ok() };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = app::App::new(pal, cwd, tx, store);
+
+    let mut terminal = ratatui::init();
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
+    if enhanced {
+        let _ = execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
+
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_draw = Instant::now() - FRAME;
+
+    let result: anyhow::Result<()> = async {
+        loop {
+            if app.dirty && last_draw.elapsed() >= FRAME {
+                terminal.draw(|f| ui::draw(f, &mut app))?;
+                app.dirty = false;
+                last_draw = Instant::now();
+            }
+            if app.quit {
+                break;
+            }
+            let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
+            tokio::select! {
+                ev = events.next() => match ev {
+                    Some(Ok(ev)) => app.on_event(ev),
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
+                },
+                Some(msg) = rx.recv() => {
+                    app.on_msg(msg);
+                    // Coalesce bursts of streamed deltas into one frame.
+                    while let Ok(m) = rx.try_recv() {
+                        app.on_msg(m);
+                    }
+                }
+                _ = tick.tick(), if app.animating() => app.on_tick(),
+                _ = frame_due, if app.dirty => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    app.save_all();
+    if enhanced {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    result
+}

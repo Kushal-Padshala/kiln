@@ -1,0 +1,287 @@
+//! Agent Client Protocol (JSON-RPC on stdio). Covers Gemini CLI (`--acp`),
+//! OpenCode (`acp`) and any other ACP agent the user configures.
+
+use std::collections::HashMap;
+
+use anyhow::anyhow;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::{command, one_line, preview, tail_lines, Emitter, Kind, Proc, Spec};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+
+enum Purpose {
+    Init,
+    Auth,
+    Session,
+    Prompt,
+    SetConfig(String),
+    SetModel,
+}
+
+pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+    let (client, program, mut args): (String, String, Vec<String>) = match &spec.kind {
+        Kind::Gemini => ("gemini".into(), "gemini".into(), vec!["--acp".into()]),
+        Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
+        Kind::Acp { name, cmd } => {
+            let (head, rest) = cmd.split_first().ok_or_else(|| anyhow!("empty command for {name}"))?;
+            (name.clone(), head.clone(), rest.to_vec())
+        }
+        _ => unreachable!("not an ACP provider"),
+    };
+    if spec.kind == Kind::Gemini {
+        if let Some(m) = &spec.model {
+            args.push("-m".into());
+            args.push(m.clone());
+        }
+    }
+    let mut cmd_spec = spec.clone();
+    if matches!(spec.kind, Kind::Acp { .. }) {
+        cmd_spec.bili = false; // bili only knows named clients
+    }
+    let mut p = Proc::start(command(&client, &program, &args, &cmd_spec))?;
+
+    let mut next_id = 1i64;
+    let mut pending: HashMap<i64, Purpose> = HashMap::new();
+    let mut send_req = |p_: &mut HashMap<i64, Purpose>, method: &str, params: Value, purpose: Purpose| {
+        next_id += 1;
+        p_.insert(next_id, purpose);
+        json!({"jsonrpc":"2.0","id":next_id,"method":method,"params":params})
+    };
+
+    let init = send_req(
+        &mut pending,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{
+            "fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
+        Purpose::Init,
+    );
+    p.send(&init).await?;
+
+    let mut session: Option<String> = None;
+    let mut queued: Vec<String> = Vec::new();
+    let mut loading = false;
+    let mut auth_methods: Vec<String> = Vec::new();
+    let mut tried_auth = false;
+
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return Ok(()) };
+                match cmd {
+                    Cmd::Prompt(text) => match &session {
+                        Some(s) => {
+                            let m = send_req(&mut pending, "session/prompt",
+                                json!({"sessionId":s,"prompt":[{"type":"text","text":text}]}), Purpose::Prompt);
+                            p.send(&m).await?;
+                        }
+                        None => queued.push(text),
+                    },
+                    Cmd::Interrupt => {
+                        if let Some(s) = &session {
+                            p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
+                        }
+                    }
+                    Cmd::SetModel(m) => {
+                        if let Some(s) = &session {
+                            let req = send_req(&mut pending, "session/set_config_option",
+                                json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m));
+                            p.send(&req).await?;
+                        }
+                    }
+                    Cmd::Answer { token, value } => {
+                        p.send(&json!({"jsonrpc":"2.0","id":token,
+                            "result":{"outcome":{"outcome":"selected","optionId":value}}})).await?;
+                    }
+                }
+            }
+            line = p.lines.recv() => {
+                let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
+                let method = v["method"].as_str();
+
+                // A response to one of our requests.
+                if method.is_none() {
+                    let Some(purpose) = v["id"].as_i64().and_then(|id| pending.remove(&id)) else { continue };
+                    let err = v.get("error").map(|e| one_line(e["message"].as_str().unwrap_or("request failed"), 300));
+                    match purpose {
+                        Purpose::Init => {
+                            if let Some(e) = err { return Err(anyhow!("initialize failed: {e}")) }
+                            let can_load = v["result"]["agentCapabilities"]["loadSession"].as_bool().unwrap_or(false);
+                            auth_methods = v["result"]["authMethods"].as_array().into_iter().flatten()
+                                .filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                            let req = match (&spec.resume, can_load) {
+                                (Some(r), true) => {
+                                    loading = true;
+                                    session = Some(r.clone());
+                                    send_req(&mut pending, "session/load",
+                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
+                                }
+                                _ => send_req(&mut pending, "session/new",
+                                    json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session),
+                            };
+                            p.send(&req).await?;
+                        }
+                        Purpose::Session => {
+                            loading = false;
+                            if let Some(e) = err {
+                                // Not signed in through this channel yet: authenticate with the
+                                // subscription login (never an API key) and try once more.
+                                let method = auth_methods.iter().find(|m| m.contains("oauth") || m.contains("login"))
+                                    .or_else(|| auth_methods.iter().find(|m| !m.contains("key"))).cloned();
+                                match method {
+                                    Some(m) if !tried_auth => {
+                                        tried_auth = true;
+                                        emit.send(AgentEvent::Notice(format!("signing in to {client} via {m}…")));
+                                        let req = send_req(&mut pending, "authenticate", json!({"methodId":m}), Purpose::Auth);
+                                        p.send(&req).await?;
+                                        continue;
+                                    }
+                                    _ => return Err(anyhow!("session failed: {e} — run `{program}` once in a terminal to sign in")),
+                                }
+                            }
+                            if let Some(s) = v["result"]["sessionId"].as_str() {
+                                session = Some(s.to_string());
+                            }
+                            let s = session.clone().unwrap_or_default();
+                            emit.send(AgentEvent::Ready { session: s.clone() });
+                            if spec.kind != Kind::Gemini {
+                                if let Some(m) = &spec.model {
+                                    let req = send_req(&mut pending, "session/set_config_option",
+                                        json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m.clone()));
+                                    p.send(&req).await?;
+                                }
+                            }
+                            for text in queued.drain(..) {
+                                let m = send_req(&mut pending, "session/prompt",
+                                    json!({"sessionId":s,"prompt":[{"type":"text","text":text}]}), Purpose::Prompt);
+                                p.send(&m).await?;
+                            }
+                        }
+                        Purpose::Auth => {
+                            if let Some(e) = err {
+                                return Err(anyhow!("sign-in failed: {e} — run `{program}` once in a terminal to sign in"));
+                            }
+                            session = None;
+                            let req = send_req(&mut pending, "session/new",
+                                json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session);
+                            p.send(&req).await?;
+                        }
+                        Purpose::Prompt => {
+                            if let Some(e) = err { emit.send(AgentEvent::Error(e)); }
+                            let stop = v["result"]["stopReason"].as_str().unwrap_or("end_turn");
+                            emit.send(AgentEvent::ApprovalGone);
+                            emit.send(AgentEvent::TurnDone {
+                                usage: (stop != "end_turn").then(|| stop.replace('_', " ")),
+                            });
+                        }
+                        Purpose::SetConfig(m) => match err {
+                            None => emit.send(AgentEvent::Notice(format!("model → {m}"))),
+                            Some(_) => {
+                                // Older agents expose the unstable set_model instead.
+                                if let Some(s) = &session {
+                                    let req = send_req(&mut pending, "session/set_model",
+                                        json!({"sessionId":s,"modelId":m}), Purpose::SetModel);
+                                    p.send(&req).await?;
+                                }
+                            }
+                        },
+                        Purpose::SetModel => match err {
+                            None => emit.send(AgentEvent::Notice("model changed".into())),
+                            Some(e) => emit.send(AgentEvent::Error(format!("model change refused: {e}"))),
+                        },
+                    }
+                    continue;
+                }
+
+                let method = method.unwrap_or("");
+                if let Some(id) = v.get("id") {
+                    if method == "session/request_permission" {
+                        emit.send(AgentEvent::Approval(permission(id, &v["params"], &client)));
+                    } else {
+                        p.send(&json!({"jsonrpc":"2.0","id":id,
+                            "error":{"code":-32601,"message":"not supported by tama"}})).await?;
+                    }
+                    continue;
+                }
+                if method == "session/update" && !loading {
+                    update(&v["params"]["update"], &emit);
+                }
+            }
+        }
+    }
+}
+
+fn permission(id: &Value, params: &Value, client: &str) -> ApprovalReq {
+    let tc = &params["toolCall"];
+    let mut choices = Vec::new();
+    let mut digit = b'1';
+    for o in params["options"].as_array().into_iter().flatten() {
+        let key = match o["kind"].as_str() {
+            Some("allow_once") if !choices.iter().any(|c: &Choice| c.key == 'y') => 'y',
+            Some("allow_always") if !choices.iter().any(|c: &Choice| c.key == 'a') => 'a',
+            Some("reject_once") if !choices.iter().any(|c: &Choice| c.key == 'n') => 'n',
+            _ => {
+                digit += 1;
+                (digit - 1) as char
+            }
+        };
+        choices.push(Choice {
+            key,
+            label: o["name"].as_str().unwrap_or("option").to_lowercase(),
+            value: o["optionId"].clone(),
+        });
+    }
+    ApprovalReq {
+        token: id.clone(),
+        title: format!("{client} wants to {}", tc["title"].as_str().unwrap_or("use a tool").to_lowercase()),
+        detail: preview(&tc["rawInput"]),
+        choices,
+    }
+}
+
+fn update(u: &Value, emit: &Emitter) {
+    let text = || u["content"]["text"].as_str().map(String::from);
+    match u["sessionUpdate"].as_str().unwrap_or("") {
+        "agent_message_chunk" => {
+            if let Some(t) = text() {
+                emit.send(AgentEvent::TextDelta(t));
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(t) = text() {
+                emit.send(AgentEvent::ThinkingDelta(t));
+            }
+        }
+        "tool_call" => {
+            let id = u["toolCallId"].as_str().unwrap_or("").to_string();
+            emit.send(AgentEvent::ToolStart {
+                id: id.clone(),
+                title: u["title"].as_str().unwrap_or("tool").to_lowercase(),
+                detail: preview(&u["rawInput"]),
+            });
+            finish_if_done(u, id, emit);
+        }
+        "tool_call_update" => {
+            let id = u["toolCallId"].as_str().unwrap_or("").to_string();
+            finish_if_done(u, id, emit);
+        }
+        _ => {}
+    }
+}
+
+fn finish_if_done(u: &Value, id: String, emit: &Emitter) {
+    let status = u["status"].as_str().unwrap_or("");
+    if status != "completed" && status != "failed" {
+        return;
+    }
+    let output = u["content"]
+        .as_array()
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| c["content"]["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    emit.send(AgentEvent::ToolEnd { id, ok: status == "completed", output: tail_lines(&output, 8) });
+}

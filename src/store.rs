@@ -1,0 +1,182 @@
+//! SQLite persistence for threads and their transcripts.
+
+use std::path::PathBuf;
+
+use rusqlite::{params, Connection};
+
+use crate::app::{Block, ThreadMeta, ToolState};
+use crate::provider::Kind;
+
+pub struct Store {
+    db: Connection,
+}
+
+impl Store {
+    pub fn open() -> anyhow::Result<Store> {
+        let dir = match std::env::var_os("TAMA_DATA") {
+            Some(d) => PathBuf::from(d),
+            None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("tama"),
+        };
+        std::fs::create_dir_all(&dir)?;
+        Store::at(dir.join("tama.db"))
+    }
+
+    pub fn at(path: PathBuf) -> anyhow::Result<Store> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS threads(
+                id INTEGER PRIMARY KEY, title TEXT, kind TEXT, acp_cmd TEXT, model TEXT, cwd TEXT,
+                wt_branch TEXT, session TEXT, bili INTEGER, updated INTEGER);
+             CREATE TABLE IF NOT EXISTS blocks(
+                thread INTEGER, seq INTEGER, kind TEXT, a TEXT, b TEXT, c TEXT,
+                PRIMARY KEY(thread, seq));",
+        )?;
+        Ok(Store { db })
+    }
+
+    pub fn save(&mut self, m: &ThreadMeta, blocks: &[Block]) -> anyhow::Result<()> {
+        let tx = self.db.transaction()?;
+        let acp = match &m.kind {
+            Kind::Acp { cmd, .. } => Some(serde_json::to_string(cmd)?),
+            _ => None,
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        tx.execute(
+            "INSERT OR REPLACE INTO threads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                m.id as i64,
+                m.title,
+                m.kind.name(),
+                acp,
+                m.model,
+                m.cwd.to_string_lossy(),
+                m.branch,
+                m.session,
+                m.bili as i64,
+                now
+            ],
+        )?;
+        tx.execute("DELETE FROM blocks WHERE thread=?1", params![m.id as i64])?;
+        {
+            let mut ins = tx.prepare("INSERT INTO blocks VALUES (?1,?2,?3,?4,?5,?6)")?;
+            for (i, b) in blocks.iter().enumerate() {
+                let (k, a, bb, c): (&str, &str, &str, String) = match b {
+                    Block::User(t) => ("user", t, "", String::new()),
+                    Block::Assistant(t) => ("assistant", t, "", String::new()),
+                    Block::Thinking(t) => ("thinking", t, "", String::new()),
+                    Block::Notice(t) => ("notice", t, "", String::new()),
+                    Block::Error(t) => ("error", t, "", String::new()),
+                    Block::Tool { title, detail, state, output, .. } => {
+                        let st = match state {
+                            ToolState::Ok => "ok",
+                            ToolState::Failed => "failed",
+                            ToolState::Running => "failed",
+                        };
+                        ("tool", title, detail, format!("{st}\n{output}"))
+                    }
+                };
+                ins.execute(params![m.id as i64, i as i64, k, a, bb, c])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: u64) -> anyhow::Result<()> {
+        self.db.execute("DELETE FROM threads WHERE id=?1", params![id as i64])?;
+        self.db.execute("DELETE FROM blocks WHERE thread=?1", params![id as i64])?;
+        Ok(())
+    }
+
+    pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, Vec<Block>)>> {
+        let mut q = self.db.prepare(
+            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili FROM threads ORDER BY updated DESC LIMIT 40",
+        )?;
+        let metas: Vec<ThreadMeta> = q
+            .query_map([], |r| {
+                let kind_s: String = r.get(2)?;
+                let acp: Option<String> = r.get(3)?;
+                let kind = match acp {
+                    Some(j) => Kind::Acp { name: kind_s.clone(), cmd: serde_json::from_str(&j).unwrap_or_default() },
+                    None => Kind::parse(&kind_s).unwrap_or(Kind::Claude),
+                };
+                Ok(ThreadMeta {
+                    id: r.get::<_, i64>(0)? as u64,
+                    title: r.get(1)?,
+                    kind,
+                    model: r.get(4)?,
+                    cwd: PathBuf::from(r.get::<_, String>(5)?),
+                    branch: r.get(6)?,
+                    session: r.get(7)?,
+                    bili: r.get::<_, i64>(8)? != 0,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut bq = self.db.prepare("SELECT kind,a,b,c FROM blocks WHERE thread=?1 ORDER BY seq")?;
+        let mut out = Vec::new();
+        for m in metas {
+            let blocks = bq
+                .query_map(params![m.id as i64], |r| {
+                    let k: String = r.get(0)?;
+                    let a: String = r.get(1)?;
+                    let b: String = r.get(2)?;
+                    let c: String = r.get(3)?;
+                    Ok(match k.as_str() {
+                        "user" => Block::User(a),
+                        "assistant" => Block::Assistant(a),
+                        "thinking" => Block::Thinking(a),
+                        "error" => Block::Error(a),
+                        "tool" => {
+                            let (st, output) = c.split_once('\n').unwrap_or((&c, ""));
+                            Block::Tool {
+                                id: String::new(),
+                                title: a,
+                                detail: b,
+                                state: if st == "ok" { ToolState::Ok } else { ToolState::Failed },
+                                output: output.to_string(),
+                            }
+                        }
+                        _ => Block::Notice(a),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push((m, blocks));
+        }
+        out.reverse();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tama-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::at(dir.join("t.db")).unwrap();
+        let m = ThreadMeta {
+            id: 7,
+            title: "fix auth".into(),
+            kind: Kind::Codex,
+            model: Some("gpt-5".into()),
+            cwd: dir.clone(),
+            branch: Some("tama/fix".into()),
+            session: Some("abc".into()),
+            bili: true,
+        };
+        let blocks = vec![
+            Block::User("hi".into()),
+            Block::Tool { id: "x".into(), title: "run".into(), detail: "ls".into(), state: ToolState::Ok, output: "a\nb".into() },
+        ];
+        s.save(&m, &blocks).unwrap();
+        let got = s.load().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.title, "fix auth");
+        assert!(got[0].0.bili);
+        assert!(matches!(&got[0].1[1], Block::Tool { output, .. } if output == "a\nb"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

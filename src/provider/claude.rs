@@ -1,0 +1,194 @@
+//! Claude Code over its headless stream-json protocol (the same wire the
+//! Agent SDK uses). Tool approvals come back to us as `can_use_tool`
+//! control requests because of `--permission-prompt-tool stdio`.
+
+use std::collections::HashSet;
+
+use anyhow::anyhow;
+use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd};
+
+pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(m) = &spec.model {
+        args.push("--model".into());
+        args.push(m.clone());
+    }
+    if let Some(r) = &spec.resume {
+        args.push("--resume".into());
+        args.push(r.clone());
+    }
+    let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
+    p.send(&json!({"type":"control_request","request_id":"tama-init","request":{"subtype":"initialize"}}))
+        .await?;
+
+    let mut seq = 0u64;
+    let mut always: HashSet<String> = HashSet::new();
+
+    loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { return Ok(()) };
+                seq += 1;
+                match cmd {
+                    Cmd::Prompt(text) => {
+                        p.send(&json!({"type":"user","message":{"role":"user","content":text}})).await?;
+                    }
+                    Cmd::Interrupt => {
+                        p.send(&json!({"type":"control_request","request_id":format!("tama-{seq}"),
+                            "request":{"subtype":"interrupt"}})).await?;
+                    }
+                    Cmd::SetModel(m) => {
+                        p.send(&json!({"type":"control_request","request_id":format!("tama-{seq}"),
+                            "request":{"subtype":"set_model","model":m}})).await?;
+                        emit.send(AgentEvent::Notice(format!("model → {m}")));
+                    }
+                    Cmd::Answer { token, value } => {
+                        let (req_id, input, tool) = (
+                            token["id"].clone(),
+                            token["input"].clone(),
+                            token["tool"].as_str().unwrap_or("").to_string(),
+                        );
+                        let behavior = value.as_str().unwrap_or("deny");
+                        if behavior == "always" {
+                            always.insert(tool);
+                        }
+                        let response = if behavior == "deny" {
+                            json!({"behavior":"deny","message":"The user declined this action."})
+                        } else {
+                            json!({"behavior":"allow","updatedInput":input})
+                        };
+                        p.send(&json!({"type":"control_response","response":{
+                            "subtype":"success","request_id":req_id,"response":response}})).await?;
+                    }
+                }
+            }
+            line = p.lines.recv() => {
+                let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
+                if let Some(reply) = handle(&v, &emit, &always) {
+                    p.send(&reply).await?;
+                }
+            }
+        }
+    }
+}
+
+/// Translate one stdout line. Returns a message to write back, if any.
+fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> {
+    match v["type"].as_str()? {
+        "system" if v["subtype"] == "init" => {
+            emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into() });
+        }
+        "stream_event" => {
+            let e = &v["event"];
+            if e["type"] == "content_block_delta" {
+                let d = &e["delta"];
+                match d["type"].as_str() {
+                    Some("text_delta") => emit.send(AgentEvent::TextDelta(d["text"].as_str()?.into())),
+                    Some("thinking_delta") => {
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        if !t.is_empty() {
+                            emit.send(AgentEvent::ThinkingDelta(t.into()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "assistant" => {
+            // Text already arrived as deltas; only tool calls matter here.
+            for b in v["message"]["content"].as_array()? {
+                if b["type"] == "tool_use" {
+                    emit.send(AgentEvent::ToolStart {
+                        id: b["id"].as_str().unwrap_or("").into(),
+                        title: b["name"].as_str().unwrap_or("tool").to_lowercase(),
+                        detail: preview(&b["input"]),
+                    });
+                }
+            }
+        }
+        "user" => {
+            for b in v["message"]["content"].as_array()? {
+                if b["type"] == "tool_result" {
+                    let text = match &b["content"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(parts) => parts
+                            .iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    emit.send(AgentEvent::ToolEnd {
+                        id: b["tool_use_id"].as_str().unwrap_or("").into(),
+                        ok: !b["is_error"].as_bool().unwrap_or(false),
+                        output: tail_lines(&text, 8),
+                    });
+                }
+            }
+        }
+        "result" => {
+            if v["is_error"].as_bool().unwrap_or(false) && v["subtype"] != "success" {
+                emit.send(AgentEvent::Error(one_line(v["result"].as_str().unwrap_or("turn failed"), 300)));
+            }
+            let secs = v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+            let out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            emit.send(AgentEvent::TurnDone { usage: Some(format!("{out} tok out · {secs:.1}s")) });
+        }
+        "control_request" => {
+            let r = &v["request"];
+            if r["subtype"] != "can_use_tool" {
+                return None;
+            }
+            let tool = r["tool_name"].as_str().unwrap_or("tool").to_string();
+            let token = json!({"id": v["request_id"], "input": r["input"], "tool": tool});
+            if always.contains(&tool) {
+                return Some(json!({"type":"control_response","response":{"subtype":"success",
+                    "request_id":v["request_id"],"response":{"behavior":"allow","updatedInput":r["input"]}}}));
+            }
+            emit.send(AgentEvent::Approval(ApprovalReq {
+                token,
+                title: format!("claude wants to use {}", r["display_name"].as_str().unwrap_or(&tool)),
+                detail: approval_detail(&r["input"]),
+                choices: vec![
+                    Choice { key: 'y', label: "allow once".into(), value: json!("allow") },
+                    Choice { key: 'a', label: format!("always allow {tool} here"), value: json!("always") },
+                    Choice { key: 'n', label: "deny".into(), value: json!("deny") },
+                ],
+            }));
+        }
+        _ => {}
+    }
+    None
+}
+
+fn approval_detail(input: &Value) -> String {
+    if let Some(c) = input["command"].as_str() {
+        return c.to_string();
+    }
+    if let Some(p) = input["file_path"].as_str() {
+        let mut s = p.to_string();
+        if let Some(body) = input["content"].as_str().or(input["new_string"].as_str()) {
+            s.push('\n');
+            s.push_str(&tail_lines(body, 12));
+        }
+        return s;
+    }
+    serde_json::to_string_pretty(input).unwrap_or_default()
+}

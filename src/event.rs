@@ -1,0 +1,59 @@
+//! Messages that flow between provider tasks, background jobs and the UI.
+
+use serde_json::Value;
+
+pub type ThreadId = u64;
+
+/// One answer the user can give to an approval request.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub key: char,
+    pub label: String,
+    /// Opaque payload the provider adapter knows how to send back.
+    pub value: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalReq {
+    /// Opaque token (usually the JSON-RPC request id) the adapter matches on.
+    pub token: Value,
+    pub title: String,
+    pub detail: String,
+    pub choices: Vec<Choice>,
+}
+
+/// What a provider reports back to the UI.
+#[derive(Clone, Debug)]
+pub enum AgentEvent {
+    /// Process is up; `session` is the provider-side id used for resume.
+    Ready { session: String },
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolStart { id: String, title: String, detail: String },
+    ToolEnd { id: String, ok: bool, output: String },
+    Approval(ApprovalReq),
+    /// The agent itself resolved or withdrew an approval (e.g. turn interrupted).
+    ApprovalGone,
+    TurnDone { usage: Option<String> },
+    /// Rate-limit / quota line for the status bar.
+    Quota(String),
+    Notice(String),
+    Error(String),
+    Exited(String),
+}
+
+/// What the UI asks a provider to do.
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    Prompt(String),
+    Interrupt,
+    SetModel(String),
+    Answer { token: Value, value: Value },
+}
+
+/// Everything the main loop can receive besides terminal input.
+pub enum Msg {
+    Agent(ThreadId, AgentEvent),
+    Diff(ThreadId, String),
+    GitDone(ThreadId, Result<String, String>),
+}
