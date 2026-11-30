@@ -131,6 +131,34 @@ file-touching tool call, so your own uncommitted edits never show as the
 agent's. It runs only on events, one git run at a time, never on a timer.
 `ctrl-d` (or a click on the chip) opens it; again shows all uncommitted work.
 
+## Todo and reminders
+
+Every agent kiln starts gets kiln's own tools (`todo_add`, `todo_list`,
+`todo_done`, `remind`) through a tiny built-in MCP server (`kiln mcp`), so you
+can say "add 'check flaky test' to my todo" or "remind me in 20 minutes to
+deploy" to claude, codex or agy and it lands in one list, scoped to the git
+project. They run without an approval prompt; your other MCP servers are
+untouched.
+
+The `☐ 3` chip in a room's header opens the list (also `/todo`, ctrl-\ then
+`t`). Click ☐ to tick, × to delete; type in the composer to add, with an
+optional `@10m`, `@3pm` or `@tomorrow 9:00`. A reminder rings once at its
+time: terminal bell, a desktop notification (OSC 9: iTerm2, kitty, WezTerm,
+Ghostty; passed through tmux), and the chip lights. One timer is armed for the
+earliest reminder, so nothing ticks while you wait. kiln can't ring while it
+isn't running; reminders that came due while it was closed are flagged on the
+next launch.
+
+## Clicking
+
+Everything you can do with a key you can do with the mouse: rooms, lane tabs,
+`+`/`×`, header chips (model, cost, Δ changes, ■ stop, ☐ todo), approval
+buttons, code blocks (copy), the go-to-bottom pill and the scrollbar (click or
+drag), hint-bar keys, slash and palette rows, model-picker tabs and reasoning
+levels, usage ranges and scope, the diff mode, launcher rows, todo checkboxes,
+and × on attachments and queued messages (a queued message comes back to the
+composer for editing).
+
 ## Commands
 
 ```
@@ -147,6 +175,8 @@ agent's. It runs only on events, one git run at a time, never on a timer.
 /bili on|off           toggle compression (agent restarts, session resumes)
 /side                  a side chat: same agent and folder, fresh context
 /fork                  a copy of this conversation to try another direction
+/todo [add text @10m]  your todo list for this project (tab: all projects)
+/remind 10m|15:30 text ring a reminder: bell + desktop notification
 /split  /image <path>  /copy
 /diff  /commit <msg>  /push  /pr     review and ship from the thread's tree
 /rename <title>  /close  /day  /night  /quit

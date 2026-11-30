@@ -14,7 +14,17 @@ const MODELS: i64 = 3;
 const LIMITS: i64 = 4;
 
 pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
-    let args = vec!["app-server".to_string()];
+    let mut args = vec!["app-server".to_string()];
+    // kiln's todo/reminder tools as an extra MCP server (TOML values via -c).
+    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd) {
+        let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        let arr = a.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
+        let envs = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect::<Vec<_>>().join(",");
+        for kv in [format!("mcp_servers.kiln.command={}", q(&exe)), format!("mcp_servers.kiln.args=[{arr}]"), format!("mcp_servers.kiln.env={{{envs}}}"), "mcp_servers.kiln.default_tools_approval_mode=\"approve\"".to_string()] {
+            args.push("-c".into());
+            args.push(kv);
+        }
+    }
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
         "params":{"clientInfo":{"name":"kiln","version":env!("CARGO_PKG_VERSION")}}}))

@@ -20,6 +20,12 @@ enum Purpose {
 }
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+    // kiln's todo/reminder tools, offered to the agent as a stdio MCP server.
+    let mcp = match crate::todo::server(&spec.cwd) {
+        Some((exe, a, env)) => json!([{"name":"kiln","command":exe,"args":a,
+            "env":env.into_iter().map(|(k, v)| json!({"name":k,"value":v})).collect::<Vec<_>>()}]),
+        None => json!([]),
+    };
     let (client, program, args): (String, String, Vec<String>) = match &spec.kind {
         Kind::Agy => ("antigravity".into(), "agy".into(), vec!["acp".into()]),
         Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
@@ -123,7 +129,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     resuming = true;
                                     session = Some(r.clone());
                                     send_req(&mut pending, "session/resume",
-                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
+                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session)
                                 }
                                 // `session/load` replays the whole history; kiln already has it,
                                 // so updates are dropped until the load answers.
@@ -132,10 +138,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     resuming = true;
                                     session = Some(r.clone());
                                     send_req(&mut pending, "session/load",
-                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session)
+                                        json!({"sessionId":r,"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session)
                                 }
                                 _ => send_req(&mut pending, "session/new",
-                                    json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session),
+                                    json!({"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session),
                             };
                             p.send(&req).await?;
                         }
@@ -147,7 +153,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                 session = None;
                                 emit.send(AgentEvent::Notice("previous session not found, starting a new one".into()));
                                 let req = send_req(&mut pending, "session/new",
-                                    json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session);
+                                    json!({"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session);
                                 p.send(&req).await?;
                                 continue;
                             }
@@ -193,7 +199,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             }
                             session = None;
                             let req = send_req(&mut pending, "session/new",
-                                json!({"cwd":spec.cwd,"mcpServers":[]}), Purpose::Session);
+                                json!({"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session);
                             p.send(&req).await?;
                         }
                         Purpose::Prompt => {
@@ -226,6 +232,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 let method = method.unwrap_or("");
                 if let Some(id) = v.get("id") {
                     if method == "session/request_permission" {
+                        // kiln's own todo tools are harmless: allow them without asking.
+                        if let Some(opt) = own_tool_allow(&v["params"]) {
+                            p.send(&json!({"jsonrpc":"2.0","id":id,
+                                "result":{"outcome":{"outcome":"selected","optionId":opt}}})).await?;
+                            continue;
+                        }
                         asks.push(id.clone());
                         emit.send(AgentEvent::Approval(permission(id, &v["params"], &client)));
                     } else {
@@ -240,6 +252,17 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             }
         }
     }
+}
+
+/// The allow-once option when the request is for one of kiln's own MCP tools.
+fn own_tool_allow(params: &Value) -> Option<String> {
+    let tc = &params["toolCall"];
+    let names = [tc["title"].as_str().unwrap_or(""), tc["kind"].as_str().unwrap_or(""), tc["toolName"].as_str().unwrap_or("")].join(" ");
+    let ours = crate::todo::TOOLS.iter().any(|t| names.contains(&format!("kiln_{t}")) || names.contains(&format!("kiln__{t}")) || names.contains(&format!("kiln.{t}")) || names.contains(&format!("kiln/{t}")));
+    if !ours {
+        return None;
+    }
+    params["options"].as_array()?.iter().find(|o| o["kind"] == "allow_once").and_then(|o| o["optionId"].as_str()).map(str::to_string)
 }
 
 fn permission(id: &Value, params: &Value, client: &str) -> ApprovalReq {

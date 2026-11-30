@@ -2,7 +2,7 @@
 //! input and agent events change them. Rendering lives in `ui.rs`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -43,6 +43,20 @@ pub enum Hit {
     Bottom(usize),
     /// A transcript's scrollbar track: rows `y..y+h`, `max` lines of scroll. Click or drag.
     Bar { room: usize, y: u16, h: u16, max: usize },
+    /// Tick or untick a todo.
+    TodoToggle(i64),
+    /// Delete a todo.
+    TodoDel(i64),
+    /// Select a todo row.
+    TodoSel(usize),
+    /// Stop room's turn (the header's ■ stop).
+    Stop(usize),
+    /// Usage view time range.
+    Range(usize),
+    /// Remove the composer's nth attachment.
+    Unattach(usize),
+    /// Take room's last queued message back into the composer.
+    Unqueue(usize),
 }
 
 /// Parse a hint label like `ctrl-k`, `tab`, `esc` into the key it names.
@@ -448,6 +462,8 @@ pub enum View {
     Diff { tid: ThreadId, text: String, scroll: usize, cache: Option<(u16, Vec<Line<'static>>)>, turn: bool },
     /// Spend from every agent's own logs. `range`: 0 today, 1 week, 2 month, 3 all.
     Usage { rows: Option<(Vec<crate::usage::Row>, i64)>, range: usize, all: bool, scroll: usize },
+    /// Todos and reminders. `all`: every project, else this one. `sel`: selected row.
+    Todo { all: bool, sel: usize, scroll: usize },
 }
 
 pub struct App {
@@ -467,6 +483,15 @@ pub struct App {
     pub view: View,
     pub deferred: bool,
     pub flash: Option<(String, Instant)>,
+    /// Todos and reminders for every project (small; reloaded after agents touch them).
+    pub todos: Vec<crate::todo::Todo>,
+    todo_db: Option<rusqlite::Connection>,
+    /// Folder → project (git root), so frames never walk the disk twice.
+    proj: HashMap<PathBuf, String>,
+    /// Reminders that rang and haven't been looked at.
+    pub ringing: Vec<i64>,
+    /// Desktop notifications for the main loop to write to the terminal.
+    pub notify: Vec<String>,
     next_id: ThreadId,
     agents: HashMap<String, Vec<String>>,
     history: Vec<String>,
@@ -575,8 +600,25 @@ impl App {
             glide_at: None,
             catalog: read_json("models.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
+            todos: Vec::new(),
+            todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
+            proj: HashMap::new(),
+            ringing: Vec::new(),
+            notify: Vec::new(),
         };
         app.ensure_loaded(app.focus);
+        app.reload_todos();
+        // Reminders that came due while kiln was closed: say so once, keep them lit.
+        let now = crate::todo::now();
+        let missed: Vec<i64> = app.todos.iter().filter(|t| !t.done && !t.fired && t.due.is_some_and(|d| d <= now)).map(|t| t.id).collect();
+        if !missed.is_empty() {
+            if let Some(db) = &app.todo_db {
+                let _ = crate::todo::mark_fired(db, &missed);
+            }
+            app.say(format!("⏰ {} reminder{} came due while kiln was closed · /todo", missed.len(), if missed.len() == 1 { "" } else { "s" }));
+            app.ringing = missed;
+            app.reload_todos();
+        }
         app
     }
 
@@ -642,6 +684,174 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    pub fn reload_todos(&mut self) {
+        if let Some(db) = &self.todo_db {
+            if let Ok(v) = crate::todo::all(db) {
+                if v != self.todos {
+                    self.todos = v;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// The project (git root) a folder belongs to, cached.
+    pub fn project_for(&mut self, dir: &Path) -> String {
+        if let Some(p) = self.proj.get(dir) {
+            return p.clone();
+        }
+        let p = crate::todo::project_of(dir);
+        self.proj.insert(dir.to_path_buf(), p.clone());
+        p
+    }
+
+    /// The project the todo view and `/todo` act on: the focused room's, else kiln's folder.
+    pub fn todo_project(&mut self) -> String {
+        let dir = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        self.project_for(&dir)
+    }
+
+    /// Open todos in a project.
+    pub fn todo_open(&self, project: &str) -> usize {
+        self.todos.iter().filter(|t| !t.done && t.project == project).count()
+    }
+
+    /// What the todo view lists, in order.
+    pub fn todo_rows(&mut self) -> Vec<usize> {
+        let all = matches!(self.view, View::Todo { all: true, .. });
+        let p = self.todo_project();
+        (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
+    }
+
+    pub fn open_todo(&mut self) {
+        self.launcher = false;
+        self.view = View::Todo { all: false, sel: 0, scroll: 0 };
+        self.reload_todos();
+    }
+
+    /// Add a todo; `text @ 10m` (or `@3pm`, `@tomorrow 9:00`) also sets a reminder.
+    fn add_todo(&mut self, text: &str) {
+        let off = crate::usage::utc_offset();
+        let now = crate::todo::now();
+        let (body, due) = match text.rsplit_once(" @") {
+            Some((b, w)) => match crate::todo::parse_when(w, now, off) {
+                Some(d) => (b.trim().to_string(), Some(d)),
+                None => {
+                    self.say(format!("can't read the time {:?} — try 10m, 2h, 15:30, 3pm, tomorrow 9:00", w.trim()));
+                    return;
+                }
+            },
+            None => (text.trim().to_string(), None),
+        };
+        if body.is_empty() {
+            return;
+        }
+        let project = self.todo_project();
+        let Some(db) = &self.todo_db else { return };
+        if crate::todo::add(db, &project, &body, due).is_ok() {
+            self.say(match due {
+                Some(d) => format!("added · rings {}", crate::todo::when_label(d, now, off)),
+                None => "added to the todo".to_string(),
+            });
+            self.reload_todos();
+        }
+    }
+
+    /// `/remind <when> <text>`: the longest leading words that read as a time.
+    fn remind(&mut self, rest: &str) {
+        let off = crate::usage::utc_offset();
+        let now = crate::todo::now();
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let hit = (1..=words.len().min(3)).rev().find_map(|n| {
+            let w = words[..n].join(" ");
+            crate::todo::parse_when(&w, now, off).map(|d| (n, d))
+        });
+        match hit {
+            Some((n, due)) if n < words.len() => {
+                let text = words[n..].join(" ");
+                let w = words[..n].join(" ");
+                self.add_todo(&format!("{text} @{w}"));
+                let _ = due;
+            }
+            _ => self.say("usage: /remind 10m|15:30|3pm|tomorrow 9:00 <what>"),
+        }
+    }
+
+    pub fn toggle_todo(&mut self, id: i64) {
+        let done = self.todos.iter().find(|t| t.id == id).map(|t| !t.done);
+        if let (Some(done), Some(db)) = (done, &self.todo_db) {
+            let _ = crate::todo::set_done(db, id, done);
+            self.ringing.retain(|r| *r != id);
+            self.reload_todos();
+        }
+    }
+
+    pub fn delete_todo(&mut self, id: i64) {
+        if let Some(db) = &self.todo_db {
+            let _ = crate::todo::delete(db, id);
+            self.ringing.retain(|r| *r != id);
+            self.reload_todos();
+        }
+    }
+
+    /// When the next reminder rings (unix seconds).
+    pub fn next_reminder(&self) -> Option<i64> {
+        crate::todo::next_due(&self.todos)
+    }
+
+    /// Ring every reminder that is due: bell, desktop notification, lit in the list.
+    pub fn fire_reminders(&mut self) {
+        self.reload_todos();
+        let now = crate::todo::now();
+        let due: Vec<(i64, String)> = self.todos.iter().filter(|t| !t.done && !t.fired && t.due.is_some_and(|d| d <= now)).map(|t| (t.id, t.text.clone())).collect();
+        if due.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.todo_db {
+            let _ = crate::todo::mark_fired(db, &due.iter().map(|d| d.0).collect::<Vec<_>>());
+        }
+        for (id, text) in &due {
+            self.ringing.push(*id);
+            self.notify.push(text.clone());
+        }
+        self.say(format!("⏰ {}", due.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join(" · ")));
+        self.reload_todos();
+        self.dirty = true;
+    }
+
+    fn todo_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Todo { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        let rows = self.todo_rows();
+        let View::Todo { all, sel, .. } = &mut self.view else { return false };
+        let id = rows.get(*sel).map(|&k| self.todos[k].id);
+        match k.code {
+            KeyCode::Up => *sel = sel.saturating_sub(1),
+            KeyCode::Down => *sel = (*sel + 1).min(rows.len().saturating_sub(1)),
+            KeyCode::Tab | KeyCode::BackTab => {
+                *all = !*all;
+                *sel = 0;
+            }
+            KeyCode::Char(' ') => {
+                if let Some(id) = id {
+                    self.toggle_todo(id);
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(id) = id {
+                    self.delete_todo(id);
+                    if let View::Todo { sel, .. } = &mut self.view {
+                        *sel = sel.saturating_sub(1).min(rows.len().saturating_sub(2));
+                    }
+                }
+            }
+            KeyCode::Esc => self.view = View::Chat,
+            _ => return false,
+        }
+        true
     }
 
     fn say(&mut self, s: impl Into<String>) {
@@ -810,6 +1020,8 @@ impl App {
                     let room = t.meta.id;
                     self.refresh_live(room);
                 }
+                // An agent may have used kiln's todo tools; the table is tiny.
+                self.reload_todos();
             }
             AgentEvent::Approval(req) => {
                 t.trail.add(bucket, 80.0);
@@ -1231,6 +1443,7 @@ impl App {
             'u' => self.open_usage(),
             'h' => self.find_imports(),
             'r' => self.pair_room(),
+            't' => self.open_todo(),
             _ => self.launcher = true,
         }
         if !self.launcher && self.split.is_none() {
@@ -1625,7 +1838,7 @@ impl App {
 
     fn scroll(&mut self, d: isize) {
         match &mut self.view {
-            View::Diff { scroll, .. } | View::Usage { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
             View::Chat => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.scroll = (t.scroll as isize + d).max(0) as usize;
@@ -1650,6 +1863,9 @@ impl App {
                 return;
             }
             if self.launcher && self.launcher_key(k) {
+                return;
+            }
+            if self.todo_key(k) {
                 return;
             }
             let before = self.input.clone();
@@ -1965,10 +2181,11 @@ impl App {
             let c = self.agent_hue(&a);
             items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
         }
-        let acts: [(&str, &str, &str, Act); 18] = [
+        let acts: [(&str, &str, &str, Act); 19] = [
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
             ("Open beside…", "side chat, fork, changes, another room", "^\\", Act::Run("open".into())),
+            ("Todo & reminders", "your list; agents can add to it too", "/todo", Act::Run("todo".into())),
             ("Review changes", "diff of this room's work", "^d", Act::Run("diff".into())),
             ("Spend", "cost by project, agent and model", "", Act::Run("cost".into())),
             ("Copy last reply", "", "^y", Act::Run("copy".into())),
@@ -2197,6 +2414,23 @@ impl App {
 
     /// Click on a menu row: select it, and run it.
     fn menu_click(&mut self, k: usize) {
+        if k >= crate::menu::EFFORT {
+            // A reasoning level: pick it, keep the picker open.
+            let e = self.menu.as_ref().and_then(|m| self.menu_data(m).efforts.get(k - crate::menu::EFFORT).cloned());
+            if let (Some(m), Some(e)) = (self.menu.as_mut(), e) {
+                m.effort = Some(e);
+            }
+            return;
+        }
+        if k >= crate::menu::TAB {
+            if let Some(m) = self.menu.as_mut() {
+                m.tab = k - crate::menu::TAB;
+                m.sel = 0;
+                m.top = 0;
+            }
+            self.fix_effort();
+            return;
+        }
         if let Some(m) = self.menu.as_mut() {
             m.sel = k;
             self.fix_effort();
@@ -2305,9 +2539,13 @@ impl App {
                 t.interrupting = true;
                 // Stop means stop: queued messages come back to the composer instead of sending.
                 let queued: Vec<(String, Vec<String>)> = t.queue.drain(..).collect();
-                if !queued.is_empty() && self.input.is_empty() {
+                if !queued.is_empty() {
                     let (texts, imgs): (Vec<String>, Vec<Vec<String>>) = queued.into_iter().unzip();
-                    self.input = texts.join("\n");
+                    let mut all = texts.join("\n");
+                    if !self.input.is_empty() {
+                        all = format!("{}\n{all}", self.input);
+                    }
+                    self.input = all;
                     self.cursor = self.input.len();
                     self.attach.extend(imgs.into_iter().flatten());
                     self.say("stopping — your queued message is back in the composer");
@@ -2348,6 +2586,9 @@ impl App {
         self.history.push(text.clone());
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
+            return;
+        } else if matches!(self.view, View::Todo { .. }) {
+            self.add_todo(&text);
             return;
         }
         if self.threads.is_empty() {
@@ -2407,6 +2648,16 @@ impl App {
     fn click(&mut self, h: Hit, col: u16, row: u16) {
         match h {
             Hit::Key(k) => self.on_key(k),
+            Hit::Stop(i) => {
+                if self.threads.get(i).is_some_and(|t| t.busy || t.starting) {
+                    let back = self.focus;
+                    self.set_focus(i);
+                    self.ctrl_c();
+                    if back != i && back < self.threads.len() {
+                        self.set_focus(back);
+                    }
+                }
+            }
             Hit::Type(s) => {
                 self.input = s;
                 self.cursor = self.input.len();
@@ -2435,6 +2686,36 @@ impl App {
                     osc52(&c);
                     let n = c.lines().count();
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
+                }
+            }
+            Hit::TodoToggle(id) => self.toggle_todo(id),
+            Hit::TodoDel(id) => self.delete_todo(id),
+            Hit::Range(k) => {
+                if let View::Usage { range, scroll, .. } = &mut self.view {
+                    *range = k;
+                    *scroll = 0;
+                }
+            }
+            Hit::Unattach(k) => {
+                if k < self.attach.len() {
+                    self.attach.remove(k);
+                }
+            }
+            Hit::Unqueue(i) => {
+                if let Some((text, images)) = self.threads.get_mut(i).and_then(|t| t.queue.pop()) {
+                    self.set_focus(i);
+                    if !self.input.is_empty() {
+                        self.input.push('\n');
+                    }
+                    self.input.push_str(&text);
+                    self.cursor = self.input.len();
+                    self.attach.extend(images);
+                    self.say("unqueued — edit it, enter sends");
+                }
+            }
+            Hit::TodoSel(k) => {
+                if let View::Todo { sel, .. } = &mut self.view {
+                    *sel = k;
                 }
             }
             Hit::Bottom(room) => {
@@ -2598,6 +2879,12 @@ impl App {
             }
             "diff" => self.open_diff(),
             "cost" => self.open_usage(),
+            "todo" => match rest.strip_prefix("add ") {
+                Some(t) => self.add_todo(t),
+                None if rest.is_empty() => self.open_todo(),
+                None => self.add_todo(&rest),
+            },
+            "remind" => self.remind(&rest),
             "import" => self.find_imports(),
             "export" => {
                 let json = args.first().is_some_and(|a| *a == "json");

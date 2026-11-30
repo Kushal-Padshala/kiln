@@ -15,6 +15,7 @@ mod perf;
 mod provider;
 mod store;
 mod theme;
+mod todo;
 mod ui;
 mod usage;
 
@@ -87,6 +88,11 @@ async fn run() -> anyhow::Result<()> {
             "-h" | "--help" => {
                 println!("kiln [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Every thread is a room; its window shows its state.");
                 return Ok(());
+            }
+            "mcp" => {
+                let a: Vec<String> = std::env::args().collect();
+                let project = a.iter().position(|x| x == "--project").and_then(|i| a.get(i + 1)).cloned();
+                return todo::serve(project);
             }
             "usage" | "cost" => {
                 let t = std::time::Instant::now();
@@ -166,6 +172,9 @@ async fn run() -> anyhow::Result<()> {
             let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
             let reap_in = app.reap();
             let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
+            // One timer for the earliest reminder; nothing ticks while none is due.
+            let remind_at = app.next_reminder();
+            let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
@@ -194,6 +203,10 @@ async fn run() -> anyhow::Result<()> {
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
                 _ = reap_due, if reap_in.is_some() => {}
+                _ = remind_due, if remind_at.is_some() => {
+                    app.fire_reminders();
+                    ring(&mut app.notify);
+                }
                 _ = hup.recv() => app.quit = true,
                 _ = term.recv() => app.quit = true,
             }
@@ -211,4 +224,27 @@ async fn run() -> anyhow::Result<()> {
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
+}
+
+/// Bell plus a desktop notification (OSC 9 — iTerm2, kitty, WezTerm, Ghostty).
+/// Inside tmux the OSC is wrapped for passthrough.
+fn ring(notify: &mut Vec<String>) {
+    use std::io::Write;
+    if notify.is_empty() {
+        return;
+    }
+    let mut out = String::from("\x07");
+    let tmux = std::env::var_os("TMUX").is_some();
+    for text in notify.drain(..) {
+        let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+        let osc = format!("\x1b]9;kiln ⏰ {text}\x07");
+        if tmux {
+            out.push_str(&format!("\x1bPtmux;{}\x1b\\", osc.replace('\x1b', "\x1b\x1b")));
+        } else {
+            out.push_str(&osc);
+        }
+    }
+    let mut so = std::io::stdout();
+    let _ = so.write_all(out.as_bytes());
+    let _ = so.flush();
 }

@@ -26,6 +26,8 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("copy", "", "", "copy the last reply"),
     ("diff", "d", "", "review this room's changes"),
     ("cost", "usage", "", "spend by project, agent and model"),
+    ("todo", "", "[add text @10m]", "your todo list and reminders"),
+    ("remind", "", "10m|15:30 text", "ring a reminder at a time"),
     ("commit", "c", "<message>", "commit the changes"),
     ("push", "", "", "push the branch"),
     ("pr", "", "", "push and open a pull request"),
@@ -187,6 +189,10 @@ fn surface(pal: &Pal) -> (Color, Color) {
 
 /// Draw the menu docked just above `anchor` (the composer rule), inside `bounds`.
 /// Returns screen rows of items, for the mouse.
+/// Click targets beyond the list rows: picker tab `TAB + i`, reasoning level `EFFORT + i`.
+pub const TAB: usize = 1 << 20;
+pub const EFFORT: usize = 1 << 21;
+
 pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Data, pal: &Pal) -> Vec<(Rect, usize)> {
     let model = m.kind == Kind::Model;
     let search = m.kind != Kind::Slash;
@@ -199,6 +205,7 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     if h < 4 {
         return Vec::new();
     }
+    let mut rows = Vec::new();
     let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Slash { 64 } else { 72 }).max(20);
     let r = Rect::new(bounds.x + 1, anchor_y - h, w, h);
     let (bg, edge) = surface(pal);
@@ -241,6 +248,7 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
             if on {
                 buf.set_string(x, y + 1, "▔".repeat(wdt as usize), base.fg(*c));
             }
+            rows.push((Rect::new(x, y, wdt, 2), TAB + i));
             x += wdt + 3;
         }
         y += 2;
@@ -273,7 +281,6 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
         m.top = m.sel + 1 - lh;
     }
     m.top = m.top.min(n.saturating_sub(lh));
-    let mut rows = Vec::new();
     if n == 0 {
         let empty = if m.kind == Kind::Model && m.tab == 0 && m.query.is_empty() { "nothing starred yet · ctrl-s on any model stars it" } else { "nothing matches" };
         buf.set_string(inner.x, y, empty, base.fg(pal.dim));
@@ -339,7 +346,13 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
         y += 1;
         let cur = m.effort.clone().unwrap_or_default();
         let mut spans = Vec::new();
-        for e in &v.efforts {
+        let mut ex = inner.x;
+        for (i, e) in v.efforts.iter().enumerate() {
+            let ew = e.width() as u16 + 2;
+            if ex + ew <= inner.right() {
+                rows.push((Rect::new(ex, y, ew, 1), EFFORT + i));
+            }
+            ex += ew + 1;
             let on = *e == cur;
             if on {
                 spans.push(Span::styled(format!(" {e} "), Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)));

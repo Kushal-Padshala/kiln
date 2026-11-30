@@ -79,6 +79,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         cursor = column(f, a, app, &pal, Some(Some(left)), lbody, true);
         let right = match (side_view, panel.and_then(|p| p.1)) {
             (true, _) if matches!(app.view, View::Diff { .. }) => column(f, b, app, &pal, None, Body::Diff, true),
+            (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
             (false, None) => column(f, b, app, &pal, None, Body::Launcher(left), true),
@@ -89,10 +90,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         column(f, work, app, &pal, None, Body::Launcher(root), false);
     } else {
         let body = match app.view {
+            View::Usage { .. } => Body::Usage,
+            View::Todo { .. } => Body::Todo,
             _ if app.threads.is_empty() => Body::Empty(wide),
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
             View::Diff { .. } => Body::Diff,
-            View::Usage { .. } => Body::Usage,
         };
         let stack = if app.threads.is_empty() { None } else { Some(app.focus) };
         cursor = column(f, work, app, &pal, Some(stack), body, false);
@@ -622,6 +624,7 @@ enum Body {
     Room(usize, Tabs),
     Diff,
     Usage,
+    Todo,
     Launcher(usize),
     Empty(bool),
 }
@@ -678,6 +681,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             app.body_h = body_r.height;
             draw_usage(buf, body_r, app, pal);
         }
+        Body::Todo => {
+            app.body_h = body_r.height;
+            draw_todo(buf, body_r, app, pal);
+        }
         Body::Launcher(root) => {
             let hh = draw_launcher(buf, body_r, app, root, pal);
             app.hits.extend(hh);
@@ -694,9 +701,14 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
     }
     if attach_h > 0 {
-        draw_attach(buf, attach_r, &attach, pal);
+        let hits = draw_attach(buf, attach_r, &attach, pal);
+        if live {
+            app.hits.extend(hits);
+        }
     }
-    draw_rule(buf, rule, app, ti, live && two, pal);
+    if let Some(h) = draw_rule(buf, rule, app, ti, live && two, pal) {
+        app.hits.push(h);
+    }
     let skip = input_lines.len().saturating_sub(input_h as usize);
     for (k, l) in input_lines.iter().skip(skip).enumerate() {
         buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
@@ -756,10 +768,11 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
     y += 2;
     buf.set_string(x, y, "Open", dim);
     y += 1;
-    let items: [(&str, &str, char); 6] = [
+    let items: [(&str, &str, char); 7] = [
         ("◇", "Side chat", 's'),
         ("⑂", "Fork chat", 'k'),
         ("Δ", "Changes", 'c'),
+        ("☐", "Todo & reminders", 't'),
         ("$", "Usage", 'u'),
         ("↧", "Import a session", 'h'),
         ("▤", "Another room", 'r'),
@@ -864,7 +877,23 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     if let Some(s) = spent {
         groups.insert(0, vec![Span::styled(format!(" {s} "), hs.fg(pal.ink))]);
     }
-    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4;
+    // Leading chips that act when clicked: stop while working, the project's todos.
+    let cwd = t.meta.cwd.clone();
+    let busy = t.busy || t.starting;
+    let project = app.project_for(&cwd);
+    let open = app.todo_open(&project);
+    let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
+    let t = &mut app.threads[i];
+    let mut lead: Vec<(String, Style, Hit)> = Vec::new();
+    if busy && t.meta.lane.is_none() {
+        lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
+    }
+    if open > 0 || ringing {
+        let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
+        lead.push((format!(" ☐ {open} "), st, Hit::Run("todo".into())));
+    }
+    let lead_w: usize = lead.iter().map(|l| l.0.width() + 1).sum();
+    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4 + lead_w;
     let mut right: Vec<Span> = Vec::new();
     let mut rw = 0usize;
     let mut spend_w = None;
@@ -889,6 +918,17 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     }
     if rw > 0 {
         buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
+    }
+    // Lead chips sit just left of the right-hand group.
+    let mut lx = header.right().saturating_sub(rw as u16 + 1);
+    for (label, st, hit) in lead.into_iter().rev() {
+        let w = label.width() as u16;
+        if lx < x + meta.width() as u16 + w + 1 {
+            break;
+        }
+        lx -= w + 1;
+        buf.set_string(lx, header.y, &label, st);
+        app.hits.push((Rect::new(lx, header.y, w, 1), hit));
     }
 
     // Body.
@@ -1199,6 +1239,12 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
 }
 
 fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let turn = matches!(app.view, View::Diff { turn: true, .. });
+    let mode = if turn { "this turn ▸" } else { "all uncommitted ▸" };
+    let mx = (r.x + r.width).saturating_sub(mode.width() as u16 + 2);
+    if r.height > 0 && mx > r.x + 38 {
+        app.hits.push((Rect::new(mx, r.y, mode.width() as u16, 1), Hit::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
+    }
     let View::Diff { text, scroll, cache, .. } = &mut app.view else { return };
     if r.height == 0 {
         return;
@@ -1212,6 +1258,10 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     buf.set_string(r.x + 11, r.y, format!("{files} files"), hs.fg(pal.dim));
     buf.set_string(r.x + 22, r.y, format!("+{adds}"), hs.fg(pal.ok));
     buf.set_string(r.x + 29, r.y, format!("−{dels}"), hs.fg(pal.ember));
+    // Which diff, clickable: cycles this turn → all uncommitted → back to chat (like ctrl-d).
+    if mx > r.x + 38 {
+        buf.set_string(mx, r.y, mode, hs.fg(pal.beacon));
+    }
     let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
     let w = body.width.saturating_sub(4);
     if cache.as_ref().is_none_or(|(cw, _)| *cw != w) {
@@ -1266,6 +1316,97 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
+/// Todos and reminders: a header with the scope, then one clickable row each.
+fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    if r.height < 2 {
+        return;
+    }
+    let project = app.todo_project();
+    let rows = app.todo_rows();
+    let View::Todo { all, sel, scroll } = &mut app.view else { return };
+    let all = *all;
+    *sel = (*sel).min(rows.len().saturating_sub(1));
+    let hs = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
+    buf.set_string(r.x + 2, r.y, "todo", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+    let open = rows.iter().filter(|&&k| !app.todos[k].done).count();
+    buf.set_string(r.x + 8, r.y, format!("{open} open"), hs);
+    // Scope toggle at the right: click flips it.
+    let scope = if all { "all projects".to_string() } else { crate::usage::short(&project) };
+    let sw = scope.width() as u16 + 2;
+    if r.width > sw + 20 {
+        let sx = r.right() - sw - 1;
+        buf.set_string(sx, r.y, format!(" {scope} "), hs.fg(pal.beacon));
+        app.hits.push((Rect::new(sx, r.y, sw, 1), Hit::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))));
+    }
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let dim = Style::new().fg(pal.dim);
+    if rows.is_empty() {
+        let lines = [
+            "nothing to do here.",
+            "",
+            "type below and press enter to add one — end it with @10m, @3pm",
+            "or @tomorrow 9:00 to ring a reminder. Or ask any agent:",
+            "“add check the flaky test to my todo” · “remind me at 4 to deploy”",
+        ];
+        for (k, l) in lines.iter().enumerate() {
+            if (k as u16) + 1 < body.height {
+                buf.set_string(body.x + 3, body.y + 1 + k as u16, fit(l, body.width as usize - 4), if k == 0 { Style::new().fg(pal.ink) } else { dim });
+            }
+        }
+        return;
+    }
+    let view = body.height.saturating_sub(1) as usize;
+    if *sel < *scroll {
+        *scroll = *sel;
+    } else if *sel >= *scroll + view {
+        *scroll = *sel + 1 - view;
+    }
+    *scroll = (*scroll).min(rows.len().saturating_sub(view));
+    let (sel, scroll) = (*sel, *scroll);
+    let now = crate::todo::now();
+    let off = crate::usage::utc_offset();
+    let w = body.width as usize;
+    for (n, &k) in rows.iter().enumerate().skip(scroll).take(view) {
+        let y = body.y + 1 + (n - scroll) as u16;
+        let t = &app.todos[k];
+        let lit = app.ringing.contains(&t.id);
+        let row_bg = if n == sel { pal.wall } else { pal.ground };
+        let base = Style::new().bg(row_bg);
+        buf.set_string(body.x, y, " ".repeat(w), base);
+        if n == sel {
+            buf.set_string(body.x, y, "▌", base.fg(pal.beacon));
+        }
+        let (box_, ink) = if t.done { ("☑", base.fg(pal.dim).add_modifier(Modifier::CROSSED_OUT)) } else { ("☐", base.fg(pal.ink)) };
+        buf.set_string(body.x + 2, y, box_, base.fg(if t.done { pal.dim } else { pal.ink }));
+        app.hits.push((Rect::new(body.x + 1, y, 3, 1), Hit::TodoToggle(t.id)));
+        // Right side: when it rings, the project (in "all"), and a delete.
+        let mut right = String::new();
+        if let Some(d) = t.due.filter(|_| !t.done) {
+            right.push_str(&format!("⏰ {}", crate::todo::when_label(d, now, off)));
+        }
+        if all {
+            if !right.is_empty() {
+                right.push_str("  ");
+            }
+            right.push_str(&crate::usage::short(&t.project));
+        }
+        let rw = right.width() as u16;
+        let del_x = body.right().saturating_sub(4);
+        buf.set_string(del_x, y, " × ", base.fg(pal.dim));
+        app.hits.push((Rect::new(del_x, y, 3, 1), Hit::TodoDel(t.id)));
+        let rx = del_x.saturating_sub(rw + 2);
+        let late = t.due.is_some_and(|d| d <= now) && !t.done;
+        let rst = if lit { Style::new().bg(pal.signal).fg(pal.on_light) } else if late { base.fg(pal.ember) } else { base.fg(pal.dim) };
+        if rw > 0 && rx > body.x + 12 {
+            buf.set_string(rx, y, &right, rst);
+        }
+        let tw = (if rw > 0 { rx } else { del_x }).saturating_sub(body.x + 6) as usize;
+        buf.set_string(body.x + 5, y, fit(&t.text, tw), ink);
+        app.hits.push((Rect::new(body.x + 4, y, (tw as u16).max(1), 1), Hit::TodoSel(n)));
+    }
+}
+
 fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::usage::{dollars, group, short, today, tokens, Row, Sum};
     if r.height == 0 {
@@ -1282,12 +1423,14 @@ fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     for (k, l) in ["today", "7 days", "30 days", "all time"].iter().enumerate() {
         let st = if k == range { hs.fg(pal.ink).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { hs };
         buf.set_string(x, r.y, *l, st);
+        app.hits.push((Rect::new(x, r.y, l.len() as u16, 1), Hit::Range(k)));
         x += l.len() as u16 + 3;
     }
     let scope = if all { "all projects".to_string() } else { short(&project) };
     let sx = (r.x + r.width).saturating_sub(scope.width() as u16 + 2);
     if sx > x {
         buf.set_string(sx, r.y, &scope, hs.fg(pal.beacon));
+        app.hits.push((Rect::new(sx, r.y, scope.width() as u16, 1), Hit::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))));
     }
     let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
     let Some((rows, off)) = rows else {
@@ -1428,31 +1571,43 @@ fn approval_lines(app: &App, i: usize, width: u16) -> Vec<Line<'static>> {
     out
 }
 
-fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) {
+fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) -> Vec<(Rect, Hit)> {
     let mut x = r.x + 2;
-    for p in attach {
+    let mut hits = Vec::new();
+    for (k, p) in attach.iter().enumerate() {
         let name = p.rsplit('/').next().unwrap_or(p);
         let chip = format!(" ▣ {} ", fit(name, 24));
         let w = chip.width() as u16;
-        if x + w + 1 >= r.right() {
+        if x + w + 4 >= r.right() {
             break;
         }
         buf.set_string(x, r.y, &chip, Style::new().fg(pal.on_light).bg(pal.beacon));
-        x += w + 1;
+        buf.set_string(x + w, r.y, " × ", Style::new().fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
+        hits.push((Rect::new(x, r.y, w + 3, 1), Hit::Unattach(k)));
+        x += w + 4;
     }
-    buf.set_string(x + 1, r.y, "backspace removes", Style::new().fg(pal.dim));
+    buf.set_string(x + 1, r.y, "× or backspace removes", Style::new().fg(pal.dim));
+    hits
 }
 
-fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, lit: bool, pal: &Pal) {
+fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, lit: bool, pal: &Pal) -> Option<(Rect, Hit)> {
     // The live composer's rule is brighter when two columns compete for it.
     let line = if lit { pal.dim } else { pal.haze };
     buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
-    let Some(t) = i.and_then(|i| app.threads.get(i)) else { return };
-    let mut label = format!(" to {} ", t.meta.kind.name());
-    if !t.queue.is_empty() {
-        label = format!(" to {} · {} queued ", t.meta.kind.name(), t.queue.len());
+    let t = i.and_then(|i| app.threads.get(i))?;
+    let label = format!(" to {} ", t.meta.kind.name());
+    let st = Style::new().fg(pal.hue(&t.meta.kind));
+    buf.set_string(r.x + 2, r.y, &label, st);
+    if t.queue.is_empty() {
+        return None;
     }
-    buf.set_string(r.x + 2, r.y, label, Style::new().fg(pal.hue(&t.meta.kind)));
+    // "· 2 queued ×": click takes the last queued message back into the composer.
+    let x = r.x + 2 + label.width() as u16;
+    let q = format!("· {} queued ", t.queue.len());
+    buf.set_string(x, r.y, &q, st);
+    let xx = x + q.width() as u16;
+    buf.set_string(xx, r.y, " × ", Style::new().fg(pal.on_light).bg(pal.hue(&t.meta.kind)));
+    Some((Rect::new(x, r.y, q.width() as u16 + 3, 1), Hit::Unqueue(i?)))
 }
 
 /// Composer lines with a hard wrap at `w`; returns the cursor (col, row).
@@ -1472,7 +1627,9 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
         let busy = t.is_some_and(|t| t.busy);
         let sub = t.is_some_and(|t| t.meta.lane.is_some());
         let side = t.is_some_and(|t| t.meta.parent.is_some());
-        let ph = if sub {
+        let ph = if matches!(app.view, View::Todo { .. }) && live {
+            "add a todo · end with @10m, @3pm or @tomorrow 9:00 to ring a reminder".to_string()
+        } else if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
             format!("type anything to start {} · / for commands · ctrl-k for everything", app.default_kind().name())
@@ -1524,12 +1681,14 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
         return hits;
     }
-    let keys: &[(&str, &str)] = if matches!(app.view, View::Usage { .. }) {
+    let keys: &[(&str, &str)] = if matches!(app.view, View::Todo { .. }) {
+        &[("enter", "add"), ("space", "tick"), ("del", "remove"), ("↑↓", "select"), ("tab", "this project / all"), ("esc", "back")]
+    } else if matches!(app.view, View::Usage { .. }) {
         &[("←→", "period"), ("tab", "this project / all"), ("↑↓", "scroll"), ("esc", "back")]
     } else if matches!(app.view, View::Diff { .. }) {
         &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
     } else if app.launcher {
-        &[("s", "side chat"), ("k", "fork"), ("c", "changes"), ("h", "import"), ("r", "another room"), ("esc", "close")]
+        &[("s", "side chat"), ("k", "fork"), ("c", "changes"), ("t", "todo"), ("h", "import"), ("r", "another room"), ("esc", "close")]
     } else if app.split.is_some() && app.split != app.threads.get(app.focus).map(|t| t.meta.id) {
         &[("enter", "send"), ("ctrl-o", "other side"), ("ctrl-\\", "close panel"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
     } else if app.split.is_some() {

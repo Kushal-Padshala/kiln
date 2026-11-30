@@ -41,6 +41,14 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             args.push("--fork-session".into());
         }
     }
+    // kiln's todo/reminder tools, added beside the user's own MCP servers and pre-allowed.
+    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd) {
+        let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+        args.push("--mcp-config".into());
+        args.push(json!({"mcpServers":{"kiln":{"type":"stdio","command":exe,"args":a,"env":env}}}).to_string());
+        args.push("--allowedTools".into());
+        args.push(crate::todo::TOOLS.iter().map(|t| format!("mcp__kiln__{t}")).collect::<Vec<_>>().join(","));
+    }
     let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
     p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
         .await?;
