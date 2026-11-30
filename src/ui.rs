@@ -18,7 +18,8 @@ use ratatui::text::{Line, Span};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Block, Thread, ToolState, View};
+use crate::app::{App, Block, Hit, Thread, ToolState, View};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::md;
 use crate::provider::one_line;
 use crate::theme::{mix, Pal};
@@ -40,6 +41,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     app.panes.clear();
     app.rooms.clear();
+    app.hits.clear();
 
     let wide = area.width >= WIDE;
     let mut main = area;
@@ -80,6 +82,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             app.body_h = body.height;
             draw_diff(f.buffer_mut(), body, app, &pal)
         }
+        View::Usage { .. } => {
+            app.body_h = body.height;
+            draw_usage(f.buffer_mut(), body, app, &pal)
+        }
     }
     {
         let buf = f.buffer_mut();
@@ -94,7 +100,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         for (k, l) in input_lines.iter().skip(skip).enumerate() {
             buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
         }
-        draw_hint(buf, hint, app, &pal);
+        app.hits.push((input, Hit::Composer { x: input.x + 4, y: input.y.saturating_sub(skip as u16) }));
+        let hh = draw_hint(buf, hint, app, &pal);
+        app.hits.extend(hh);
+        if let Some(last) = approval.len().checked_sub(1).filter(|&l| l < appr_h as usize) {
+            let ah = approval_hits(app, appr.x, appr.y + last as u16, appr.width);
+            app.hits.extend(ah);
+        }
         let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
         // Menus float over the transcript, docked to the composer; never over an approval.
         app.menu_rows.clear();
@@ -529,7 +541,8 @@ fn draw_panes(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, wide: bool) {
         return;
     }
     if app.threads.is_empty() {
-        draw_empty(buf, r, pal, &app.installed, wide);
+        let hh = draw_empty(buf, r, pal, &app.installed, wide);
+        app.hits.extend(hh);
         return;
     }
     let other = app.split.and_then(|id| app.threads.iter().position(|t| t.meta.id == id)).filter(|&i| i != app.focus);
@@ -619,18 +632,39 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
     if let Some(u) = t.usage.as_ref().or(t.quota.as_ref()) {
         groups.push(vec![Span::styled(format!(" {u} "), hs.fg(pal.dim))]);
     }
+    // What this room has used: dollars where the agent prices it, else tokens.
+    let spent = match (t.meta.spend, t.meta.tokens) {
+        (c, _) if c >= 0.005 => Some(format!("${c:.2}")),
+        (_, n) if n > 0 => Some(format!("{} tok", crate::usage::tokens(n))),
+        _ => None,
+    };
+    let spend_first = spent.is_some();
+    if let Some(s) = spent {
+        groups.insert(0, vec![Span::styled(format!(" {s} "), hs.fg(pal.ink))]);
+    }
     let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4;
     let mut right: Vec<Span> = Vec::new();
     let mut rw = 0usize;
-    for g in groups {
+    let mut spend_w = None;
+    for (gi, g) in groups.into_iter().enumerate() {
         let w: usize = g.iter().map(|s| s.content.width()).sum();
         if keep + rw + w < r.width as usize {
+            if gi == 0 && spend_first {
+                spend_w = Some(w);
+            }
             rw += w;
             right.extend(g);
         }
     }
     let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
-    buf.set_string(x, header.y, fit(&meta.join(" · "), room), hs.fg(mix(hue, pal.ink, 0.25)));
+    let meta = fit(&meta.join(" · "), room);
+    buf.set_string(x, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
+    // Model opens the picker; the spend chip opens the spend view.
+    let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    app.hits.push((Rect::new(x, header.y, meta.width() as u16, 1), Hit::Key(ctrl_p)));
+    if let Some(w) = spend_w {
+        app.hits.push((Rect::new(header.right() - rw as u16 - 1, header.y, w as u16, 1), Hit::Run("cost".into())));
+    }
     if rw > 0 {
         buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
     }
@@ -700,8 +734,17 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
         let gap = gap_before(&t.blocks, k);
         let tn = turn;
         let streaming = t.busy && k + 1 == n;
+        // Code blocks in replies copy on click: count runs of code lines.
+        let reply = matches!(t.blocks[k], Block::Assistant(_));
         let lines = t.lines(k, width, streaming, |b| render_block(b, width, pal, hue, tn), |s| md::render(s, width as usize, pal));
+        let (mut nth, mut prev, mut seen) = (0usize, false, false);
         for j in 0..h {
+            let code = reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal));
+            if code && !prev {
+                nth += seen as usize;
+                seen = true;
+            }
+            prev = code;
             let ln = line_no + j;
             if ln < start || ln >= end {
                 continue;
@@ -710,6 +753,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, p
                 if let Some(l) = lines.get(j - gap) {
                     buf.set_line(body.x + margin, y, l, width);
                 }
+            }
+            if code {
+                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, nth }));
             }
             y += 1;
         }
@@ -838,7 +884,8 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, turn: usize) -> Ve
     }
 }
 
-fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)], wide: bool) {
+fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)], wide: bool) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
     let x = r.x + 3;
     let mut y = r.y + 1;
     if !wide && r.height >= 16 {
@@ -865,10 +912,13 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
             y += 3;
         }
         if y + 1 >= r.bottom() {
-            return;
+            return hits;
         }
         let (bg, fg) = if *ok { (pal.beacon, pal.on_light) } else { (pal.wall, pal.dim) };
         buf.set_string(cx, y, format!(" {cmd} "), Style::new().fg(fg).bg(bg));
+        if *ok {
+            hits.push((Rect::new(cx, y, cmd.width() as u16 + 2, 2), Hit::Run(format!("new {name}"))));
+        }
         buf.set_string(cx, y + 1, if *ok { " ready" } else { " not installed" }, Style::new().fg(pal.dim));
         cx += col;
     }
@@ -884,6 +934,7 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
         buf.set_string(x, y, fit(l, r.width.saturating_sub(4) as usize), Style::new().fg(pal.dim));
         y += 1;
     }
+    hits
 }
 
 fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -952,6 +1003,117 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     for (k, l) in lines.iter().skip(*scroll).take(body.height as usize).enumerate() {
         buf.set_line(body.x + 2, body.y + k as u16, l, w);
     }
+}
+
+fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::usage::{dollars, group, short, today, tokens, Row, Sum};
+    if r.height == 0 {
+        return;
+    }
+    let project = app.usage_project();
+    let View::Usage { rows, range, all, scroll } = &mut app.view else { return };
+    let (range, all) = (*range, *all);
+    // Header band: periods and scope, the chosen ones lit.
+    let hs = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
+    buf.set_string(r.x + 2, r.y, "spend", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+    let mut x = r.x + 10;
+    for (k, l) in ["today", "7 days", "30 days", "all time"].iter().enumerate() {
+        let st = if k == range { hs.fg(pal.ink).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { hs };
+        buf.set_string(x, r.y, *l, st);
+        x += l.len() as u16 + 3;
+    }
+    let scope = if all { "all projects".to_string() } else { short(&project) };
+    let sx = (r.x + r.width).saturating_sub(scope.width() as u16 + 2);
+    if sx > x {
+        buf.set_string(sx, r.y, &scope, hs.fg(pal.beacon));
+    }
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let Some((rows, off)) = rows else {
+        buf.set_string(body.x + 2, body.y + 1, "reading agent logs…", Style::new().fg(pal.dim));
+        return;
+    };
+    let now = today(*off);
+    let from = [now, now - 6, now - 29, i64::MIN][range];
+    let mine: Vec<Row>;
+    let rows: &[Row] = if all {
+        rows
+    } else {
+        mine = rows.iter().filter(|r| r.project == project).cloned().collect();
+        &mine
+    };
+    let w = body.width.saturating_sub(4) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let (total, _) = group(rows, from, |_| String::new());
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {}", dollars(&total)), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("   {} tokens", tokens(total.tokens)), Style::new().fg(pal.dim)),
+        Span::styled(format!("   {} from cache", pct(total.cread, total.tokens)), Style::new().fg(pal.haze)),
+    ]));
+    // Daily strip over the period (capped to what fits).
+    let days = match range { 0 => 1, 1 => 7, 2 => 30, _ => (w / 2).max(1) as i64 };
+    let days = days.min(w as i64 / 2);
+    if days > 1 {
+        let mut per = vec![0f64; days as usize];
+        for r in rows {
+            let k = r.day - (now - days + 1);
+            if (0..days).contains(&k) {
+                per[k as usize] += if r.cost > 0.0 { r.cost } else { r.input as f64 * 1e-6 };
+            }
+        }
+        let max = per.iter().cloned().fold(0.0, f64::max).max(1e-9);
+        let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let strip: String = per.iter().map(|v| if *v <= 0.0 { ' ' } else { bars[((v / max) * 7.0).round() as usize] }).flat_map(|c| [c, ' ']).collect();
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![Span::raw(" "), Span::styled(strip, Style::new().fg(pal.beacon))]));
+        lines.push(Line::styled(format!(" {days} days ago{:>1$}", "today", (days as usize * 2).saturating_sub(13)), Style::new().fg(pal.haze)));
+    }
+    let max_cost = |g: &[(String, Sum)]| g.iter().map(|x| x.1.cost).fold(0.0, f64::max);
+    let section = |title: &str, g: Vec<(String, Sum)>, lines: &mut Vec<Line>| {
+        if g.is_empty() {
+            return;
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!(" {title}"), Style::new().fg(pal.dim).add_modifier(Modifier::BOLD)));
+        let mc = max_cost(&g).max(1e-9);
+        let mt = g.iter().map(|x| x.1.tokens).max().unwrap_or(1).max(1) as f64;
+        let name_w = (w / 3).clamp(12, 34);
+        let bar_w = w.saturating_sub(name_w + 24).min(30);
+        for (k, s) in g.iter().take(10) {
+            let frac = if mc > 1e-9 && s.cost > 0.0 { s.cost / mc } else { s.tokens as f64 / mt };
+            let n = ((frac * bar_w as f64).round() as usize).max(1).min(bar_w);
+            let lit = if s.cost > 0.0 { pal.beacon } else { pal.haze };
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {:<1$}", fit(k, name_w), name_w), Style::new().fg(pal.ink)),
+                Span::styled(format!("{:>10}", dollars(s)), Style::new().fg(pal.ink)),
+                Span::styled(format!("{:>9}  ", tokens(s.tokens)), Style::new().fg(pal.dim)),
+                Span::styled("━".repeat(n), Style::new().fg(lit)),
+            ]));
+        }
+    };
+    if all {
+        section("by project", group(rows, from, |r| short(&r.project)).1, &mut lines);
+    }
+    section("by agent", group(rows, from, |r| if r.origin == r.agent { r.agent.clone() } else { format!("{} · {}", r.agent, r.origin) }).1, &mut lines);
+    section("by model", group(rows, from, |r| r.model.clone()).1, &mut lines);
+    if total.tokens == 0 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" nothing in this period", Style::new().fg(pal.dim)));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(" API-equivalent list price — a subscription isn't billed per token.", Style::new().fg(pal.haze)));
+    if total.unpriced {
+        lines.push(Line::styled(" — has no known price; add one to prices.json in the kiln data folder.", Style::new().fg(pal.haze)));
+    }
+    *scroll = (*scroll).min(lines.len().saturating_sub(body.height as usize));
+    for (k, l) in lines.iter().skip(*scroll).take(body.height as usize).enumerate() {
+        buf.set_line(body.x + 1, body.y + k as u16, l, body.width.saturating_sub(2));
+    }
+}
+
+fn pct(a: u64, b: u64) -> String {
+    if b == 0 { "0%".into() } else { format!("{:.0}%", a as f64 * 100.0 / b as f64) }
 }
 
 // ───────────────────────────── bottom ─────────────────────────────
@@ -1080,12 +1242,15 @@ fn composer_lines(app: &App, w: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     (lines, cursor)
 }
 
-fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
+fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
     if let Some((s, _)) = &app.flash {
         buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
-        return;
+        return hits;
     }
-    let keys: &[(&str, &str)] = if matches!(app.view, View::Diff { .. }) {
+    let keys: &[(&str, &str)] = if matches!(app.view, View::Usage { .. }) {
+        &[("←→", "period"), ("tab", "this project / all"), ("↑↓", "scroll"), ("esc", "back")]
+    } else if matches!(app.view, View::Diff { .. }) {
         &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
     } else if app.split.is_some() {
         &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-o", "other pane"), ("ctrl-\\", "unsplit"), ("tab", "next room"), ("ctrl-p", "model")]
@@ -1093,12 +1258,30 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
         &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("/", "commands"), ("tab", "next room"), ("ctrl-\\", "split"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
     };
     let mut spans: Vec<Span> = Vec::new();
+    let mut x = r.x + 2;
+    let mut hit = |x: &mut u16, w: usize, gap: u16, h: Option<Hit>| {
+        if let Some(h) = h.filter(|_| *x < r.right()) {
+            hits.push((Rect::new(*x, r.y, (w as u16).min(r.right() - *x), 1), h));
+        }
+        *x = x.saturating_add(w as u16 + gap);
+    };
     // Point at another room that is signalling.
-    if let Some((_, o)) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
-        spans.push(Span::styled(format!(" tab → {} needs you ", o.meta.kind.name()), Style::new().fg(pal.on_light).bg(pal.signal)));
+    if let Some((i, o)) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
+        let s = format!(" tab → {} needs you ", o.meta.kind.name());
+        hit(&mut x, s.width(), 2, Some(Hit::Focus(i)));
+        spans.push(Span::styled(s, Style::new().fg(pal.on_light).bg(pal.signal)));
         spans.push(Span::raw("  "));
     }
     for (k, v) in keys {
+        let action = match *k {
+            "/" => Some(Hit::Type("/".into())),
+            "/commit" => Some(Hit::Type("/commit ".into())),
+            "/push" => Some(Hit::Run("push".into())),
+            "/pr" => Some(Hit::Run("pr".into())),
+            k => crate::app::hint_key(k).map(Hit::Key),
+        };
+        let w = k.width() + if v.is_empty() { 0 } else { v.width() + 1 };
+        hit(&mut x, w, 3, action);
         spans.push(Span::styled(k.to_string(), Style::new().fg(pal.ink)));
         if !v.is_empty() {
             spans.push(Span::styled(format!(" {v}"), Style::new().fg(pal.dim)));
@@ -1106,6 +1289,31 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) {
         spans.push(Span::raw("   "));
     }
     buf.set_line(r.x + 2, r.y, &Line::from(spans), r.width.saturating_sub(3));
+    hits
+}
+
+/// Click targets on the approval's last line, laid out as `approval_lines` draws it.
+fn approval_hits(app: &App, x: u16, y: u16, width: u16) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    let Some(req) = app.focused().and_then(|t| t.approvals.front()) else { return hits };
+    let right = x + width;
+    let mut push = |x: u16, w: usize, h: Hit| {
+        if x < right {
+            hits.push((Rect::new(x, y, (w as u16).min(right - x), 1), h));
+        }
+    };
+    if app.deferred {
+        push(x, width as usize, Hit::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)));
+        return hits;
+    }
+    let mut cx = x + 1;
+    for c in &req.choices {
+        let w = c.key.to_string().width() + 2 + c.label.width() + 1;
+        push(cx, w, Hit::Key(KeyEvent::new(KeyCode::Char(c.key), KeyModifiers::NONE)));
+        cx = cx.saturating_add(w as u16 + 3);
+    }
+    push(cx, 11, Hit::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    hits
 }
 
 /// Truncate to `w` columns with an ellipsis.

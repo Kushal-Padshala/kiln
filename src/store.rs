@@ -9,7 +9,7 @@ use crate::provider::Kind;
 
 /// Where kiln keeps its database and worktrees (`$KILN_DATA` overrides).
 pub fn data_dir() -> PathBuf {
-    match std::env::var_os("KILN_DATA") {
+    match std::env::var_os("KILN_DATA").filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),
         None => dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("kiln"),
     }
@@ -18,7 +18,7 @@ pub fn data_dir() -> PathBuf {
 /// First run after a rename: carry threads over from the old `hosh` (or `tama`) data dir.
 /// Worktrees stay where they are; each thread stores its cwd as an absolute path.
 fn adopt_old_db(new: &std::path::Path) {
-    if new.exists() || std::env::var_os("KILN_DATA").is_some() {
+    if new.exists() || std::env::var_os("KILN_DATA").is_some_and(|d| !d.is_empty()) {
         return;
     }
     let Some(base) = dirs::data_dir() else { return };
@@ -68,6 +68,8 @@ impl Store {
         )?;
         // Added after the first release; older databases gain the column here.
         let _ = db.execute("ALTER TABLE threads ADD COLUMN effort TEXT", []);
+        let _ = db.execute("ALTER TABLE threads ADD COLUMN spend REAL", []);
+        let _ = db.execute("ALTER TABLE threads ADD COLUMN tokens INTEGER", []);
         Ok(Store { db })
     }
 
@@ -80,8 +82,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 m.id as i64,
                 m.title,
@@ -93,7 +95,9 @@ impl Store {
                 m.session,
                 m.bili as i64,
                 now,
-                m.effort
+                m.effort,
+                m.spend,
+                m.tokens as i64
             ],
         )?;
         if let Some(from) = from {
@@ -132,7 +136,7 @@ impl Store {
     /// The 40 most recent threads (metadata and last-changed time; blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
-            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort FROM threads ORDER BY updated DESC LIMIT 40",
+            "SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens FROM threads ORDER BY updated DESC LIMIT 40",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map([], |r| {
@@ -152,6 +156,8 @@ impl Store {
                     session: r.get(7)?,
                     bili: r.get::<_, i64>(8)? != 0,
                     effort: r.get(10)?,
+                    spend: r.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
+                    tokens: r.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u64,
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -210,6 +216,8 @@ mod tests {
             session: Some("abc".into()),
             bili: true,
             effort: Some("high".into()),
+            spend: 0.25,
+            tokens: 1234,
         };
         let blocks = vec![
             Block::User("hi".into()),
@@ -221,6 +229,7 @@ mod tests {
         assert_eq!(got[0].0.title, "fix auth");
         assert!(got[0].0.bili);
         assert_eq!(got[0].0.effort.as_deref(), Some("high"));
+        assert_eq!((got[0].0.spend, got[0].0.tokens), (0.25, 1234));
         let b = s.blocks(7).unwrap();
         assert!(matches!(&b[1], Block::Tool { output, .. } if output == "a\nb"));
         // Incremental: rewrite from index 1, shrink to one block, row-only save keeps blocks.

@@ -56,6 +56,9 @@ pub enum AgentEvent {
     /// The agent itself resolved or withdrew an approval (e.g. turn interrupted).
     ApprovalGone,
     TurnDone { usage: Option<String> },
+    /// Spend: `cost` is dollars added since the last report (API-equivalent);
+    /// `tokens` is the thread's running token total, when the agent keeps one.
+    Spend { cost: f64, tokens: Option<u64> },
     /// Rate-limit / quota line for the status bar.
     Quota(String),
     /// Context window fill, when the agent reports it.
@@ -83,5 +86,7 @@ pub enum Cmd {
 pub enum Msg {
     Agent(ThreadId, AgentEvent),
     Diff(ThreadId, String),
+    Usage(Vec<crate::usage::Row>, i64),
+    Imports(Vec<crate::import::Found>),
     GitDone(ThreadId, Result<String, String>),
 }

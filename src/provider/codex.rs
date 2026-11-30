@@ -244,6 +244,9 @@ fn notification(method: &str, p: &Value, emit: &Emitter, turn_id: &mut Option<St
             let used = p["tokenUsage"]["last"]["totalTokens"].as_u64().unwrap_or(0);
             let size = p["tokenUsage"]["modelContextWindow"].as_u64().unwrap_or(0);
             emit.send(AgentEvent::Context { used, size });
+            if let Some(total) = p["tokenUsage"]["total"]["totalTokens"].as_u64() {
+                emit.send(AgentEvent::Spend { cost: 0.0, tokens: Some(total) });
+            }
         }
         "account/rateLimits/updated" => {
             if let Some(pct) = p["rateLimits"]["primary"]["usedPercent"].as_f64() {

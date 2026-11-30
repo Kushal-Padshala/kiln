@@ -8,6 +8,7 @@ mod app;
 mod event;
 mod git;
 mod hl;
+mod import;
 mod md;
 mod menu;
 mod perf;
@@ -15,6 +16,7 @@ mod provider;
 mod store;
 mod theme;
 mod ui;
+mod usage;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -86,6 +88,20 @@ async fn run() -> anyhow::Result<()> {
                 println!("kiln [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Every thread is a room; its window shows its state.");
                 return Ok(());
             }
+            "usage" | "cost" => {
+                let t = std::time::Instant::now();
+                let (rows, off) = usage::scan(&store::data_dir());
+                let here = git::root(&cwd).map(|r| r.to_string_lossy().into_owned());
+                let all = std::env::args().any(|a| a == "--all");
+                let p = if all { None } else { here.as_deref() };
+                if let Some(p) = p {
+                    println!("{}  (pass --all for every project)\n", usage::short(p));
+                }
+                print!("{}", usage::report(&rows, off, p));
+                eprintln!("indexed in {:.2}s", t.elapsed().as_secs_f64());
+                return Ok(());
+            }
+            "--all" => {}
             "-V" | "--version" => {
                 println!("kiln {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());

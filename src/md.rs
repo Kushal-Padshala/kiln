@@ -145,6 +145,27 @@ impl Ctx<'_> {
     }
 }
 
+/// The text of each fenced or indented code block, in order.
+pub fn code_blocks(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    for ev in Parser::new_ext(src, Options::all()) {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => cur = Some(String::new()),
+            Event::Text(t) if cur.is_some() => cur.as_mut().unwrap().push_str(&t),
+            Event::End(TagEnd::CodeBlock) => out.extend(cur.take()),
+            _ => {}
+        }
+    }
+    out.extend(cur); // unclosed while streaming
+    out
+}
+
+/// Whether a rendered line belongs to a code block (its ground or its tab).
+pub fn is_code(l: &Line, pal: &Pal) -> bool {
+    l.spans.iter().any(|s| s.style.bg == Some(pal.code_bg) || (s.style.fg == Some(pal.code_bg) && s.style.bg == Some(pal.dim)))
+}
+
 pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
     let mut c = Ctx {
         pal,

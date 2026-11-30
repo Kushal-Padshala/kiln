@@ -16,10 +16,13 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("new", "n", "[agent] [wt] [bili] [model]", "start a new room"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
     ("handoff", "h", "<agent> [note]", "pass this conversation to another agent"),
+    ("import", "", "", "open a claude or codex session from this project"),
+    ("export", "", "[md|json]", "save this room as Markdown or JSON"),
     ("image", "img", "<path>", "attach an image to the next message"),
     ("split", "", "", "two rooms side by side"),
     ("copy", "", "", "copy the last reply"),
     ("diff", "d", "", "review this room's changes"),
+    ("cost", "usage", "", "spend by project, agent and model"),
     ("commit", "c", "<message>", "commit the changes"),
     ("push", "", "", "push the branch"),
     ("pr", "", "", "push and open a pull request"),
@@ -43,6 +46,7 @@ pub enum Kind {
     Slash,
     Model,
     Palette,
+    Import,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +59,8 @@ pub enum Act {
     Model(String, String),
     Focus(usize),
     OpenModels,
+    /// Open a native session: index into the import list.
+    Import(usize),
 }
 
 #[derive(Clone, Debug)]

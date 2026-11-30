@@ -21,7 +21,40 @@ pub const BUCKET_MS: u64 = 500;
 const TRAIL_LEN: usize = 16;
 pub const STEP_MS: u64 = 125;
 
+/// What a click on part of the screen does.
 #[derive(Clone, Debug)]
+pub enum Hit {
+    /// Act as if this key was pressed.
+    Key(KeyEvent),
+    /// Put this text in the composer (a command that needs an argument).
+    Type(String),
+    /// Run a slash command, without the slash.
+    Run(String),
+    /// Focus this room.
+    Focus(usize),
+    /// Copy the `nth` code block of block `block` in room `room`.
+    Code { room: usize, block: usize, nth: usize },
+    /// The composer; the click places the cursor. Origin of its text.
+    Composer { x: u16, y: u16 },
+}
+
+/// Parse a hint label like `ctrl-k`, `tab`, `esc` into the key it names.
+pub fn hint_key(k: &str) -> Option<KeyEvent> {
+    let ev = |c, m| Some(KeyEvent::new(c, m));
+    let none = KeyModifiers::NONE;
+    match k {
+        "enter" => ev(KeyCode::Enter, none),
+        "tab" => ev(KeyCode::Tab, none),
+        "esc" => ev(KeyCode::Esc, none),
+        "←→" => ev(KeyCode::Right, none),
+        "pgup" => ev(KeyCode::PageUp, none),
+        _ => {
+            let c = k.strip_prefix("ctrl-")?.chars().next()?;
+            ev(KeyCode::Char(c), KeyModifiers::CONTROL)
+        }
+    }
+}
+
 pub struct ThreadMeta {
     pub id: ThreadId,
     pub title: String,
@@ -33,6 +66,9 @@ pub struct ThreadMeta {
     pub bili: bool,
     /// Reasoning effort chosen in the picker (`None`: the model's default).
     pub effort: Option<String>,
+    /// API-equivalent dollars and tokens this room has used.
+    pub spend: f64,
+    pub tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +391,8 @@ impl Thread {
 pub enum View {
     Chat,
     Diff { tid: ThreadId, text: String, scroll: usize, cache: Option<(u16, Vec<Line<'static>>)> },
+    /// Spend from every agent's own logs. `range`: 0 today, 1 week, 2 month, 3 all.
+    Usage { rows: Option<(Vec<crate::usage::Row>, i64)>, range: usize, all: bool, scroll: usize },
 }
 
 pub struct App {
@@ -390,11 +428,15 @@ pub struct App {
     pub rooms: Vec<(Rect, usize)>,
     /// Model picker or command palette, when open.
     pub menu: Option<Menu>,
+    /// Native sessions found by /import.
+    pub imports: Vec<crate::import::Found>,
     /// Slash-command popup state (shown while the composer starts with `/`).
     pub slash: Menu,
     slash_off: bool,
     /// Menu rows from the last frame, for the mouse.
     pub menu_rows: Vec<(Rect, usize)>,
+    /// Everything else clickable in the last frame. Later entries sit on top.
+    pub hits: Vec<(Rect, Hit)>,
     /// Last model list each agent reported, kept on disk so the picker opens instantly.
     catalog: HashMap<String, Vec<ModelInfo>>,
     /// Starred models, as "agent/model".
@@ -455,9 +497,11 @@ impl App {
             panes: Vec::new(),
             rooms: Vec::new(),
             menu: None,
+            imports: Vec::new(),
             slash: Menu::new(MenuKind::Slash),
             slash_off: false,
             menu_rows: Vec::new(),
+            hits: Vec::new(),
             catalog: read_json("models.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
         };
@@ -578,6 +622,19 @@ impl App {
         self.dirty = true;
         match msg {
             Msg::Agent(id, ev) => self.on_agent(id, ev),
+            Msg::Usage(rows, off) => {
+                if let View::Usage { rows: r, .. } = &mut self.view {
+                    *r = Some((rows, off));
+                }
+            }
+            Msg::Imports(found) => {
+                if found.is_empty() {
+                    self.say("no claude or codex sessions for this project");
+                } else {
+                    self.imports = found;
+                    self.open_menu(MenuKind::Import);
+                }
+            }
             Msg::Diff(id, text) => {
                 if self.focused().map(|t| t.meta.id) == Some(id) {
                     self.view = View::Diff { tid: id, text, scroll: 0, cache: None };
@@ -658,6 +715,13 @@ impl App {
                 }
             }
             AgentEvent::ApprovalGone => t.approvals.clear(),
+            AgentEvent::Spend { cost, tokens } => {
+                t.meta.spend += cost;
+                if let Some(n) = tokens {
+                    // Codex counts per thread; a fresh process restarts at 0.
+                    t.meta.tokens = t.meta.tokens.max(n);
+                }
+            }
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
                 if std::mem::take(&mut t.interrupting) {
@@ -815,6 +879,8 @@ impl App {
             session: None,
             bili,
             effort,
+            spend: 0.0,
+            tokens: 0,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -875,6 +941,104 @@ impl App {
         tokio::task::spawn_blocking(move || {
             let _ = out.send(Msg::Diff(id, git::diff(&dir)));
         });
+    }
+
+    fn find_imports(&mut self) {
+        let dir = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        let out = self.out.clone();
+        self.say("looking for sessions…");
+        tokio::task::spawn_blocking(move || {
+            let root = crate::git::root(&dir).unwrap_or(dir);
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            let _ = out.send(Msg::Imports(crate::import::list(&root)));
+        });
+    }
+
+    fn import_data(&self, m: &Menu) -> MenuData {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let items = self.imports.iter().enumerate().map(|(i, f)| {
+            let open = self.threads.iter().any(|t| t.meta.session.as_deref() == Some(&f.id));
+            let mut it = Item::new(f.title.clone(), f.kind.name().to_string(), Act::Import(i))
+                .dot(self.pal.hue(&f.kind));
+            it.hint = if open { "open".into() } else { ago(now - f.when) };
+            it
+        }).collect();
+        MenuData {
+            items: menu::filter(items, &m.query),
+            placeholder: "search sessions · ↵ resume as a room".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Resume a native session as a room, history filled from its log.
+    fn open_import(&mut self, i: usize) {
+        let Some(f) = self.imports.get(i).cloned() else { return };
+        if let Some(j) = self.threads.iter().position(|t| t.meta.session.as_deref() == Some(&f.id)) {
+            self.set_focus(j);
+            return;
+        }
+        let blocks = crate::import::blocks(&f);
+        let id = self.next_id;
+        self.next_id += 1;
+        let branch = git::root(&f.cwd).and_then(|_| git::branch(&f.cwd));
+        let meta = ThreadMeta {
+            id,
+            title: f.title.clone(),
+            kind: f.kind.clone(),
+            model: None,
+            cwd: f.cwd.clone(),
+            branch,
+            session: Some(f.id.clone()),
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            tokens: 0,
+        };
+        let mut t = Thread::new(meta, blocks, true);
+        t.push(Block::Notice(format!("resumed {} session {} — the agent keeps its own context", f.kind.name(), short_id(&f.id))));
+        self.threads.push(t);
+        let i = self.threads.len() - 1;
+        self.set_focus(i);
+        self.ensure_running(i);
+        self.save(i);
+    }
+
+    /// Write the focused room to data_dir/exports; returns the path.
+    fn export(&mut self, json: bool) -> Option<PathBuf> {
+        let t = self.focused()?;
+        let dir = crate::store::data_dir().join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let slug: String = t.meta.title.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(40).collect();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("{}-{ts}.{}", slug.trim_matches('-'), if json { "json" } else { "md" }));
+        let kind = t.meta.kind.name();
+        let body = if json {
+            crate::import::json(&t.meta.title, kind, t.meta.session.as_deref(), &t.meta.cwd, &t.blocks)
+        } else {
+            crate::import::markdown(&t.meta.title, kind, &t.blocks)
+        };
+        match std::fs::write(&path, body) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                self.say(format!("export failed: {e}"));
+                None
+            }
+        }
+    }
+
+    pub fn open_usage(&mut self) {
+        self.view = View::Usage { rows: None, range: 2, all: self.focused().is_none(), scroll: 0 };
+        let out = self.out.clone();
+        tokio::task::spawn_blocking(move || {
+            let (rows, off) = crate::usage::scan(&crate::store::data_dir());
+            let _ = out.send(Msg::Usage(rows, off));
+        });
+    }
+
+    /// Project the usage view scopes to: the focused room's repo, else cwd's.
+    pub fn usage_project(&self) -> String {
+        let dir = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        crate::git::root(&dir).unwrap_or(dir).to_string_lossy().into_owned()
     }
 
     fn git_job(&mut self, f: impl FnOnce(&std::path::Path) -> Result<String, String> + Send + 'static) {
@@ -943,8 +1107,19 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        let Some(i) = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1) else { return };
-                        self.set_focus(i);
+                        let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
+                        // A click inside a pane focuses it first, so the action lands there.
+                        let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
+                        if let Some(i) = pane {
+                            if i != self.focus {
+                                self.set_focus(i);
+                            }
+                        }
+                        match target {
+                            Some(h) => self.click(h, m.column, m.row),
+                            None if pane.is_none() => return,
+                            None => {}
+                        }
                     }
                     _ => return,
                 }
@@ -957,7 +1132,7 @@ impl App {
 
     fn scroll(&mut self, d: isize) {
         match &mut self.view {
-            View::Diff { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Diff { scroll, .. } | View::Usage { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
             View::Chat => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.scroll = (t.scroll as isize + d).max(0) as usize;
@@ -1021,8 +1196,20 @@ impl App {
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
                 View::Diff { .. } => self.view = View::Chat,
-                View::Chat => self.open_diff(),
+                _ => self.open_diff(),
             },
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab
+                if matches!(self.view, View::Usage { .. }) && self.input.is_empty() =>
+            {
+                if let View::Usage { range, all, scroll, .. } = &mut self.view {
+                    match k.code {
+                        KeyCode::Left => *range = range.saturating_sub(1),
+                        KeyCode::Right => *range = (*range + 1).min(3),
+                        _ => *all = !*all,
+                    }
+                    *scroll = 0;
+                }
+            }
             KeyCode::Char('g') if ctrl => self.deferred = false,
             KeyCode::Char('n') if ctrl => {
                 self.input = "/new ".into();
@@ -1089,7 +1276,7 @@ impl App {
             KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
             KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
             KeyCode::Esc => {
-                if matches!(self.view, View::Diff { .. }) {
+                if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
                 } else if let Some(t) = self.threads.get_mut(self.focus) {
                     if t.scroll == 0 && self.split.is_some() {
@@ -1178,6 +1365,7 @@ impl App {
             MenuKind::Slash => self.slash_data(),
             MenuKind::Model => self.model_data(m),
             MenuKind::Palette => self.palette_data(m),
+            MenuKind::Import => self.import_data(m),
         }
     }
 
@@ -1271,12 +1459,15 @@ impl App {
             let c = self.agent_hue(&a);
             items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
         }
-        let acts: [(&str, &str, &str, Act); 15] = [
+        let acts: [(&str, &str, &str, Act); 18] = [
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
             ("Split view", "two rooms side by side", "^\\", Act::Run("split".into())),
             ("Review changes", "diff of this room's work", "^d", Act::Run("diff".into())),
+            ("Spend", "cost by project, agent and model", "", Act::Run("cost".into())),
             ("Copy last reply", "", "^y", Act::Run("copy".into())),
+            ("Import a session…", "resume a claude or codex session from this project", "", Act::Run("import".into())),
+            ("Export room", "save as Markdown", "", Act::Run("export".into())),
             ("Commit…", "", "", Act::Complete("/commit ".into())),
             ("Push", "", "", Act::Run("push".into())),
             ("Open pull request", "", "", Act::Run("pr".into())),
@@ -1519,6 +1710,7 @@ impl App {
             Act::Run(s) => self.slash(&s),
             Act::Focus(i) => self.set_focus(i),
             Act::OpenModels => self.open_menu(MenuKind::Model),
+            Act::Import(i) => self.open_import(i),
             Act::Model(agent, id) => self.use_model(&agent, &id, effort),
         }
     }
@@ -1689,6 +1881,53 @@ impl App {
 
     /// Copy the latest assistant reply to the system clipboard (OSC 52), since
     /// mouse capture stops plain terminal selection.
+    fn click(&mut self, h: Hit, col: u16, row: u16) {
+        match h {
+            Hit::Key(k) => self.on_key(k),
+            Hit::Type(s) => {
+                self.input = s;
+                self.cursor = self.input.len();
+            }
+            Hit::Run(c) => self.slash(&c),
+            Hit::Focus(i) => self.set_focus(i),
+            Hit::Code { room, block, nth } => {
+                let code = self.threads.get(room).and_then(|t| match t.blocks.get(block) {
+                    Some(Block::Assistant(s)) => crate::md::code_blocks(s).into_iter().nth(nth),
+                    _ => None,
+                });
+                if let Some(c) = code {
+                    osc52(&c);
+                    let n = c.lines().count();
+                    self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
+                }
+            }
+            Hit::Composer { x, y } => {
+                // One visual line per input line is the common case; wrapped
+                // input just goes to the end of the clicked line.
+                let line = (row.saturating_sub(y)) as usize;
+                let col = col.saturating_sub(x) as usize;
+                let mut start = 0;
+                for (k, l) in self.input.split('\n').enumerate() {
+                    if k == line {
+                        let mut w = 0;
+                        let mut at = l.len();
+                        for (i, ch) in l.char_indices() {
+                            if w >= col {
+                                at = i;
+                                break;
+                            }
+                            w += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        }
+                        self.cursor = start + at;
+                        return;
+                    }
+                    start += l.len() + 1;
+                }
+                self.cursor = self.input.len();
+            }
+        }
+    }
+
     fn copy_last(&mut self) {
         let Some(text) = self.focused().and_then(|t| {
             t.blocks.iter().rev().find_map(|b| match b {
@@ -1699,17 +1938,7 @@ impl App {
             self.say("nothing to copy yet");
             return;
         };
-        use base64::Engine;
-        use std::io::Write;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        let seq = if std::env::var_os("TMUX").is_some() {
-            format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
-        } else {
-            format!("\x1b]52;c;{b64}\x07")
-        };
-        let mut o = std::io::stdout();
-        let _ = o.write_all(seq.as_bytes());
-        let _ = o.flush();
+        osc52(&text);
         self.say(format!("copied reply ({} chars) — shift-drag also selects text", text.chars().count()));
     }
 
@@ -1778,18 +2007,32 @@ impl App {
                 };
                 let Some(src) = self.focused() else { return };
                 let note = args[1..].join(" ");
-                let ctx = transcript(src, 12_000);
                 let from = src.meta.kind.name().to_string();
                 let cwd = src.meta.cwd.clone();
+                let tail = transcript(src, 4_000);
+                // The whole transcript goes in a file the new agent reads;
+                // only the recent tail is pasted, so a long room can't blow
+                // the target's context in one message.
+                let file = self.export(false);
                 let i = self.new_thread(k, None, false, false, Some(cwd));
                 self.threads[i].meta.title = format!("← {from}: {}", if note.is_empty() { "continue" } else { &note });
+                let full = file.map(|p| format!("The full transcript is in {} — read it first.\n\n", p.display())).unwrap_or_default();
                 let prompt = format!(
-                    "You are taking over a coding session from another agent ({from}). Transcript so far:\n\n{ctx}\n\n{}",
+                    "You are taking over a coding session from another agent ({from}). {full}Most recent part:\n\n{tail}\n\n{}",
                     if note.is_empty() { "Continue from where it left off.".to_string() } else { note }
                 );
                 self.send_prompt(i, prompt, Vec::new());
             }
             "diff" => self.open_diff(),
+            "cost" => self.open_usage(),
+            "import" => self.find_imports(),
+            "export" => {
+                let json = args.first().is_some_and(|a| *a == "json");
+                if let Some(p) = self.export(json) {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    self.say(format!("saved {name}  ·  {}", p.parent().map(|d| d.display().to_string()).unwrap_or_default()));
+                }
+            }
             "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
@@ -2008,4 +2251,33 @@ fn write_json<T: serde::Serialize>(name: &str, v: &T) {
             let _ = std::fs::rename(tmp, dir.join(name));
         }
     }
+}
+
+/// Put text on the system clipboard through the terminal (OSC 52).
+fn osc52(text: &str) {
+    use base64::Engine;
+    use std::io::Write;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let seq = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    };
+    let mut o = std::io::stdout();
+    let _ = o.write_all(seq.as_bytes());
+    let _ = o.flush();
+}
+
+fn ago(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
 }

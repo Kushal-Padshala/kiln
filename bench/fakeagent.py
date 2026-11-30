@@ -5,6 +5,8 @@ Prompt commands (first word):
   stream N R   N tokens at R tokens/s (R=0: as fast as possible)
   big [R]      ~50 KB markdown reply with code fences, R chunks/s (default: as fast as possible)
   tools K      K tool calls, then a short reply
+  code         a short reply with two fenced code blocks
+  ask          asks permission for a command, then replies with the answer
   anything else: replies "ok"
 """
 import json, sys, time
@@ -53,6 +55,22 @@ for line in sys.stdin:
                 chunk(sid, s[i:i + 24])
                 if rate:
                     time.sleep(1 / rate)
+        elif cmd == "code":
+            chunk(sid, "First:\n\n```sh\necho one\n```\n\nSecond:\n\n```python\nprint('two')\nprint('three')\n```\n\ndone")
+        elif cmd == "ask":
+            send({"jsonrpc": "2.0", "id": "perm1", "method": "session/request_permission", "params": {
+                "sessionId": sid, "toolCall": {"toolCallId": "p1", "title": "Run rm -rf build", "rawInput": {"command": "rm -rf build"}},
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+            got = "?"
+            for l2 in sys.stdin:
+                r = json.loads(l2)
+                if r.get("id") == "perm1":
+                    o = r.get("result", {}).get("outcome", {})
+                    got = o.get("optionId") or o.get("outcome", "?")
+                    break
+            chunk(sid, "answer: " + got)
         elif cmd == "tools":
             for i in range(int(text[1]) if len(text) > 1 else 5):
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {

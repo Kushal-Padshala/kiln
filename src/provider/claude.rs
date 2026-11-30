@@ -44,6 +44,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
 
     let mut seq = 0u64;
     let mut always: HashSet<String> = HashSet::new();
+    // `total_cost_usd` is cumulative for this process; report the growth.
+    let mut cost_seen = 0.0f64;
 
     loop {
         tokio::select! {
@@ -97,7 +99,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             }
             line = p.lines.recv() => {
                 let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
-                if let Some(reply) = handle(&v, &emit, &always) {
+                if let Some(reply) = handle(&v, &emit, &always, &mut cost_seen) {
                     p.send(&reply).await?;
                 }
             }
@@ -106,7 +108,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
 }
 
 /// Translate one stdout line. Returns a message to write back, if any.
-fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> {
+fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>, cost_seen: &mut f64) -> Option<Value> {
     match v["type"].as_str()? {
         "system" if v["subtype"] == "init" => {
             emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
@@ -187,6 +189,11 @@ fn handle(v: &Value, emit: &Emitter, always: &HashSet<String>) -> Option<Value> 
             }
             let secs = v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
             let out = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            if let Some(total) = v["total_cost_usd"].as_f64() {
+                let d = if total >= *cost_seen { total - *cost_seen } else { total };
+                *cost_seen = total;
+                emit.send(AgentEvent::Spend { cost: d, tokens: None });
+            }
             emit.send(AgentEvent::TurnDone { usage: Some(format!("{out} tok out · {secs:.1}s")) });
         }
         "control_request" => {

@@ -81,6 +81,10 @@ ctrl-y           copy the last reply (OSC 52, works over ssh/tmux)
 pgup / pgdn      scroll;  esc jumps back to the bottom
 ```
 
+Everything on screen answers the mouse: hint-bar keys, the model and cost
+chips in the header, approval buttons, the first-run agent buttons, a click in
+the composer to place the cursor, and a click on any code block to copy it.
+
 Drag an image file onto the window (or `/image <path>`) to attach it; it is
 sent with the next message to claude, codex or any ACP agent that accepts
 images.
@@ -92,7 +96,12 @@ images.
         wt   – give the thread its own git worktree on branch kiln/tN
         bili – route through billion-context compression
 /model [name] [effort] pick a model (opens the picker with no name)
-/handoff <agent> [note] start a new thread on another agent with this transcript
+/handoff <agent> [note] start a new thread on another agent; the full transcript
+                       is written to a file it reads, only the tail is pasted
+/cost                  spend today / 7d / 30d / all, by project, agent, model
+                       (tab: this project ↔ all;  also `kiln usage [--all]`)
+/import                resume a claude or codex session from this project as a room
+/export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
 /split  /image <path>  /copy
 /diff  /commit <msg>  /push  /pr     review and ship from the thread's tree
