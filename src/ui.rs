@@ -903,11 +903,39 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let view = body.height as usize;
     // Measure from the bottom up, only as far as the view reaches. Scrolled to the
     // newest turn, a 3,000-block thread costs the same as a 3-block one.
+    // Hold the view still while it is scrolled up and lines arrive below it:
+    // whatever grew under the old bottom block is added to the scroll.
+    let total_turns = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
+    let bottom = |t: &mut crate::app::Thread, from: usize| -> usize {
+        let mut sum = 0;
+        let mut turn = total_turns;
+        for k in (from..n).rev() {
+            let streaming = t.busy && k + 1 == n;
+            let this = turn;
+            if matches!(t.blocks[k], Block::User(_)) {
+                turn = turn.saturating_sub(1);
+            }
+            sum += t.height(k, width, streaming, |b| render_block(b, width, pal, hue, this), |s| md::render(s, width as usize, pal)) + gap_before(&t.blocks, k);
+        }
+        sum
+    };
+    let (tn0, th0, tw0) = t.tail;
+    if n > 0 {
+        if t.scroll > 0 && tw0 == width && tn0 > 0 && tn0 <= n {
+            let grown = bottom(t, tn0 - 1).saturating_sub(th0);
+            if grown > 0 {
+                t.scroll += grown;
+                t.shown += grown as f32;
+                t.newer += grown;
+            }
+        }
+        let h_last = bottom(t, n - 1);
+        t.tail = (n, h_last, width);
+    }
     let want = t.scroll.max(t.shown.ceil() as usize) + view;
     let mut acc = if live { 2 } else { 0 };
     let mut top = n;
     let mut vis: Vec<(usize, usize)> = Vec::new();
-    let total_turns = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
     let mut tn = total_turns; // turn number of block `top` (users in 0..=top)
     while top > 0 && acc < want {
         top -= 1;
@@ -990,13 +1018,33 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
         }
     }
-    if scroll > 0 {
-        let s = format!(" ↓ {scroll} lines newer · esc ");
-        let x = body.right().saturating_sub(s.width() as u16 + 1);
-        buf.set_string(x, body.bottom() - 1, s, Style::new().fg(pal.ground).bg(pal.dim));
+    if t.scroll > 0 || scroll > 0 {
+        // Scrollbar on the right edge: click the track to jump, drag the thumb.
+        let total = if top == 0 { acc } else { t.rough_total(width).max(acc) };
+        let max = total.saturating_sub(view);
+        if max > 0 && body.height >= 4 {
+            let bx = body.right() - 1;
+            let hh = body.height;
+            let thumb = ((view * hh as usize) / total.max(1)).clamp(1, hh as usize) as u16;
+            let room_for = hh - thumb;
+            let from_top = max.saturating_sub(scroll.min(max));
+            let ty = body.y + ((from_top * room_for as usize) / max.max(1)) as u16;
+            for yy in body.y..body.bottom() {
+                let on = yy >= ty && yy < ty + thumb;
+                buf.set_string(bx, yy, if on { "┃" } else { "│" }, Style::new().fg(if on { pal.ink } else { pal.wall }));
+            }
+            app.hits.push((Rect::new(bx, body.y, 1, hh), Hit::Bar { room: i, y: body.y, h: hh, max }));
+        }
+        // The way back down: newest first if lines arrived while away.
+        let s = if t.newer > 0 { format!(" ↓ {} new ", t.newer) } else { " ↓ bottom ".to_string() };
+        let w = s.width() as u16;
+        let x = body.right().saturating_sub(w + 2);
+        let yb = body.bottom() - 1;
+        buf.set_string(x, yb, s, Style::new().fg(pal.ground).bg(if t.newer > 0 { pal.beacon } else { pal.ink }).add_modifier(Modifier::BOLD));
+        app.hits.push((Rect::new(x, yb, w, 1), Hit::Bottom(i)));
         if total_turns > 0 {
             let s = format!(" layer {top_turn} of {total_turns} ");
-            let x = body.right().saturating_sub(s.width() as u16 + 1);
+            let x = body.right().saturating_sub(s.width() as u16 + 2);
             buf.set_string(x, body.y, s, Style::new().fg(pal.ink).bg(pal.haze));
         }
     }

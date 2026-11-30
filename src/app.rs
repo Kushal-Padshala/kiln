@@ -39,6 +39,10 @@ pub enum Hit {
     Composer { room: Option<usize>, x: u16, y: u16 },
     /// Answer room's pending approval with this key (works without focusing it first).
     Answer(usize, char),
+    /// Ease room's transcript back to the newest line.
+    Bottom(usize),
+    /// A transcript's scrollbar track: rows `y..y+h`, `max` lines of scroll. Click or drag.
+    Bar { room: usize, y: u16, h: u16, max: usize },
 }
 
 /// Parse a hint label like `ctrl-k`, `tab`, `esc` into the key it names.
@@ -174,6 +178,11 @@ pub struct Thread {
     /// Target scroll (lines up from the bottom) and the eased position drawn.
     pub scroll: usize,
     pub shown: f32,
+    /// Last block count, its bottom height and width: lets the view hold still
+    /// while scrolled up and the reply keeps growing.
+    pub tail: (usize, usize, u16),
+    /// Lines that arrived below the view while scrolled up.
+    pub newer: usize,
     pub queue: Vec<(String, Vec<String>)>,
     /// Models the agent offered, for `/model`.
     pub models: Vec<crate::event::ModelInfo>,
@@ -260,6 +269,8 @@ impl Thread {
             out_bytes: 0,
             scroll: 0,
             shown: 0.0,
+            tail: (0, 0, 0),
+            newer: 0,
             queue: Vec::new(),
             models: Vec::new(),
             ctx: None,
@@ -334,6 +345,20 @@ impl Thread {
             return h as usize;
         }
         self.lines(i, width, streaming, render, md).len()
+    }
+
+    /// Whole-thread height for the scrollbar without rendering anything:
+    /// exact where measured at this width, scaled from another width, else a guess.
+    pub fn rough_total(&self, width: u16) -> usize {
+        self.heights
+            .iter()
+            .zip(&self.vers)
+            .map(|(&(v, w, h), &cv)| match (w, h) {
+                _ if w == width && v == cv => h as usize,
+                (0, _) | (_, 0) => 3,
+                _ => (h as usize * w as usize / width.max(1) as usize).max(1),
+            })
+            .sum()
     }
 
     /// Cached rendered lines for block `i` at `width`. A reply still streaming
@@ -472,6 +497,10 @@ pub struct App {
     pub menu_rows: Vec<(Rect, usize)>,
     /// Everything else clickable in the last frame. Later entries sit on top.
     pub hits: Vec<(Rect, Hit)>,
+    /// A scrollbar being dragged: (room, track top, track height, max scroll).
+    drag: Option<(usize, u16, u16, usize)>,
+    /// Last glide step, so easing runs on real time, not tick count.
+    glide_at: Option<Instant>,
     /// Last model list each agent reported, kept on disk so the picker opens instantly.
     catalog: HashMap<String, Vec<ModelInfo>>,
     /// Starred models, as "agent/model".
@@ -542,6 +571,8 @@ impl App {
             slash_off: false,
             menu_rows: Vec::new(),
             hits: Vec::new(),
+            drag: None,
+            glide_at: None,
             catalog: read_json("models.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
         };
@@ -581,15 +612,25 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
+        // when a frame comes late under load. Snaps when under a line away.
+        let now = Instant::now();
+        let dt = self.glide_at.map_or(0.008, |a| (now - a).as_secs_f32()).min(0.05);
+        let k = 1.0 - (-dt / 0.055).exp();
+        let mut moving = false;
         for t in &mut self.threads {
             let target = t.scroll as f32;
             let d = target - t.shown;
             if d.abs() > 0.01 {
-                // Critically-damped-ish glide; snaps when close.
-                t.shown = if d.abs() < 0.6 { target } else { t.shown + d * 0.35 };
+                t.shown = if d.abs() < 0.5 { target } else { t.shown + d * k };
                 self.dirty = true;
+                moving = true;
+            }
+            if t.scroll == 0 {
+                t.newer = 0;
             }
         }
+        self.glide_at = moving.then_some(now);
         let s = self.step();
         if s != self.last_step {
             self.last_step = s;
@@ -1531,13 +1572,24 @@ impl App {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat) => {
+                            Some(i) if matches!(self.view, View::Chat) || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                                 }
+                                // The glide tick draws; a trackpad burst costs one frame per frame.
+                                return;
                             }
                             _ => self.scroll(d),
                         }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        let Some((room, y, h, max)) = self.drag else { return };
+                        self.bar_to(room, y, h, max, m.row);
+                        return;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        self.drag = None;
+                        return;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
@@ -1561,6 +1613,14 @@ impl App {
             _ => return,
         }
         self.dirty = true;
+    }
+
+    /// Scrollbar: top of the track is the oldest line, bottom the newest.
+    fn bar_to(&mut self, room: usize, y: u16, h: u16, max: usize, row: u16) {
+        let f = (row.saturating_sub(y) as f32 / h.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
+        if let Some(t) = self.threads.get_mut(room) {
+            t.scroll = ((1.0 - f) * max as f32).round() as usize;
+        }
     }
 
     fn scroll(&mut self, d: isize) {
@@ -2376,6 +2436,15 @@ impl App {
                     let n = c.lines().count();
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
                 }
+            }
+            Hit::Bottom(room) => {
+                if let Some(t) = self.threads.get_mut(room) {
+                    t.scroll = 0;
+                }
+            }
+            Hit::Bar { room, y, h, max } => {
+                self.drag = Some((room, y, h, max));
+                self.bar_to(room, y, h, max, row);
             }
             Hit::Answer(room, c) => {
                 if c == '\u{1b}' {
