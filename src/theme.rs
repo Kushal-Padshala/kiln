@@ -1,6 +1,6 @@
-//! Charcoal, fired clay, and amber connect the entrance to the working UI.
-//! Provider colors identify agents; approval, error, and completion colors
-//! keep their meanings across both light and dark surfaces.
+//! Graphite everywhere, and one colour: heat. A room warms from ash to flame
+//! while its agent works, goes white-hot when it needs you, and cools to a dull
+//! ember when it is done. Provider tints are kept low so heat always reads first.
 
 use ratatui::style::Color;
 
@@ -51,56 +51,56 @@ pub const fn rgb(c: u32) -> Color {
 impl Pal {
     pub fn night() -> Pal {
         Pal {
-            ground: rgb(0x141315),
-            ink: rgb(0xF1E8DE),
-            dim: rgb(0xB4A69B),
-            haze: rgb(0x50463F),
-            wall: rgb(0x282322),
-            code_bg: rgb(0x1C1A1B),
-            code_fg: rgb(0xE8C392),
-            signal: rgb(0xFFB471),
-            beacon: rgb(0xE9A477),
-            glow: rgb(0x76AA9C),
-            ember: rgb(0xEC876F),
-            ok: rgb(0x86B46E),
-            on_light: rgb(0x291B14),
-            hues: [rgb(0xE08A55), rgb(0x52AFC2), rgb(0xA996E8), rgb(0x86B46E), rgb(0xD4AE52)],
+            ground: rgb(0x0F1011),
+            ink: rgb(0xE9E7E3),
+            dim: rgb(0x8F9196),
+            haze: rgb(0x3B3D41),
+            wall: rgb(0x1B1C1E),
+            code_bg: rgb(0x151618),
+            code_fg: rgb(0xE6BC8E),
+            signal: rgb(0xFFDDA6),
+            beacon: rgb(0xFF7A2E),
+            glow: rgb(0x9A6A4C),
+            ember: rgb(0xC2412D),
+            ok: rgb(0x8FAA88),
+            on_light: rgb(0x1A0F08),
+            hues: [rgb(0xCB9370), rgb(0x84A9B5), rgb(0xA198C6), rgb(0x8FAA88), rgb(0xBBA878)],
             syn: Syn {
-                kw: rgb(0xE08A55),
-                string: rgb(0xB9C77A),
-                num: rgb(0xD4AE52),
-                comment: rgb(0x6E6453),
-                func: rgb(0x7FC4D2),
-                typ: rgb(0xC9A8F0),
-                punct: rgb(0x9A8F7A),
+                kw: rgb(0xD98E5F),
+                string: rgb(0xB3BE86),
+                num: rgb(0xD2B068),
+                comment: rgb(0x5E6064),
+                func: rgb(0x9DBBC4),
+                typ: rgb(0xB9AEDB),
+                punct: rgb(0x8A8C90),
             },
         }
     }
 
     pub fn day() -> Pal {
         Pal {
-            ground: rgb(0xEFE8DA),
-            ink: rgb(0x231D16),
-            dim: rgb(0x6F6452),
-            haze: rgb(0xCDC3AF),
-            wall: rgb(0xE2D9C7),
-            code_bg: rgb(0xE5DDCC),
+            ground: rgb(0xF5F4F1),
+            ink: rgb(0x1C1D1F),
+            dim: rgb(0x66686D),
+            haze: rgb(0xCBCAC6),
+            wall: rgb(0xE8E7E3),
+            code_bg: rgb(0xECEBE7),
             code_fg: rgb(0x8A4B12),
-            signal: rgb(0x2A1608),
-            beacon: rgb(0x8C5A1C),
-            glow: rgb(0xC8B48C),
-            ember: rgb(0xA8361E),
-            ok: rgb(0x3E7A2C),
-            on_light: rgb(0xF6F0E4),
-            hues: [rgb(0xB0531F), rgb(0x1F7486), rgb(0x6A4FC0), rgb(0x3E7A2C), rgb(0x8C6A10)],
+            signal: rgb(0xB0300C),
+            beacon: rgb(0xE0702A),
+            glow: rgb(0xB89B85),
+            ember: rgb(0x8E2418),
+            ok: rgb(0x4B7743),
+            on_light: rgb(0xFFF8F0),
+            hues: [rgb(0x9C5A34), rgb(0x3D6E7D), rgb(0x5F5591), rgb(0x4B7743), rgb(0x7D6A2E)],
             syn: Syn {
                 kw: rgb(0xA8461A),
                 string: rgb(0x55701E),
                 num: rgb(0x8C6A10),
-                comment: rgb(0x9A8E78),
+                comment: rgb(0x9A9A96),
                 func: rgb(0x1F6A7C),
                 typ: rgb(0x6A4FC0),
-                punct: rgb(0x7A6F5C),
+                punct: rgb(0x6F7176),
             },
         }
     }

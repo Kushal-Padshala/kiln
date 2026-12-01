@@ -72,7 +72,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     }
-    let toolbar_rows = if main.height >= 14 { 3 } else { 1 };
+    let toolbar_rows = 1;
     let hint = Rect::new(main.x, main.bottom()-toolbar_rows, main.width, toolbar_rows);
     let attention = app.threads.iter().enumerate().find(|(i,t)| *i != app.focus && t.needs_you());
     let notice = app.flash.as_ref().map(|(s,_)| (s.clone(), None))
@@ -261,46 +261,26 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let x = r.x + 1;
     let inner = w.saturating_sub(2) as usize;
     let mut y = r.y + 1;
-    // The live agent state owns the masthead; the room list keeps its place.
-    if r.height >= 36 && app.focused().is_some() {
-        let t = app.focused().unwrap();
-        let (verb, hue) = if t.needs_you() { ("WAITING",pal.signal) }
-            else if t.failed { ("PAUSED",pal.ember) }
-            else if t.busy || t.starting { ("DIGGING",pal.hue(&t.meta.kind)) }
-            else { ("READY",pal.hue(&t.meta.kind)) };
-        let name = t.meta.kind.name().to_uppercase();
-        for word in [name.as_str(), "IS", verb] {
-            if big_w(word,1) <= inner {
-                big(buf,x,y,word,1,base.fg(hue));
-            } else { put(buf,Rect::new(x,y,inner as u16,1),word,base.fg(hue)); }
-            y+=4;
-        }
-        let moving = t.busy || t.starting;
-        for dx in 0..inner as u16 {
-            let active = moving && (dx as u64+app.step())%9<3;
-            buf.set_string(x+dx,y,if active {"━"}else{"─"},base.fg(if active {hue}else{pal.haze}));
-        }
-        y+=2;
-    } else if r.height >= 24 {
-        big(buf, x+1, y, "KILN", 1, base.fg(pal.beacon));
-        y += 4;
-    } else {
-        buf.set_string(x, y, "KILN", base.fg(pal.beacon).add_modifier(Modifier::BOLD));
-        y += 1;
-    }
-    let new_lbl = if app.new_open { " × Close agents " } else { " + New conversation " };
-    let button = Rect::new(x, y, inner as u16, 1);
-    buf.set_style(button, base.fg(pal.on_light).bg(pal.beacon));
-    buf.set_string(x, y, fit(new_lbl, inner), base.fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
+    // Masthead: the word, and a quiet "+ New" that never competes with heat.
+    buf.set_string(x, y, "kiln", base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+    let new_lbl = if app.new_open { " × close " } else { " + new " };
+    let nw = new_lbl.width() as u16;
+    let button = Rect::new(r.x + w - nw - 1, y, nw, 1);
+    buf.set_string(button.x, y, new_lbl, Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD));
+    buf.set_string(button.x + 1, y, if app.new_open { "×" } else { "+" }, Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD));
     app.hits.push((button, Hit::NewMenu));
     y += 2;
-    let where_ = app
-        .focused()
-        .map(|t| t.meta.cwd.clone())
-        .unwrap_or_else(|| app.cwd.clone())
-        .to_string_lossy()
-        .replace(&dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default(), "~");
-    buf.set_string(x, y, tail(&where_, inner), base.fg(pal.dim));
+    // Where you are: the project by name, its branch beside it.
+    let cwd = app.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| app.cwd.clone());
+    let name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("~").to_string();
+    let branch = app.focused().and_then(|t| t.meta.branch.clone());
+    buf.set_string(x, y, fit(&name, inner), base.fg(pal.ink).add_modifier(Modifier::BOLD));
+    if let Some(b) = branch {
+        let used = name.width().min(inner) + 2;
+        if used + 4 < inner {
+            buf.set_string(x + used as u16, y, fit(&format!("⑂ {b}"), inner - used), base.fg(pal.dim));
+        }
+    }
     y += 2;
     if app.new_open {
         // One button per agent; the first ready one is what typing would start.
@@ -336,7 +316,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let tops = app.top();
     let mut order: Vec<(usize, usize)> = tops.iter().map(|&i| (shelf(app, i), i)).collect();
     order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].since)));
-    let foot_h = 2u16;
+    let foot_h = 3u16;
     let avail = r.bottom().saturating_sub(y + foot_h);
     let names = ["Needs you", "In progress", "Ready to review", "Conversations"];
     let root = app.root_of(app.focus);
@@ -385,27 +365,26 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let Some(i) = row.1 else { continue };
         let t = &app.threads[i];
         let here = i == root;
-        let st = if here { Style::new().bg(mix(pal.wall, pal.hue(&t.meta.kind), 0.18)).fg(pal.ink) } else { base };
+        // The room you are in sits on the wall colour; heat lives in its left column.
+        let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
         let rr = Rect::new(r.x, y, w, 2);
         buf.set_style(rr, st);
-        if here {
-            buf.set_string(r.x, y, "▌", st.fg(pal.hue(&t.meta.kind)));
-            buf.set_string(r.x, y + 1, "▌", st.fg(pal.hue(&t.meta.kind)));
-        }
+        let (hbg, hfg) = window(pal, light(t, app));
+        let cell = Style::new().bg(hbg).fg(hfg);
         let (mark, mst) = if t.needs_you() {
-            ("!", Style::new().bg(pal.signal).fg(pal.on_light).add_modifier(Modifier::BOLD))
+            ("!", cell.add_modifier(Modifier::BOLD))
         } else if t.busy || t.starting {
-            (SPIN[(step % 8) as usize], st.fg(pal.beacon))
+            (SPIN[(step % 8) as usize], cell)
         } else if t.failed {
-            ("✗", st.fg(pal.ember))
+            ("✗", cell)
         } else if t.unread {
-            ("●", st.fg(pal.glow))
-        } else if t.asleep || t.tx.is_none() {
-            ("◌", st.fg(pal.haze))
+            ("●", cell)
         } else {
-            ("○", st.fg(pal.dim))
+            (" ", cell)
         };
-        buf.set_string(x + 1, y, mark, mst);
+        buf.set_string(r.x, y, " ", cell);
+        buf.set_string(r.x + 1, y, mark, mst);
+        buf.set_string(r.x, y + 1, "  ", cell);
         let when = clock(t.since.elapsed().as_secs());
         let tw = inner.saturating_sub(when.width() + 4);
         let title_st = if here || t.unread { st.add_modifier(Modifier::BOLD) } else { st };
@@ -425,7 +404,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         let badge = badge.trim().to_string();
         let sw = inner.saturating_sub(badge.width() + 4);
-        buf.set_string(x + 3, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.4)));
+        buf.set_string(x + 3, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.55)));
         if !badge.is_empty() {
             buf.set_string(r.x + w - badge.width() as u16 - 1, y + 1, &badge, st.fg(pal.dim));
         }
@@ -439,25 +418,31 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 
     // Footer: what is everywhere, as buttons.
-    let fy = r.bottom() - 1;
+    let mut fy = r.bottom() - 2;
     let open = app.todos.iter().filter(|t| !t.done).count();
     let spend = app.threads.iter().fold(0.0, |sum, t| sum + t.meta.spend);
     let dark = pal.ground == Pal::night().ground;
+    let todo_lbl = if open == 1 { " ☐ 1 todo ".to_string() } else { format!(" ☐ {open} todos ") };
     let items: Vec<(String, Hit)> = vec![
-        (format!(" ☐ {open} "), Hit::Run("todo".into())),
-        (format!(" $ {spend:.2} "), Hit::Run("cost".into())),
-        (" ↧ ".into(), Hit::Run("import".into())),
+        (todo_lbl, Hit::Run("todo".into())),
+        (format!(" $ {spend:.2} spent "), Hit::Run("cost".into())),
+        (" ↧ import ".into(), Hit::Run("import".into())),
         ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
     ];
     let mut fx = x;
     for (lbl, hit) in items {
         let lw = lbl.width() as u16;
         if fx + lw > r.x + w {
-            break;
+            if fy + 1 >= r.bottom() {
+                break;
+            }
+            fy += 1;
+            fx = x;
         }
-        buf.set_string(fx, fy, &lbl, Style::new().bg(pal.wall).fg(pal.ink));
+        buf.set_string(fx, fy, &lbl, base.fg(pal.dim));
+        buf.set_string(fx + 1, fy, lbl.trim_start().split(' ').next().unwrap_or(""), base.fg(pal.beacon));
         app.hits.push((Rect::new(fx, fy, lw, 1), hit));
-        fx += lw + 1;
+        fx += lw;
     }
 }
 
@@ -867,8 +852,14 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let subs = lanes.iter().filter(|&&j| app.threads[j].meta.lane.is_some()).count();
     line(&format!("Subagents   {subs} →"), base, Some(Hit::Run("open".into())));
     line(&format!("Processes   {} →", app.threads[root].procs.len()), base, Some(Hit::Run("open".into())));
-    for &j in lanes.iter().take(4) {
-        line(&format!("  ↳ {}", app.threads[j].meta.title), base.fg(pal.dim), Some(Hit::Focus(j)));
+    let sides: Vec<usize> = lanes.iter().copied().filter(|&j| app.threads[j].meta.lane.is_none()).collect();
+    line("", base, None);
+    line("Side chats", title, None);
+    if sides.is_empty() {
+        line("◇ Start one →", base, Some(Hit::Run("side".into())));
+    }
+    for &j in sides.iter().take(4) {
+        line(&format!("◇ {}", app.threads[j].meta.title), base.fg(pal.dim), Some(Hit::Focus(j)));
     }
     line("", base, None);
     line("Review", title, None);
@@ -1124,12 +1115,11 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let hue = pal.hue(&t.meta.kind);
 
     // Header band.
-    let band = if in_focus { mix(pal.wall, hue, 0.16) } else if active { pal.wall } else { pal.ground };
+    let band = if in_focus || active { pal.wall } else { pal.ground };
     let hs = Style::new().bg(band).fg(pal.ink);
     buf.set_string(header.x, header.y, " ".repeat(header.width as usize), hs);
     let (wbg, _) = window(pal, lightv);
-    buf.set_string(header.x, header.y, "▌", Style::new().fg(hue).bg(band));
-    buf.set_string(header.x + 1, header.y, " ", Style::new().bg(wbg));
+    buf.set_string(header.x, header.y, "  ", Style::new().bg(wbg));
     let mut x = header.x + 3;
     let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
     let title = fit(&t.meta.title, (r.width as usize / 3).max(12));
@@ -1169,14 +1159,23 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         groups.push(vec![Span::styled(format!(" {u} "), hs.fg(pal.dim))]);
     }
     // What this room has used: dollars where the agent prices it, else tokens.
-    let spent = match (t.meta.spend, t.meta.tokens) {
+    // After a provider switch, the current agent's spend leads and what the
+    // earlier agents cost follows, dimmed, so nothing is silently reset.
+    let now_spend = t.meta.spend - t.meta.prior;
+    let spent = match (now_spend, t.meta.tokens) {
         (c, _) if c >= 0.005 => Some(format!("${c:.2}")),
-        (_, n) if n > 0 => Some(format!("{} tok", crate::usage::tokens(n))),
+        (_, n) if n > 0 && t.meta.prior < 0.005 => Some(format!("{} tok", crate::usage::tokens(n))),
+        _ if t.meta.prior >= 0.005 => Some("$0.00".into()),
         _ => None,
     };
     let spend_first = spent.is_some();
     if let Some(s) = spent {
-        groups.insert(0, vec![Span::styled(format!(" {s} "), hs.fg(pal.ink))]);
+        let mut g = vec![Span::styled(format!(" {s}"), hs.fg(pal.ink))];
+        if t.meta.prior >= 0.005 {
+            g.push(Span::styled(format!(" +${:.2} before", t.meta.prior), hs.fg(pal.dim)));
+        }
+        g.push(Span::styled(" ", hs));
+        groups.insert(0, g);
     }
     // Leading chips that act when clicked: stop while working, the project's todos.
     let cwd = t.meta.cwd.clone();
@@ -2060,13 +2059,39 @@ fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) -> Vec<(
 
 fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool, two: bool, pal: &Pal) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    // The live composer's rule is brighter when two columns compete for it.
-    let line = if live && two { pal.dim } else { pal.haze };
-    buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
-    let Some(i) = i.filter(|&i| i < app.threads.len()) else { return hits };
+    let Some(i) = i.filter(|&i| i < app.threads.len()) else {
+        let line = if live && two { pal.dim } else { pal.haze };
+        buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
+        return hits;
+    };
     let t = &app.threads[i];
+    // The fire line: the rule above the composer carries the room's heat.
+    // Ash while idle, a flame that breathes with the agent's output while it
+    // works, white-hot when it needs you, a dull ember once it has failed.
+    let step = app.step();
+    match light(t, app) {
+        Light::Lit(e) => {
+            let base = mix(pal.haze, pal.beacon, 0.45 + 0.55 * e);
+            let hot = (step * 2) as u16 % r.width.max(1);
+            for dx in 0..r.width {
+                let d = (dx as i32 - hot as i32).unsigned_abs() as f32;
+                let c = if d < 6.0 { mix(base, pal.signal, (1.0 - d / 6.0) * 0.7) } else { base };
+                buf.set_string(r.x + dx, r.y, "━", Style::new().fg(c));
+            }
+        }
+        Light::Hot(on) => {
+            let c = if on { pal.signal } else { mix(pal.haze, pal.signal, 0.6) };
+            buf.set_string(r.x, r.y, "━".repeat(r.width as usize), Style::new().fg(c));
+        }
+        Light::Ember => buf.set_string(r.x, r.y, "━".repeat(r.width as usize), Style::new().fg(pal.ember)),
+        Light::Glow => buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(pal.glow)),
+        Light::Dark => {
+            let line = if live && two { pal.dim } else { pal.haze };
+            buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
+        }
+    }
     let label = format!(" to {} ", t.meta.kind.name());
-    let st = Style::new().fg(pal.hue(&t.meta.kind));
+    let st = Style::new().fg(pal.hue(&t.meta.kind)).bg(pal.ground);
     buf.set_string(r.x + 2, r.y, &label, st);
     let mut x = r.x + 2 + label.width() as u16;
     if !t.queue.is_empty() {
@@ -2078,44 +2103,16 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool,
         hits.push((Rect::new(x, r.y, q.width() as u16 + 3, 1), Hit::Unqueue(i)));
         x = xx + 4;
     }
-    // Right end: attach, then send (or stop while the agent works).
-    let lane = t.meta.lane.is_some();
-    let typed = if live { !app.input.trim().is_empty() } else { !t.draft.trim().is_empty() };
-    let mut btns: Vec<(&str, Style, Hit)> = Vec::new();
-    if !lane {
-        if live && matches!(app.view, View::Chat) {
-            if let Some(run) = app.comparisons.get(&t.meta.id) {
-                let phase = format!(" {} · {}/6 ", crate::harness::STAGES[run.stage], run.stage + 1);
-                let stop = if r.width >= 46 { " ■ Stop comparison " } else { " ■ Stop " };
-                buf.set_string(r.x + 2, r.y, phase, st);
-                let rx = r.right() - stop.width() as u16 - 1;
-                buf.set_string(rx, r.y, stop, Style::new().bg(pal.beacon).fg(pal.on_light));
-                hits.push((Rect::new(rx, r.y, stop.width() as u16, 1), Hit::CancelCompare));
-                return hits;
-            }
-            if matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex)
-                && !t.meta.bili && !t.busy && t.meta.drive.is_none() {
-                btns.push((" Compare · 6 calls ", Style::new().bg(pal.wall).fg(pal.beacon), Hit::Compare));
-            }
+    // A comparison owns the rule while it runs, with its own stop.
+    if t.meta.lane.is_none() && live && matches!(app.view, View::Chat) {
+        if let Some(run) = app.comparisons.get(&t.meta.id) {
+            let phase = format!(" {} · {}/6 ", crate::harness::STAGES[run.stage], run.stage + 1);
+            let stop = if r.width >= 46 { " ■ Stop comparison " } else { " ■ Stop " };
+            buf.set_string(x, r.y, phase, st);
+            let rx = r.right() - stop.width() as u16 - 1;
+            buf.set_string(rx, r.y, stop, Style::new().bg(pal.beacon).fg(pal.on_light));
+            hits.push((Rect::new(rx, r.y, stop.width() as u16, 1), Hit::CancelCompare));
         }
-        btns.push((" + image ", Style::new().bg(pal.wall).fg(pal.dim), Hit::Type("/image ".into())));
-        if t.busy && !typed {
-            btns.push((" ■ stop ", Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
-        } else {
-            let st = if typed { Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { Style::new().bg(pal.wall).fg(pal.dim) };
-            let lbl = if t.busy { " queue ⏎ " } else { " send ⏎ " };
-            btns.push((lbl, st, Hit::Send(i)));
-        }
-    }
-    let mut rx = r.right().saturating_sub(1);
-    for (lbl, st, hit) in btns.into_iter().rev() {
-        let w = lbl.width() as u16;
-        if rx < x + w + 1 {
-            break;
-        }
-        rx -= w + 1;
-        buf.set_string(rx, r.y, lbl, st);
-        hits.push((Rect::new(rx, r.y, w, 1), hit));
     }
     hits
 }
@@ -2228,7 +2225,6 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             left = vec![("↧", "Import session", run("import")), ("$", "Usage", run("cost"))];
         }
         View::Chat => {
-            left.push(("◉", "Models", key(KeyCode::Char('p'), ctrl)));
             let lane = app.focused().is_some_and(|t| t.meta.lane.is_some());
             if app.split.is_some() {
                 left.push(("×", "Close panel", key(KeyCode::Char('\\'), ctrl)));
@@ -2249,52 +2245,80 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
 
         }
     }
-    let base = Style::new().bg(pal.wall).fg(pal.ink);
-    buf.set_style(r, Style::new().bg(pal.ground));
-    let mut x = r.x + 1;
-    let mut y = r.y + u16::from(r.height > 1);
-    let mut edge = r.right();
-    // Anchor overflow to the top-right so resizing never hides the action menu.
-    if matches!(app.view, View::Chat) && !app.threads.is_empty() && !app.launcher {
-        let label = " More ▾ ";
-        edge -= label.width() as u16;
-        buf.set_string(edge, y, label, base.fg(pal.beacon));
-        hits.push((Rect::new(edge, y, label.width() as u16, 1), key(KeyCode::Char('k'), ctrl)));
+    // One row on the composer's wall colour, so composer and toolbar read as one
+    // block: who you are talking to on the left, actions, then send on the right.
+    let base = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_style(r, base);
+    let y = r.y;
+    let mut x = r.x + 2;
+    let chat = matches!(app.view, View::Chat) && !app.launcher && !app.threads.is_empty();
+    let focused = app.focused().filter(|_| chat);
+    // Right end first, so it never gets pushed off.
+    let mut tail: Vec<(String, Style, Hit)> = Vec::new();
+    if let Some(t) = focused.filter(|t| t.meta.lane.is_none()) {
+        let i = app.focus;
+        let typed = !app.input.trim().is_empty();
+        if matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex)
+            && !t.meta.bili && !t.busy && t.meta.drive.is_none() && !app.comparisons.contains_key(&t.meta.id) && r.width >= 110 {
+            tail.push((" compare ".into(), base, Hit::Compare));
+        }
+        tail.push((" + image ".into(), base, Hit::Type("/image ".into())));
+        if t.busy && !typed {
+            tail.push((" ■ stop ".into(), base.fg(pal.ink).add_modifier(Modifier::BOLD), Hit::Stop(i)));
+        } else {
+            let lbl = if t.busy { " queue ⏎ " } else { " send ⏎ " };
+            let st = if typed { Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { base };
+            tail.push((lbl.into(), st, Hit::Send(i)));
+        }
     }
+    if chat {
+        tail.push((" ⋯ ".into(), base.fg(pal.ink), key(KeyCode::Char('k'), ctrl)));
+    }
+    let tail_w: u16 = tail.iter().map(|t| t.0.width() as u16).sum();
+    let mut edge = r.right().saturating_sub(tail_w + 1);
+    let mut tx = edge;
+    for (lbl, st, hit) in tail {
+        let w = lbl.width() as u16;
+        buf.set_string(tx, y, &lbl, st);
+        hits.push((Rect::new(tx, y, w, 1), hit));
+        tx += w;
+    }
+    // Who: agent · model ▾ opens the picker.
+    if let Some(t) = focused {
+        let mut who = t.meta.kind.name().to_string();
+        if let Some(m) = &t.meta.model {
+            who.push_str(" · ");
+            who.push_str(m);
+        }
+        if let Some(e) = &t.meta.effort {
+            who.push_str(" · ");
+            who.push_str(e);
+        }
+        let room = (edge.saturating_sub(x) as usize / 3).max(12);
+        let who = format!("{} ▾", fit(&who, room.saturating_sub(2)));
+        let w = who.width() as u16;
+        buf.set_string(x, y, &who, base.fg(pal.hue(&t.meta.kind)));
+        hits.push((Rect::new(x, y, w, 1), key(KeyCode::Char('p'), ctrl)));
+        x += w + 1;
+        buf.set_string(x, y, "│", base.fg(pal.haze));
+        x += 2;
+    }
+    edge = edge.saturating_sub(1);
+    // Actions: full labels if they fit, icons alone if not.
+    let full: u16 = left.iter().map(|(_, l, _)| l.width() as u16 + 4).sum();
+    let short = x + full > edge;
     for (icon, label, hit) in left {
-        let text = format!(" {icon} {label} ");
-        let width = text.width() as u16;
-        if x + width > edge {
-            y += 1;
-            if y >= r.bottom() { break; }
-            x = r.x + 1;
-            edge = r.right();
+        let text = if short { format!(" {icon} ") } else { format!(" {icon} {label} ") };
+        let w = text.width() as u16;
+        if x + w > edge {
+            break;
         }
-        if x + width > edge { continue; }
-        let primary = label == "Models";
-        let color = if primary { pal.beacon } else { pal.haze };
-        let style = if primary { base.bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { base };
-        let tall = y == r.y+1 && r.height >= 3;
-        let button = if tall { Rect::new(x,r.y,width,3) } else { Rect::new(x,y,width,1) };
-        buf.set_style(button, if primary { base.bg(mix(pal.wall,pal.beacon,0.15)) } else { base });
-        if tall { buf.set_string(x,r.y,"▁".repeat(width as usize),base.fg(color)); }
-        buf.set_string(x, y, &text, style);
-        buf.set_string(x + 1, y, icon, if primary { style } else { style.fg(pal.beacon) });
-        hits.push((button, hit));
-        x += width + 1;
+        buf.set_string(x, y, &text, base.fg(pal.ink));
+        buf.set_string(x + 1, y, icon, base.fg(pal.beacon));
+        hits.push((Rect::new(x, y, w, 1), hit));
+        x += w;
     }
-    for (label, hit) in right {
-        let width = label.width() as u16;
-        if x + width > edge && y + 1 < r.bottom() {
-            x = r.x + 1;
-            y += 1;
-            edge = r.right();
-        }
-        if y < r.bottom() && x + width <= edge {
-            buf.set_string(edge - width, y, label, base.fg(pal.dim));
-            hits.push((Rect::new(edge - width, y, width, 1), hit));
-        }
-    }
+    let _ = right;
     hits
 }
 

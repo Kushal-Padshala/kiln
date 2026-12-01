@@ -92,6 +92,8 @@ pub struct ThreadMeta {
     /// API-equivalent dollars and tokens this room has used.
     pub spend: f64,
     pub tokens: u64,
+    /// Part of `spend` paid to agents this room used before its last provider switch.
+    pub prior: f64,
     /// Lanes hang off a room: a side chat (`lane: None`) or a subagent the
     /// agent spawned (`lane: Some(key)`, read-only, never has a process).
     pub parent: Option<ThreadId>,
@@ -1592,6 +1594,7 @@ impl App {
                     bili: false,
                     effort: None,
                     spend: 0.0,
+                prior: 0.0,
                     tokens: 0,
                     parent: Some(id),
                     lane: Some(key),
@@ -1726,7 +1729,13 @@ impl App {
         self.ensure_running(i);
         let bucket = self.bucket();
         let t = &mut self.threads[i];
-        if t.meta.title.starts_with("new ") {
+        // "hello" is a poor name: while the title is a short greeting and the room
+        // is young, a longer message renames it.
+        let users = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
+        let weak = t.meta.title.split_whitespace().count() < 4 && users < 3;
+        if t.meta.title.starts_with("new ")
+            || (weak && text.split_whitespace().count() > t.meta.title.split_whitespace().count() && !text.trim_start().starts_with('/'))
+        {
             t.meta.title = provider::one_line(&text, 40);
         }
         t.failed = false;
@@ -1801,6 +1810,7 @@ impl App {
             bili,
             effort,
             spend: 0.0,
+                prior: 0.0,
             tokens: 0,
             parent: None,
             lane: None,
@@ -2010,6 +2020,7 @@ impl App {
                 bili,
                 effort,
                 spend: 0.0,
+                prior: 0.0,
                 tokens: 0,
                 parent: Some(parent),
                 lane: None,
@@ -2153,6 +2164,7 @@ impl App {
             bili: false,
             effort: None,
             spend: 0.0,
+                prior: 0.0,
             tokens: 0,
             parent: None,
             lane: None,
@@ -2235,7 +2247,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. })).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_))).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -3086,6 +3098,7 @@ impl App {
             t.meta.kind = kind;
             t.meta.model = model;
             t.meta.effort = effort;
+            t.meta.prior = t.meta.spend;
             t.ctx = None;
             t.models.clear();
             t.handoff = Some(context);
