@@ -24,6 +24,18 @@ pub const STEP_MS: u64 = 125;
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
 pub enum Hit {
+    WelcomeReplay,
+    WelcomeMotion,
+    ConnectPage(usize),
+    Connect(usize),
+    ConnectBack,
+    ConnectRefresh,
+    ConnectLogin,
+    ConnectStart,
+    ConnectDocs,
+    ResizePane { x: u16, width: u16 },
+    Compare,
+    CancelCompare,
     /// Act as if this key was pressed.
     Key(KeyEvent),
     /// Put this text in the composer (a command that needs an argument).
@@ -150,8 +162,11 @@ impl Trail {
 }
 
 pub struct Thread {
+    generation: u64,
+    handoff: Option<String>,
     pub meta: ThreadMeta,
     pub blocks: Vec<Block>,
+    pub turns: usize,
     /// Blocks are read from the store the first time the thread is shown.
     pub loaded: bool,
     /// Lowest block index changed since the last save (`usize::MAX`: clean).
@@ -255,7 +270,9 @@ impl Thread {
     fn new(meta: ThreadMeta, blocks: Vec<Block>, loaded: bool) -> Thread {
         let n = blocks.len();
         Thread {
+            generation: 0, handoff: None,
             meta,
+            turns: blocks.iter().filter(|b| matches!(b, Block::User(_))).count(),
             blocks,
             loaded,
             dirty_from: usize::MAX,
@@ -305,6 +322,7 @@ impl Thread {
     /// Install blocks read from the store.
     pub fn set_blocks(&mut self, blocks: Vec<Block>) {
         let n = blocks.len();
+        self.turns = blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
         self.blocks = blocks;
         self.vers = vec![0; n];
         self.cache = vec![None; n];
@@ -321,6 +339,7 @@ impl Thread {
             }
         }
         self.dirty_from = self.dirty_from.min(self.blocks.len());
+        self.turns += usize::from(matches!(b, Block::User(_)));
         self.blocks.push(b);
         self.vers.push(0);
         self.cache.push(None);
@@ -466,7 +485,17 @@ pub enum View {
     Todo { all: bool, sel: usize, scroll: usize },
 }
 
+pub struct Comparison {
+    pub stage: usize,
+    serial: u64,
+    worker: tokio::task::AbortHandle,
+    project: String,
+    revision: i64,
+}
+
 pub struct App {
+    pub comparisons: HashMap<ThreadId, Comparison>,
+    comparison_serial: u64,
     idle_after: Option<Duration>,
     pub pal: Pal,
     pub threads: Vec<Thread>,
@@ -493,7 +522,8 @@ pub struct App {
     /// Desktop notifications for the main loop to write to the terminal.
     pub notify: Vec<String>,
     /// Goal checks in flight, so stop or pause can kill them.
-    checks: std::collections::HashMap<ThreadId, tokio::task::AbortHandle>,
+    checks: std::collections::HashMap<ThreadId, (u64, tokio::task::AbortHandle)>,
+    check_serial: u64,
     next_id: ThreadId,
     agents: HashMap<String, Vec<String>>,
     history: Vec<String>,
@@ -501,6 +531,16 @@ pub struct App {
     last_step: u64,
     pub body_h: u16,
     pub installed: Vec<(String, bool)>,
+    pub welcome: bool,
+    pub connection: Option<usize>,
+    pub connection_cursor: usize,
+    pub connection_action: usize,
+    pub auth: HashMap<String, crate::connect::Status>,
+    pub login_request: Option<String>,
+    pending_connection: Option<String>,
+    auth_serial: u64,
+    pub welcome_at: Instant,
+    pub intro_motion: bool,
     /// Images waiting to go with the next message.
     pub attach: Vec<String>,
     /// The side panel's thread (a lane, or another room), shown right of `left`.
@@ -526,11 +566,16 @@ pub struct App {
     pub menu_rows: Vec<(Rect, usize)>,
     /// Everything else clickable in the last frame. Later entries sit on top.
     pub hits: Vec<(Rect, Hit)>,
+    pub pointer: Option<(u16, u16)>,
+    pub split_percent: u16,
+    resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
     /// Last glide step, so easing runs on real time, not tick count.
     glide_at: Option<Instant>,
     /// Last model list each agent reported, kept on disk so the picker opens instantly.
+    discovering: std::collections::HashSet<String>,
+    pub hover_since: Instant,
     catalog: HashMap<String, Vec<ModelInfo>>,
     /// Starred models, as "agent/model".
     stars: Vec<String>,
@@ -559,12 +604,20 @@ impl App {
         let mut installed: Vec<(String, bool)> =
             Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
         installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
+        let agents = load_agents();
+        let mut custom: Vec<_> = agents.iter()
+            .filter(|(name, _)| !installed.iter().any(|(n, _)| n == *name))
+            .map(|(name, cmd)| (name.clone(), cmd.first().is_some_and(|bin| provider::which(bin))))
+            .collect();
+        custom.sort_by(|a, b| a.0.cmp(&b.0));
+        installed.extend(custom);
         let idle_after = match std::env::var("KILN_IDLE_MIN").ok().and_then(|v| v.parse::<f64>().ok()) {
             Some(m) if m <= 0.0 => None,
             Some(m) => Some(Duration::from_secs_f64(m * 60.0)),
             None => Some(Duration::from_secs(600)),
         };
         let mut app = App {
+            comparisons: HashMap::new(), comparison_serial: 0,
             idle_after,
             pal,
             threads,
@@ -582,12 +635,15 @@ impl App {
             deferred: false,
             flash: None,
             next_id,
-            agents: load_agents(),
+            agents,
             history: Vec::new(),
             hist: None,
             last_step: 0,
             body_h: 20,
             installed,
+            welcome: next_id == 1, connection: None, connection_cursor: 0, connection_action: 0,
+            auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
+            intro_motion: read_json("intro-motion.json").unwrap_or(true) && !std::env::var("KILN_MOTION").is_ok_and(|v| v == "off"),
             attach: Vec::new(),
             split: None,
             left: None,
@@ -601,8 +657,12 @@ impl App {
             menu_rows: Vec::new(),
             new_open: false,
             hits: Vec::new(),
+            pointer: None,
+            split_percent: 50, resizing: None,
             drag: None,
             glide_at: None,
+            discovering: Default::default(),
+            hover_since: Instant::now(),
             catalog: read_json("models.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
@@ -611,7 +671,9 @@ impl App {
             ringing: Vec::new(),
             notify: Vec::new(),
             checks: std::collections::HashMap::new(),
+            check_serial: 0,
         };
+        app.refresh_connections();
         app.ensure_loaded(app.focus);
         app.reload_todos();
         // Reminders that came due while kiln was closed: say so once, keep them lit.
@@ -626,6 +688,29 @@ impl App {
             app.reload_todos();
         }
         app
+    }
+
+    pub fn refresh_connections(&mut self) {
+        self.auth_serial += 1;
+        let serial = self.auth_serial;
+        for (name, installed) in &mut self.installed {
+            if let Some(cmd) = self.agents.get(name).and_then(|c| c.first()) {
+                *installed = provider::which(cmd);
+            } else if let Some((_, bin, _)) = provider::PRESETS.iter().find(|(n,_,_)| n == name) {
+                *installed = provider::which(bin);
+            } else { *installed = provider::which(name); }
+            self.auth.insert(name.clone(), crate::connect::Status::Checking);
+            let (name, ready, out) = (name.clone(), *installed, self.out.clone());
+            tokio::spawn(async move {
+                let status = crate::connect::probe(&name, ready).await;
+                let _ = out.send(Msg::Connection(serial, name, status));
+            });
+        }
+        self.dirty = true;
+    }
+
+    pub fn connection_status(&self, name: &str) -> crate::connect::Status {
+        self.auth.get(name).cloned().unwrap_or(crate::connect::Status::Checking)
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -646,10 +731,15 @@ impl App {
         self.threads.iter().position(|t| t.meta.id == id)
     }
 
+    pub fn entrance_moving(&self) -> bool {
+        self.welcome && self.intro_motion && self.welcome_at.elapsed() < Duration::from_millis(crate::entrance::DURATION_MS)
+    }
+
     /// Anything changing on screen with time? Only then does the main loop tick.
     pub fn animating(&self) -> bool {
         let b = self.bucket();
-        self.flash.is_some()
+        self.entrance_moving()
+            || self.flash.is_some()
             || self.motion()
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
             // Running-process clocks tick only while the Details panel shows them.
@@ -658,10 +748,12 @@ impl App {
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
     pub fn motion(&self) -> bool {
-        self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+        self.entrance_moving() || (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
     }
 
     pub fn on_tick(&mut self) {
+        self.dirty |= self.entrance_moving()
+            || (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200));
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
         // when a frame comes late under load. Snaps when under a line away.
         let now = Instant::now();
@@ -713,6 +805,76 @@ impl App {
         let p = crate::todo::project_of(dir);
         self.proj.insert(dir.to_path_buf(), p.clone());
         p
+    }
+
+    fn compare_draft(&mut self) {
+        let i = self.focus;
+        let Some(t) = self.threads.get(i) else { return };
+        if !matches!(t.meta.kind, Kind::Claude | Kind::Codex) || t.meta.lane.is_some() || t.meta.bili {
+            return self.say("Compare needs a direct Claude or Codex room");
+        }
+        if t.busy || t.meta.drive.is_some() || self.comparisons.contains_key(&t.meta.id) {
+            return self.say("Finish the active run before comparing a draft");
+        }
+        if self.input.trim().is_empty() || !self.attach.is_empty() || self.input.starts_with('/') {
+            return self.say("Write the task in the composer, then click Compare · 6 calls");
+        }
+        let (id, dir, model, effort) = (t.meta.id, t.meta.cwd.clone(), t.meta.model.clone(), t.meta.effort.clone());
+        let kind = t.meta.kind.clone();
+        let project = format!("{}:{}", kind.name(), self.project_for(&dir));
+        let (previous, lesson, revision) = match self.store.as_ref().map(|s| s.recipe(&project)).transpose() {
+            Ok(value) => value.flatten().unwrap_or_else(|| ("Complete the supplied task accurately.".into(), String::new(), 0)),
+            Err(e) => return self.say(format!("Cannot read project instructions: {e}")),
+        };
+        self.comparison_serial += 1;
+        let serial = self.comparison_serial;
+        let objective = std::mem::take(&mut self.input);
+        self.cursor = 0;
+        self.ensure_loaded(i);
+        self.threads[i].push(Block::User(objective.clone()));
+        self.threads[i].push(Block::Notice(format!("Comparing instructions · {} · {} · project recipe v{revision}", kind.name(), model.as_deref().unwrap_or("provider default"))));
+        self.threads[i].push(Block::Assistant(format!("**Baseline instructions**\n\n{previous}")));
+        self.save(i);
+        let run = crate::harness::Run { id, serial, dir, kind, lesson, model, effort, objective, recipe: previous, out: self.out.clone() };
+        let worker = tokio::spawn(run.execute()).abort_handle();
+        self.comparisons.insert(id, Comparison { stage: 0, serial, worker, project, revision });
+    }
+
+    fn cancel_comparison(&mut self, i: usize) {
+        if let Some(run) = self.comparisons.remove(&self.threads[i].meta.id) {
+            run.worker.abort();
+            self.threads[i].push(Block::Notice("Comparison stopped · completed observations kept".into()));
+            self.save(i);
+        }
+    }
+
+    fn experiment_update(&mut self, id: ThreadId, serial: u64, event: crate::harness::Update) {
+        use crate::harness::{STAGES, Update};
+        let Some(i) = self.idx(id) else { return };
+        let Some(run) = self.comparisons.get_mut(&id).filter(|r| r.serial == serial) else { return };
+        match event {
+            Update::Source(label) => self.threads[i].push(Block::Notice(label)),
+            Update::Started(stage) => run.stage = stage,
+            Update::Evidence { stage, answer, cost } => {
+                self.threads[i].meta.spend += cost;
+                self.threads[i].push(Block::Assistant(format!("**{}**\n\n{answer}", STAGES[stage])));
+            }
+            Update::Finished(result) => {
+                let run = self.comparisons.remove(&id).unwrap();
+                let note = match result {
+                    Ok(Some((next, lesson))) => match self.store.as_ref().map(|s| s.adopt_recipe(&run.project, run.revision, &next, &lesson)) {
+                        Some(Ok(true)) => "Replay selected · instructions saved for this project’s next comparison".into(),
+                        Some(Ok(false)) => "Another run updated the project instructions · kept the newer version".into(),
+                        Some(Err(e)) => format!("Could not save project instructions: {e}"),
+                        None => "Replay selected · ephemeral room".into(),
+                    },
+                    Ok(None) => "Kept baseline instructions after reflection".into(),
+                    Err(e) => format!("Comparison incomplete · {e}"),
+                };
+                self.threads[i].push(Block::Notice(note));
+            }
+        }
+        self.save(i);
     }
 
     /// The project the todo view and `/todo` act on: the focused room's, else kiln's folder.
@@ -866,6 +1028,8 @@ impl App {
 
     /// `/loop …` or `/goal …` on the focused room; no arguments shows what is running.
     fn start_drive(&mut self, rest: &str, is_loop: bool) {
+        let Some(t) = self.focused() else { return self.say("Start a room first") };
+        if self.comparisons.contains_key(&t.meta.id) { return self.say("Finish the comparison first"); }
         let i = self.root_of(self.focus);
         let now = crate::todo::now();
         match rest.trim() {
@@ -895,6 +1059,7 @@ impl App {
             };
             t.meta.title = provider::one_line(&what, 40);
         }
+        if let Some((_, h)) = self.checks.remove(&t.meta.id) { h.abort(); }
         t.meta.drive = Some(d);
         self.save(i);
         self.set_focus(i);
@@ -907,10 +1072,11 @@ impl App {
 
     /// Pause, resume or stop the focused room's loop or goal.
     fn drive_cmd(&mut self, what: &str) {
+        if self.threads.is_empty() { return self.say("Start a room first"); }
         let i = self.root_of(self.focus);
         // A check still running belongs to the old state: kill it (its child dies with the task).
         if !matches!(what.trim(), "resume") {
-            if let Some(h) = self.checks.remove(&self.threads[i].meta.id) {
+            if let Some((_, h)) = self.checks.remove(&self.threads[i].meta.id) {
                 h.abort();
             }
         }
@@ -918,6 +1084,7 @@ impl App {
         match what.trim() {
             "pause" => d.set_paused(true),
             "resume" => {
+                if !d.paused() { return; }
                 d.set_paused(false);
                 if let crate::drive::Drive::Loop { every: Some(e), next, .. } = d {
                     *next = crate::todo::now() + *e as i64;
@@ -979,6 +1146,10 @@ impl App {
             self.save(i);
             return;
         }
+        if matches!(d, Drive::Goal { turns: 0, .. } | Drive::Loop { runs: 0, .. }) {
+            self.drive_step(i);
+            return;
+        }
         match d {
             Drive::Loop { every: None, .. } => self.drive_step(i),
             Drive::Loop { runs, max, .. } => {
@@ -992,15 +1163,17 @@ impl App {
             Drive::Goal { check: Some(cmd), status, .. } => {
                 *status = "checking".into();
                 let (id, dir, cmd, out) = (t.meta.id, t.meta.cwd.clone(), cmd.clone(), self.out.clone());
+                self.check_serial += 1;
+                let serial = self.check_serial;
                 let h = tokio::spawn(async move {
                     let (ok, tail) = crate::drive::run_check(dir, cmd).await;
-                    let _ = out.send(Msg::Check(id, ok, tail));
+                    let _ = out.send(Msg::Check(id, serial, ok, tail));
                 });
-                self.checks.insert(id, h.abort_handle());
+                if let Some((_, old)) = self.checks.insert(id, (serial, h.abort_handle())) { old.abort(); }
                 self.dirty = true;
             }
             Drive::Goal { check: None, turns, budget, status, .. } => {
-                let reply = t.blocks.iter().rev().find_map(|b| match b {
+                let reply = t.blocks.iter().rev().take_while(|b| !matches!(b, Block::User(_))).find_map(|b| match b {
                     Block::Assistant(s) => Some(s.as_str()),
                     _ => None,
                 });
@@ -1141,8 +1314,13 @@ impl App {
         t.set_blocks(blocks);
     }
 
+    pub fn save_sessions(&mut self) {
+        for i in 0..self.threads.len() { self.save(i); }
+    }
+
     pub fn save_all(&mut self) {
         for i in 0..self.threads.len() {
+            self.cancel_comparison(i);
             self.save(i);
         }
     }
@@ -1152,6 +1330,33 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
+            Msg::Connection(serial, name, status) => {
+                if serial == self.auth_serial {
+                    let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
+                    if selected {
+                        self.connection_action = match status {
+                            crate::connect::Status::Missing => 3,
+                            crate::connect::Status::SignedOut => 1,
+                            _ => 0,
+                        };
+                    }
+                    let launch = selected && self.pending_connection.as_deref() == Some(name.as_str()) && status.can_reuse();
+                    if self.pending_connection.as_deref() == Some(name.as_str()) { self.pending_connection = None; }
+                    self.auth.insert(name, status);
+                    if launch { self.click(Hit::ConnectStart, 0, 0); }
+                }
+            }
+            Msg::Experiment(id, serial, event) => self.experiment_update(id, serial, event),
+            Msg::Routed(id, generation, ev) => {
+                if self.idx(id).is_some_and(|i| self.threads[i].generation == generation) { self.on_agent(id, ev); }
+            }
+            Msg::Catalog(agent, models) => {
+                self.discovering.remove(&agent);
+                if !models.is_empty() {
+                    self.catalog.insert(agent, models);
+                    write_json("models.json", &self.catalog);
+                }
+            }
             Msg::Agent(id, ev) => self.on_agent(id, ev),
             Msg::Usage(rows, off) => {
                 if let View::Usage { rows: r, .. } = &mut self.view {
@@ -1190,7 +1395,8 @@ impl App {
                     self.refresh_live(id);
                 }
             }
-            Msg::Check(id, ok, out) => {
+            Msg::Check(id, serial, ok, out) => {
+                if !self.checks.get(&id).is_some_and(|(current, _)| *current == serial) { return; }
                 self.checks.remove(&id);
                 if let Some(i) = self.idx(id) {
                     self.goal_checked(i, ok, out);
@@ -1481,6 +1687,13 @@ impl App {
         if t.tx.is_some() {
             return;
         }
+        let mut instructions = t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default();
+        if t.meta.session.is_none() {
+            if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
+                instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
+                instructions.push_str(&context);
+            }
+        }
         let spec = Spec {
             kind: t.meta.kind.clone(),
             cwd: t.meta.cwd.clone(),
@@ -1490,7 +1703,7 @@ impl App {
             resume: t.meta.session.as_deref().map(|s| s.strip_prefix("fork:").unwrap_or(s).to_string()),
             effort: t.meta.effort.clone(),
             fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
-            instructions: t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()),
+            instructions: (!instructions.is_empty()).then_some(instructions),
         };
         t.starting = true;
         t.asleep = false;
@@ -1498,7 +1711,15 @@ impl App {
             t.since = Instant::now();
         }
         crate::perf::mark("spawn", t.meta.id);
-        t.tx = Some(provider::spawn(t.meta.id, spec, self.out.clone()));
+        t.generation += 1;
+        let (id, generation, out) = (t.meta.id, t.generation, self.out.clone());
+        let (relay, mut events) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(provider::spawn(id, spec, relay));
+        tokio::spawn(async move {
+            while let Some(Msg::Agent(_, event)) = events.recv().await {
+                if out.send(Msg::Routed(id, generation, event)).is_err() { break; }
+            }
+        });
     }
 
     fn send_prompt(&mut self, i: usize, text: String, images: Vec<String>) {
@@ -2004,6 +2225,19 @@ impl App {
 
     // ----------------------------------------------------------------- input
 
+    /// Follow the same stacking order as a click. Only single-line controls
+    /// take the underline, keeping the transcript steady under the pointer.
+    pub fn hovered_control(&self) -> Option<Rect> {
+        let (x, y) = self.pointer?;
+        let inside = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
+        if let Some((r, _)) = self.menu_rows.iter().find(|(r, _)| inside(r)) {
+            return Some(*r);
+        }
+        if self.menu.is_some() { return None; }
+        let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. })).then_some(*r)
+    }
+
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
@@ -2021,9 +2255,34 @@ impl App {
                 }
             }
             Event::Mouse(m) => {
+                if self.welcome && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                    let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
+                    self.on_key(KeyEvent::new(code, KeyModifiers::NONE)); self.dirty = true; return;
+                }
+                if m.kind == MouseEventKind::Moved {
+                    let old = self.hovered_control();
+                    self.pointer = Some((m.column, m.row));
+                    if self.menu.as_ref().is_some_and(|menu| menu.kind == MenuKind::Model) {
+                        if let Some((_, row)) = self.menu_rows.iter().find(|(r,k)| *k < menu::TAB && r.contains(ratatui::layout::Position::new(m.column,m.row))) {
+                            let row = *row;
+                            if self.menu.as_ref().is_some_and(|m| m.sel != row) {
+                                self.menu.as_mut().unwrap().sel = row;
+                                self.fix_effort();
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                    if old != self.hovered_control() { self.hover_since = Instant::now(); self.dirty = true; }
+                    return;
+                }
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
                 let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
                 match (m.kind, on_menu) {
+                    (MouseEventKind::Drag(MouseButton::Left), Some(k)) if k >= menu::EFFORT => {
+                        self.menu_click(k);
+                        self.dirty = true;
+                        return;
+                    }
                     (MouseEventKind::Down(MouseButton::Left), Some(k)) => {
                         self.menu_click(k);
                         self.dirty = true;
@@ -2062,12 +2321,18 @@ impl App {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some((x,width)) = self.resizing {
+                            self.split_percent = ((m.column.saturating_sub(x) as u32 * 100 / width.max(1) as u32) as u16).clamp(30,70);
+                            self.dirty = true;
+                            return;
+                        }
                         let Some((room, y, h, max)) = self.drag else { return };
                         self.bar_to(room, y, h, max, m.row);
                         return;
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         self.drag = None;
+                        self.resizing = None;
                         return;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -2116,6 +2381,32 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        if self.welcome && k.code == KeyCode::Char('/') && !ctrl && !alt {
+            self.welcome = false;
+            self.plain_key(k);
+            return;
+        }
+        if self.welcome {
+            match k.code {
+                KeyCode::Char('c') if ctrl => self.quit = true,
+                KeyCode::Esc => self.click(Hit::ConnectBack, 0, 0),
+                KeyCode::Up | KeyCode::BackTab => {
+                    if self.connection.is_some() { self.connection_action = (self.connection_action + 3) % 4; }
+                    else { self.connection_cursor = (self.connection_cursor + self.installed.len().saturating_sub(1)) % self.installed.len().max(1); }
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if self.connection.is_some() { self.connection_action = (self.connection_action + 1) % 4; }
+                    else { self.connection_cursor = (self.connection_cursor + 1) % self.installed.len().max(1); }
+                }
+                KeyCode::Enter => {
+                    let hit = if self.connection.is_none() { Hit::Connect(self.connection_cursor) }
+                        else { match self.connection_action { 0 => Hit::ConnectStart, 1 => Hit::ConnectLogin, 2 => Hit::ConnectRefresh, _ => Hit::ConnectDocs } };
+                    self.click(hit, 0, 0);
+                }
+                _ => {}
+            }
+            return;
+        }
 
         if !(ctrl && k.code == KeyCode::Char('c')) {
             self.quit_armed = None;
@@ -2291,28 +2582,41 @@ impl App {
         }
     }
 
+    fn discover_models(&mut self) {
+        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        for agent in self.ready_agents() {
+            if !self.discovering.insert(agent.clone()) { continue; }
+            let Some(kind) = self.parse_kind(&agent) else { continue };
+            let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or(self.cwd.clone());
+            let out = self.out.clone();
+            let limit = limit.clone();
+            tokio::spawn(async move {
+                let _permit = limit.acquire().await;
+                let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None };
+                let sender = provider::spawn(0, spec, events);
+                let models = tokio::time::timeout(Duration::from_secs(15), async {
+                    while let Some(Msg::Agent(_, event)) = rx.recv().await {
+                        match event {
+                            AgentEvent::Models(models) => return models,
+                            AgentEvent::Exited(_) => break,
+                            _ => {}
+                        }
+                    }
+                    Vec::new()
+                }).await.unwrap_or_default();
+                drop(sender);
+                let _ = out.send(Msg::Catalog(agent, models));
+            });
+        }
+    }
+
     fn open_menu(&mut self, kind: MenuKind) {
         let mut m = Menu::new(kind);
         if kind == MenuKind::Model {
-            let agents = self.ready_agents();
-            let cur = self.focused().map(|t| (t.meta.kind.name().to_string(), t.meta.model.clone(), t.meta.effort.clone()));
-            if let Some((agent, model, effort)) = cur {
-                if let Some(p) = agents.iter().position(|a| *a == agent) {
-                    m.tab = p + 1;
-                }
-                m.effort = effort;
-                let models = self.catalog.get(&agent).cloned().unwrap_or_default();
-                if let Some(model) = model {
-                    if let Some(p) = models.iter().position(|x| x.id == model) {
-                        m.sel = p;
-                    }
-                }
-            } else if !agents.is_empty() {
-                m.tab = 1;
-            }
-            if m.tab == 0 && self.stars.is_empty() && !agents.is_empty() {
-                m.tab = 1;
-            }
+            self.discover_models();
+            m.tab = 0;
+            m.effort = self.focused().and_then(|t| t.meta.effort.clone());
         }
         self.menu = Some(m);
         self.fix_effort();
@@ -2359,7 +2663,7 @@ impl App {
 
     fn model_data(&self, m: &Menu) -> MenuData {
         let agents = self.ready_agents();
-        let mut tabs = vec![("★".to_string(), self.pal.beacon)];
+        let mut tabs = vec![("All".to_string(), self.pal.beacon)];
         tabs.extend(agents.iter().map(|a| (a.clone(), self.agent_hue(a))));
         let focus = self.focused();
         let cur_agent = focus.map(|t| t.meta.kind.name().to_string());
@@ -2380,22 +2684,30 @@ impl App {
             it
         };
         let (items, agent) = if m.tab == 0 {
-            let items = self.stars.iter().filter_map(|s| {
-                let (a, id) = s.split_once('/')?;
-                let x = self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == id)).cloned()
-                    .unwrap_or_else(|| ModelInfo::bare(id));
-                Some(row(a, &x, true))
+            let items = agents.iter().flat_map(|agent| {
+                match self.catalog.get(agent).filter(|models| !models.is_empty()) {
+                    Some(models) => models.iter().map(|model| row(agent, model, true)).collect(),
+                    None => vec![Item::new(format!("{agent} · provider default"),
+                        if self.discovering.contains(agent) { "loading models…" } else { "provider has not supplied a model list" },
+                        Act::Model(agent.clone(), String::new())).dot(self.agent_hue(agent))],
+                }
             }).collect();
             (items, None)
         } else {
             let agent = agents.get(m.tab - 1).cloned().unwrap_or_default();
             let mut items: Vec<Item> = self.catalog.get(&agent).into_iter().flatten().map(|x| row(&agent, x, false)).collect();
             if items.is_empty() {
-                items.push(Item::new("default model", "the list appears after this agent's first start", Act::Model(agent.clone(), String::new())));
+                items.push(Item::new("default model", "provider default · loading available models", Act::Model(agent.clone(), String::new())));
             }
             (items, Some(agent))
         };
-        let items = menu::filter(items, &m.query);
+        let mut items = menu::filter(items, &m.query);
+        if items.is_empty() && !m.query.trim().is_empty() {
+            if let Some(agent) = &agent {
+                items.push(Item::new(format!("Use model ID {}", m.query.trim()), "provider validates this ID",
+                    Act::Model(agent.clone(), m.query.trim().into())));
+            }
+        }
         let sel_agent = match items.get(m.sel).map(|i| &i.act) {
             Some(Act::Model(a, _)) => Some(a.clone()),
             _ => agent.clone(),
@@ -2416,7 +2728,7 @@ impl App {
         }
         let same = sel_agent.is_some() && sel_agent == cur_agent;
         let enter = match &sel_agent {
-            Some(a) if !same || focus.is_none() => format!("new {a} room"),
+            Some(a) if !same || focus.is_none() => format!("switch to {a}"),
             _ => "use".to_string(),
         };
         let mut keys = vec![("↵".to_string(), enter), ("⇥".to_string(), "agent".to_string())];
@@ -2427,7 +2739,7 @@ impl App {
         keys.push(("esc".into(), "close".into()));
         let placeholder = match &agent {
             Some(a) => format!("Search {a} models…"),
-            None => if self.stars.is_empty() { "no stars yet — ^s on any model".into() } else { "Search starred models…".into() },
+            None => "Search all providers and models…".into(),
         };
         MenuData { items, tabs, placeholder, info, efforts, keys }
     }
@@ -2446,6 +2758,14 @@ impl App {
         for a in self.ready_agents() {
             let c = self.agent_hue(&a);
             items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
+        }
+        if let Some(t) = self.focused().filter(|t| matches!(t.meta.kind, Kind::Claude | Kind::Codex) && !t.meta.bili && t.meta.lane.is_none()) {
+            let (label, command) = if self.comparisons.contains_key(&t.meta.id) {
+                ("Stop comparison", "stop")
+            } else {
+                ("Compare draft · 6 calls", "compare")
+            };
+            items.push(Item::new(label, "compare execution instructions on one task", Act::Run(command.into())));
         }
         let acts: [(&str, &str, &str, Act); 19] = [
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
@@ -2680,6 +3000,7 @@ impl App {
 
     /// Click on a menu row: select it, and run it.
     fn menu_click(&mut self, k: usize) {
+        if k == menu::CLOSE { self.menu = None; return; }
         if k >= crate::menu::EFFORT {
             // A reasoning level: pick it, keep the picker open.
             let e = self.menu.as_ref().and_then(|m| self.menu_data(m).efforts.get(k - crate::menu::EFFORT).cloned());
@@ -2726,17 +3047,64 @@ impl App {
     fn use_model(&mut self, agent: &str, id: &str, effort: Option<String>) {
         let model = (!id.is_empty()).then(|| id.to_string());
         let same = self.focused().is_some_and(|t| t.meta.kind.name() == agent);
+        if self.focused().is_some_and(|t| t.busy || !t.approvals.is_empty() || t.meta.lane.is_some() || self.comparisons.contains_key(&t.meta.id)) {
+            self.say("Stop the active run before switching models");
+            return;
+        }
         if !same {
-            let Some(kind) = self.parse_kind(agent) else {
-                self.say(format!("{agent} isn't available"));
+            let Some(kind) = self.parse_kind(agent) else { return };
+            if self.threads.is_empty() {
+                self.new_thread_with(kind, model, effort, false, false, None);
                 return;
+            }
+            let i = self.focus;
+            self.ensure_loaded(i);
+            let t = &self.threads[i];
+            let full = crate::import::markdown(&t.meta.title, t.meta.kind.name(), &t.blocks);
+            let context = if full.len() <= 24_000 {
+                full
+            } else {
+                let recent = transcript(t, 12_000);
+                let directory = crate::store::data_dir().join("handoffs");
+                let path = directory.join(format!("{}-{}.md", t.meta.id, crate::todo::now()));
+                if let Err(error) = std::fs::create_dir_all(&directory).and_then(|_| std::fs::write(&path, full)) {
+                    return self.say(format!("Could not save the conversation: {error}"));
+                }
+                format!("Read the full earlier conversation at {}. Recent messages follow.\n{recent}", path.display())
             };
-            self.new_thread_with(kind, model, effort, false, false, None);
+            if let Some(store) = &self.store {
+                if let Err(e) = store.save_handoff(t.meta.id, &context) {
+                    return self.say(format!("Could not preserve conversation: {e}"));
+                }
+            }
+            let t = &mut self.threads[i];
+            let old = t.meta.kind.name().to_string();
+            t.generation += 1;
+            t.tx = None;
+            t.starting = false;
+            t.meta.session = None;
+            t.meta.kind = kind;
+            t.meta.model = model;
+            t.meta.effort = effort;
+            t.ctx = None;
+            t.models.clear();
+            t.handoff = Some(context);
+            if let Some(d) = &mut t.meta.drive { d.set_paused(true); }
+            if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
+            t.push(Block::Notice(format!("Switched from {old} to {agent} · conversation carried forward")));
+            self.save(i);
             return;
         }
         let i = self.focus;
         let t = &mut self.threads[i];
         let mut notes = Vec::new();
+        if model.is_none() && t.meta.model.is_some() {
+            t.meta.model = None;
+            t.generation += 1;
+            t.tx = None;
+            t.starting = false;
+            notes.push("Provider default applies to the next message".into());
+        }
         if let Some(m) = &model {
             if t.meta.model.as_ref() != Some(m) {
                 t.meta.model = Some(m.clone());
@@ -2797,6 +3165,9 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
+        if self.focused().is_some_and(|t| self.comparisons.contains_key(&t.meta.id)) {
+            return self.cancel_comparison(self.focus);
+        }
         if let Some(t) = self.threads.get_mut(self.focus) {
             if t.busy {
                 if let Some(tx) = &t.tx {
@@ -2837,6 +3208,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if !self.input.starts_with('/') && self.focused().is_some_and(|t| self.comparisons.contains_key(&t.meta.id)) {
+            return self.say("Comparison running · stop it to send a new message");
+        }
         let text = self.input.trim().to_string();
         if text.is_empty() && self.attach.is_empty() {
             if self.threads.is_empty() {
@@ -2869,7 +3243,7 @@ impl App {
             return;
         }
         let images = std::mem::take(&mut self.attach);
-        if let Some(h) = self.checks.remove(&self.threads[i].meta.id) {
+        if let Some((_, h)) = self.checks.remove(&self.threads[i].meta.id) {
             h.abort();
         }
         if let Some(d) = self.threads[i].meta.drive.as_mut().filter(|d| !d.paused()) {
@@ -2920,6 +3294,54 @@ impl App {
     /// mouse capture stops plain terminal selection.
     fn click(&mut self, h: Hit, col: u16, row: u16) {
         match h {
+            Hit::WelcomeReplay => { if self.intro_motion { self.welcome_at = Instant::now(); } }
+            Hit::WelcomeMotion => {
+                self.intro_motion = !self.intro_motion;
+                write_json("intro-motion.json", &self.intro_motion);
+                self.welcome_at = Instant::now();
+            }
+            Hit::ConnectPage(i) => { self.connection_cursor = i.min(self.installed.len().saturating_sub(1)); }
+            Hit::Connect(i) => {
+                if i < self.installed.len() {
+                    self.connection = Some(i); self.connection_cursor = i;
+                    let status = self.connection_status(&self.installed[i].0);
+                    self.pending_connection = (status == crate::connect::Status::Checking).then(|| self.installed[i].0.clone());
+                    if status.can_reuse() { self.click(Hit::ConnectStart, 0, 0); return; }
+                    self.connection_action = match status {
+                        crate::connect::Status::Missing => 3,
+                        crate::connect::Status::SignedOut => 1,
+                        _ => 0,
+                    };
+                }
+            }
+            Hit::ConnectBack => {
+                self.pending_connection = None;
+                if self.connection.take().is_none() && !self.threads.is_empty() { self.welcome = false; }
+            }
+            Hit::ConnectRefresh => self.refresh_connections(),
+            Hit::ConnectLogin => {
+                if let Some((name,true)) = self.connection.and_then(|i| self.installed.get(i)) {
+                    if crate::connect::login(name).is_some() { self.login_request = Some(name.clone()); }
+                }
+            }
+            Hit::ConnectStart => {
+                if let Some((name,true)) = self.connection.and_then(|i| self.installed.get(i)).cloned() {
+                    if !self.connection_status(&name).can_reuse() { return; }
+                    self.pending_connection = None;
+                    self.welcome = false; self.new_open = false;
+                    self.slash(&format!("new {name}"));
+                }
+            }
+            Hit::ConnectDocs => {
+                if let Some(url) = self.connection.and_then(|i| self.installed.get(i)).and_then(|(name,_)| crate::connect::docs(name)) {
+                    #[cfg(target_os = "macos")]
+                    let opener = "open";
+                    #[cfg(not(target_os = "macos"))]
+                    let opener = "xdg-open";
+                    tokio::spawn(async move { let _ = tokio::process::Command::new(opener).arg(url).status().await; });
+                }
+            }
+            Hit::ResizePane { x, width } => self.resizing = Some((x,width)),
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
                 // Only a running turn can be stopped; never fall through to ctrl-c's
@@ -2950,7 +3372,12 @@ impl App {
                 }
                 self.slash(&c)
             }
-            Hit::NewMenu => self.new_open = !self.new_open,
+            Hit::Compare => self.compare_draft(),
+            Hit::CancelCompare => self.cancel_comparison(self.focus),
+            Hit::NewMenu => {
+                self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
+                self.welcome_at = Instant::now(); self.refresh_connections();
+            },
             Hit::StopProc(i, key) => {
                 if let Some(tx) = self.threads.get(i).and_then(|t| t.tx.as_ref()) {
                     let _ = tx.send(Cmd::StopProc(key));
@@ -3185,6 +3612,7 @@ impl App {
                 None => self.add_todo(&rest),
             },
             "remind" => self.remind(&rest),
+            "compare" => self.compare_draft(),
             "loop" => self.start_drive(&rest, true),
             "goal" => self.start_drive(&rest, false),
             "drive" => self.drive_cmd(&rest),
@@ -3232,7 +3660,9 @@ impl App {
                 if self.threads.is_empty() {
                     return;
                 }
+                self.cancel_comparison(self.focus);
                 let t = self.threads.remove(self.focus);
+                if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
                 if let Some(s) = self.store.as_mut() {
                     let _ = s.delete(t.meta.id);
                 }
@@ -3243,6 +3673,9 @@ impl App {
                 }
                 self.unstash(self.focus);
                 self.view = View::Chat;
+                if self.threads.is_empty() {
+                    self.welcome = true; self.connection = None; self.welcome_at = Instant::now();
+                }
             }
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),

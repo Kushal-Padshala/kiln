@@ -195,9 +195,11 @@ fn surface(pal: &Pal) -> (Color, Color) {
 /// Click targets beyond the list rows: picker tab `TAB + i`, reasoning level `EFFORT + i`.
 pub const TAB: usize = 1 << 20;
 pub const EFFORT: usize = 1 << 21;
+pub const CLOSE: usize = 1 << 22;
 
 pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Data, pal: &Pal) -> Vec<(Rect, usize)> {
-    let model = m.kind == Kind::Model;
+    if m.kind == Kind::Model { return draw_models(buf, bounds, m, v, pal); }
+    let model = false;
     let search = m.kind != Kind::Slash;
     let extras = v.info.len() as u16 + u16::from(!v.efforts.is_empty()) * 2;
     let chrome = 2 + u16::from(model) * 2 + u16::from(search) * 2 + extras + u16::from(extras > 0) + 1;
@@ -377,6 +379,92 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
         buf.set_line(inner.x, r.bottom() - 2, &Line::from(spans), inner.width);
     }
     rows
+}
+
+/// Full model browser with a provider rail and a discrete reasoning slider.
+fn draw_models(buf: &mut Buffer, bounds: Rect, m: &mut Menu, v: &Data, pal: &Pal) -> Vec<(Rect, usize)> {
+    let mut hits = Vec::new();
+    if bounds.width < 28 || bounds.height < 10 { return hits; }
+    let w = bounds.width.saturating_sub(4).min(106);
+    let h = bounds.height.saturating_sub(2).min(28);
+    let r = Rect::new(bounds.x + (bounds.width-w)/2, bounds.y + (bounds.height-h)/2, w, h);
+    let base = Style::new().bg(pal.wall).fg(pal.ink);
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() { buf[(x,y)].reset(); }
+    }
+    buf.set_style(r, base);
+
+    buf.set_string(r.right()-9,r.y+1,"× Close",base.fg(pal.dim));
+    hits.push((Rect::new(r.right()-9,r.y+1,8,1),CLOSE));
+    let query = if m.query.is_empty() { "Search every model…".to_string() } else { m.query.clone() };
+
+    let rail = if w >= 60 { 19 } else { 0 };
+    let list_x = r.x + rail + 2;
+    let list_w = w - rail - 4;
+    let top = r.y+5;
+    let controls = h >= 16;
+    let count = h.saturating_sub(if controls {12} else {8}).max(1) as usize;
+    if rail > 0 {
+        buf.set_style(Rect::new(r.x, r.y, rail, h),base.bg(pal.ground));
+        buf.set_string(r.x+2,r.y+1,"PROVIDERS",base.bg(pal.ground).fg(pal.beacon).add_modifier(Modifier::BOLD));
+        let first = m.tab.saturating_sub(count-1);
+        for (k,(name,color)) in v.tabs.iter().enumerate().skip(first).take(count) {
+            let y = top + (k-first) as u16;
+            let st = if k==m.tab { base.bg(*color).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { base.bg(pal.ground).fg(pal.dim) };
+            buf.set_style(Rect::new(r.x+1,y,17,1),st);
+            buf.set_string(r.x+2,y,fit(&format!("{} {name}",if k==m.tab {"▸"}else{" "}),16),st);
+            hits.push((Rect::new(r.x+1,y,17,1),TAB+k));
+        }
+    }
+    buf.set_string(list_x,r.y+1,if rail > 0 { "MODELS" } else { "CHOOSE MODEL" },base.fg(pal.ink).add_modifier(Modifier::BOLD));
+    buf.set_string(list_x,r.y+3,fit(&format!("⌕  {query}"),list_w as usize),base.fg(pal.beacon));
+    let n=v.items.len();
+    m.sel=m.sel.min(n.saturating_sub(1));
+    if m.sel<m.top {m.top=m.sel;}
+    if m.sel>=m.top+count {m.top=m.sel+1-count;}
+    m.top=m.top.min(n.saturating_sub(count));
+    for (k,item) in v.items.iter().enumerate().skip(m.top).take(count) {
+        let y=top+(k-m.top) as u16;
+        let accent=item.dot.unwrap_or(pal.beacon);
+        let st=if k==m.sel {base.bg(mix(pal.wall,accent,0.22)).add_modifier(Modifier::BOLD)}else{base};
+        let rect=Rect::new(list_x,y,list_w,1);
+        buf.set_style(rect,st);
+        buf.set_string(list_x,y,if k==m.sel { "▌" } else { " " },st.fg(accent));
+        let label=fit(&item.label,list_w.saturating_sub(14) as usize);
+        buf.set_string(list_x+1,y,label,st);
+        buf.set_string(rect.right()-12,y,fit(&item.hint,12),st.fg(pal.dim));
+        hits.push((rect,k));
+    }
+    let footer=r.bottom()-6;
+    if !controls {
+        // Compact terminals devote the available rows to model selection.
+    } else if v.efforts.is_empty() {
+        buf.set_string(list_x,footer,fit("No reasoning levels reported",list_w as usize),base.fg(pal.dim));
+    } else {
+        let selected=m.effort.as_ref().and_then(|e|v.efforts.iter().position(|x|x==e)).unwrap_or(0);
+        buf.set_string(list_x,footer,fit(&format!("REASONING   {}",v.efforts[selected]),list_w as usize),base.fg(pal.ink).add_modifier(Modifier::BOLD));
+        let steps=v.efforts.len();
+        let span=list_w.min((steps*14) as u16);
+        for (k,effort) in v.efforts.iter().enumerate() {
+            let start=(k as u16*span)/steps as u16;
+            let end=((k+1) as u16*span)/steps as u16;
+            let width=end-start;
+            let on=k==selected;
+            let st=if on {base.bg(pal.signal).fg(pal.on_light).add_modifier(Modifier::BOLD)}else{base.bg(pal.ground).fg(pal.dim)};
+            let rect=Rect::new(list_x+start,footer+1,width.saturating_sub(1).max(1),3);
+            buf.set_style(rect,st);
+            let meter="▰".repeat((k+1).min(rect.width.saturating_sub(2) as usize));
+            buf.set_string(rect.x+1,rect.y,meter,st.fg(if on {pal.on_light}else{pal.beacon}));
+            let label=fit(effort,rect.width.saturating_sub(2) as usize);
+            buf.set_string(rect.x+1,rect.y+1,label,st);
+            if on {
+                buf.set_string(rect.x+rect.width/2,rect.y+2,"▴",st);
+            }
+            hits.push((Rect::new(rect.x,rect.y,width,3),EFFORT+k));
+        }
+    }
+    buf.set_string(r.x+2,r.bottom()-1,fit(&format!("{} models   ↑↓ browse   Enter choose   Esc close",n),w as usize-4),base.fg(pal.dim));
+    hits
 }
 
 fn fit(s: &str, w: usize) -> String {

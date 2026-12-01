@@ -86,7 +86,33 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN drive TEXT", []);
             db.execute_batch("PRAGMA user_version = 3")?;
         }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
         Ok(Store { db })
+    }
+
+    pub fn handoff(&self, id: u64) -> Option<String> {
+        self.db.query_row("SELECT context FROM handoffs WHERE thread=?1", [id as i64], |r| r.get(0)).ok()
+    }
+    pub fn save_handoff(&self, id: u64, context: &str) -> anyhow::Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO handoffs VALUES (?1,?2)", params![id as i64, context])?;
+        Ok(())
+    }
+
+    pub fn recipe(&self, project: &str) -> anyhow::Result<Option<(String, String, i64)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.db.query_row("SELECT instructions,lesson,revision FROM recipes WHERE project=?1", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+    }
+
+    pub fn adopt_recipe(&self, project: &str, revision: i64, next: &str, lesson: &str) -> anyhow::Result<bool> {
+        let changed = if revision == 0 {
+            self.db.execute("INSERT OR IGNORE INTO recipes(project,instructions,lesson,revision) VALUES (?1,?2,?3,1)",
+                params![project, next, lesson])?
+        } else {
+            self.db.execute("UPDATE recipes SET instructions=?2,lesson=?3,revision=revision+1 WHERE project=?1 AND revision=?4",
+                params![project, next, lesson, revision])?
+        };
+        Ok(changed == 1)
     }
 
     /// Write the thread row, and blocks from index `from` on (`None`: row only).
@@ -229,6 +255,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipe_updates_require_the_observed_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("recipes.db")).unwrap();
+        assert!(store.adopt_recipe("alpha", 0, "A", "one").unwrap());
+        assert!(!store.adopt_recipe("alpha", 0, "B", "stale").unwrap());
+        assert!(store.adopt_recipe("alpha", 1, "A", "two").unwrap());
+        assert!(!store.adopt_recipe("alpha", 1, "B", "old evidence").unwrap());
+        assert_eq!(store.recipe("alpha").unwrap(), Some(("A".into(), "two".into(), 2)));
+        assert_eq!(store.recipe("beta").unwrap(), None);
+    }
 
     #[test]
     fn roundtrip() {

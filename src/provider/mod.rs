@@ -1,6 +1,6 @@
 //! Agent providers. Each one drives a CLI the user is already signed in to,
-//! so every subscription (Claude, ChatGPT/Codex, Antigravity, OpenCode, any ACP
-//! agent) works without API keys.
+//! reusing its authentication. Subscription eligibility and billing depend on
+//! that provider; an installed executable alone does not establish a login.
 
 mod acp;
 mod claude;

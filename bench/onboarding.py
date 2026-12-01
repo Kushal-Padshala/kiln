@@ -1,0 +1,74 @@
+# Isolated terminal regression for provider setup. Uses stub CLIs, never real credentials.
+import os,shlex,shutil,subprocess as sp,tempfile,time
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]
+tmux=shutil.which('tmux')
+if not tmux: raise SystemExit('Install tmux to run this terminal test.')
+exe=os.environ.get('KILN_TEST_EXE',str(root/'target/release/kiln'))
+with tempfile.TemporaryDirectory() as tmp:
+ d=Path(tmp);bin=d/'bin';bin.mkdir();(bin/'python3').symlink_to('/usr/bin/python3')
+ (bin/'claude').write_text('''#!/usr/bin/python3
+import sys,json,pathlib,time
+with open(pathlib.Path(__file__).parent/'calls','a') as log: log.write(' '.join(sys.argv[1:])+'\\n')
+p=pathlib.Path(__file__).parent/'logged'
+if sys.argv[1:3]==['auth','status']:
+ if (p.parent/'delay').exists(): time.sleep(2)
+ print(json.dumps({'loggedIn':p.exists(),'authMethod':'claude.ai'}));sys.exit(0)
+if sys.argv[1:3]==['auth','login']:
+ input('TEST LOGIN - press enter to finish: ')
+ if (p.parent/'fail').exists(): sys.exit(1)
+ p.touch();sys.exit(0)
+sys.exit(1)
+''');(bin/'claude').chmod(0o755)
+ server='onboard-'+str(os.getpid())
+ def tm(*a):return sp.check_output([tmux,'-L',server,*a],text=True)
+ def screen():time.sleep(.2);return tm('capture-pane','-pt','k')
+ def keys(s):tm('send-keys','-t','k','-l',s)
+ def click(s):
+  for y,l in enumerate(screen().splitlines(),1):
+   if s in l:
+    x=l.index(s)+2;keys(f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m');time.sleep(.2);return
+  raise AssertionError((s,screen()))
+ def capture(name):
+  preview=Path(os.environ.get('KILN_QA_PREVIEW_DIR',tmp));preview.mkdir(parents=True,exist_ok=True)
+  (preview/(name+'.ansi')).write_text(tm('capture-pane','-ept','k'))
+ cmd=shlex.join(['env','PATH='+str(bin),'KILN_DATA='+tmp,'KILN_COLOR=truecolor','NO_COLOR=',exe,tmp])
+ tm('new-session','-d','-s','k','-x','150','-y','40',cmd)
+ tm('set-window-option','-t','k','remain-on-exit','on')
+ try:
+  time.sleep(1.1);assert 'Sign in to connect' in screen();capture('welcome')
+  click('claude');assert 'CONNECT CLAUDE' in screen();capture('connect')
+  (bin/'fail').touch()
+  click('Sign in →');assert 'TEST LOGIN' in screen(),screen()
+  tm('send-keys','-t','k','Enter');time.sleep(.7)
+  assert 'Sign-in did not complete' in screen(),screen()
+  (bin/'fail').unlink()
+  click('Sign in →');assert 'TEST LOGIN' in screen(),screen()
+  tm('send-keys','-t','k','Enter');time.sleep(.7)
+  assert 'Subscription connected' in screen(),screen();capture('connected')
+  click('All agents');click('codex');assert 'Install CLI' in screen();capture('missing')
+  for w,h in [(80,24),(40,16),(30,16),(150,40)]:
+   tm('resize-window','-t','k','-x',str(w),'-y',str(h))
+   assert 'Check connection' in screen(),screen()
+   if w==80:capture('compact-connect')
+  click('All agents');click('claude')
+  assert 'CONNECT CLAUDE' not in screen(),screen()
+  assert (bin/'calls').read_text().count('auth login --claudeai') == 2
+  assert 'Models' in screen(),screen()
+  keys('show me');assert 'show me' in screen(),screen()
+  click('New conversation');assert "WHO'S COMING" in screen();click('Back to conversation')
+  assert 'show me' in screen();capture('ready')
+  tm('send-keys','-t','k','C-u');keys('/close');tm('send-keys','-t','k','Enter')
+  assert "WHO'S COMING" in screen(),screen()
+  keys('/new claude');tm('send-keys','-t','k','Enter')
+  assert 'Models' in screen(),screen()
+  (bin/'delay').touch()
+  click('New conversation');click('claude');click('All agents')
+  time.sleep(2.2)
+  assert "WHO'S COMING" in screen(),screen()
+  click('Back to conversation');click('New conversation');click('claude')
+  time.sleep(2.2)
+  assert 'Models' in screen() and 'CONNECT CLAUDE' not in screen(),screen()
+  assert (bin/'calls').read_text().count('auth login --claudeai') == 2
+  print('PASS pending detection starts automatically, back cancels pending launch, one-click reuse without another login, last-room close, optional slash startup, missing CLI, signed out, failed login and retry, native login terminal takeover and return, refreshed subscription status, responsive layout 30/40/80/150 columns, start, return with draft')
+ finally:sp.run([tmux,'-L',server,'kill-server'],capture_output=True)

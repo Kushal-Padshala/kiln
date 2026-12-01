@@ -1,10 +1,6 @@
-//! Colours of a Cairo housing-block courtyard seen from the roof.
-//!
-//! Night (default): limewashed walls gone almost black, and each room's state
-//! is how much light its window throws — dark when idle, a low glow when it
-//! has news, steady tungsten while it works, a hot blinking white when it needs
-//! you, an ember when it failed. Day: noon on the same walls, where an open
-//! window reads as a dark hole, so the levels invert but keep their order.
+//! Charcoal, fired clay, and amber connect the entrance to the working UI.
+//! Provider colors identify agents; approval, error, and completion colors
+//! keep their meanings across both light and dark surfaces.
 
 use ratatui::style::Color;
 
@@ -55,19 +51,19 @@ pub const fn rgb(c: u32) -> Color {
 impl Pal {
     pub fn night() -> Pal {
         Pal {
-            ground: rgb(0x0C0A08),
-            ink: rgb(0xECE3D2),
-            dim: rgb(0x92876F),
-            haze: rgb(0x3A3229),
-            wall: rgb(0x1C1813),
-            code_bg: rgb(0x15120E),
-            code_fg: rgb(0xE9B872),
-            signal: rgb(0xFFF0C2),
-            beacon: rgb(0xE8A23A),
-            glow: rgb(0x5A4424),
-            ember: rgb(0xB8432A),
+            ground: rgb(0x141315),
+            ink: rgb(0xF1E8DE),
+            dim: rgb(0xB4A69B),
+            haze: rgb(0x50463F),
+            wall: rgb(0x282322),
+            code_bg: rgb(0x1C1A1B),
+            code_fg: rgb(0xE8C392),
+            signal: rgb(0xFFB471),
+            beacon: rgb(0xE9A477),
+            glow: rgb(0x76AA9C),
+            ember: rgb(0xEC876F),
             ok: rgb(0x86B46E),
-            on_light: rgb(0x120E09),
+            on_light: rgb(0x291B14),
             hues: [rgb(0xE08A55), rgb(0x52AFC2), rgb(0xA996E8), rgb(0x86B46E), rgb(0xD4AE52)],
             syn: Syn {
                 kw: rgb(0xE08A55),

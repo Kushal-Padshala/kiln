@@ -6,8 +6,10 @@ A courtyard for your coding agents, in the terminal. Rust + ratatui.
 from the roof at night: every thread is a room, and you can tell what each
 agent is doing by how much light its window throws.
 
-kiln drives the agent CLIs you are already signed in to, so it works with
-your existing subscriptions — no API keys, no token resale:
+Kiln drives each provider's own CLI and reuses its login. Eligible Claude and
+ChatGPT subscriptions work through Claude Code and Codex respectively.
+Other agents use their own authentication and billing; installing a CLI does
+not prove subscription access.
 
 | agent    | how kiln talks to it                                     | login it uses           |
 |----------|----------------------------------------------------------|-------------------------|
@@ -20,28 +22,42 @@ your existing subscriptions — no API keys, no token resale:
 
 ## The screen
 
-**The court** (left, at 120+ columns). The rooms sit low at the bottom, two
-to a row. A window's light is its state:
+The entrance shows a clay brick sliding into a pixel kiln and warming in its
+chamber. The 1.8-second sequence settles completely; the provider roster stays
+clickable throughout. **Replay firing** plays it again. **Intro off** saves your
+motion preference, and `KILN_MOTION=off` disables it from launch.
 
-| window              | means                                   |
-|---------------------|-----------------------------------------|
-| dark                | idle                                    |
-| low glow            | finished a turn you haven't read        |
-| steady tungsten     | working — brighter the busier it is     |
-| hot white, blinking | needs you (an approval is waiting)      |
-| ember               | failed                                  |
+Existing CLI connections are detected automatically. Click a provider's **Start**
+row to open a conversation immediately, even while the entrance is moving.
+The controls below the conversation open a side chat, fork the room, or show
+its changes and todos. Click **Details** to inspect subagents and running processes. **More**
+opens the searchable action menu on smaller screens as well.
 
-Above the rooms, the answer to the question you opened kiln for is set in
-big stacked type: `CODEX NEEDS YOU`, `AGY IS DIGGING`, `3 ROOMS DIGGING`,
-`CLAUDE IS DONE`, `ALL QUIET`. Narrower terminals fold the rooms into a
-one-row strip of lit windows.
+The left sidebar groups rooms by **Needs you**, **Working**, **Done** and
+**Rooms**. Click a room to switch to it. Narrow terminals use a one-row
+room switcher so the conversation keeps its width.
 
-**The transcript** is dug in strata: every turn is a numbered layer
-(`── 03 ──`). Code blocks and diffs are syntax-highlighted. A header band
+**The transcript** labels your messages and keeps short conversations near the top. Code blocks and diffs are syntax-highlighted. A header band
 shows agent, model, branch, context fill and usage.
 
 Light and dark are carried by brightness, not hue, so states stay readable
 in 256-colour terminals (Terminal.app) as well as truecolor.
+
+## Models and provider switching
+
+Click **Models** in the bottom controls, or press Ctrl-P. The picker opens
+with every model currently reported by the installed providers. It refreshes
+their lists in the background, with at most two discovery sessions at once.
+The left column filters by provider. Search matches model names across providers.
+A provider that has not supplied a list shows its default. Within a provider,
+an unmatched search offers the typed model ID for that provider to validate.
+
+Hover over a model to inspect its supported reasoning levels. Click or drag
+the reasoning slider, then click the model to apply it. Switching providers
+keeps the room and its visible history. The next message starts a session with
+the new provider and carries the earlier transcript as context. Long histories
+use a saved transcript file plus recent messages. Provider switching pauses
+the room's loop or goal. Stop an active turn before switching.
 
 ## Getting started
 
@@ -50,20 +66,33 @@ cargo install --path .        # puts `kiln` in ~/.cargo/bin
 cd your-project && kiln
 ```
 
-Type anything and press enter: kiln starts your first installed agent and
-sends it. Everything else is one of three menus, so there is nothing to
-memorise:
+Kiln checks existing Claude and Codex logins and OpenCode's saved connections
+when it opens. Click **Start** beside an installed provider to use its existing
+setup immediately. No connection page or repeated sign-in is required. Clicking
+while detection is running waits for the result and then starts automatically;
+backing out cancels that pending launch.
 
-- **`/`** — commands autocomplete as you type, arguments too (`/new ` lists
-  your agents, `/model ` lists models, `/bili ` offers on/off). ↑↓ choose,
-  tab completes, enter runs.
-- **ctrl-p** — the model picker. One tab per agent plus ★ starred; type to
-  search, ←→ sets the reasoning level, ctrl-s stars a model, enter uses it.
-  Picking a model on another agent's tab opens a new room with it (a
-  conversation can't change provider). Model lists come live from each agent
-  and are cached, so the picker opens instantly.
-- **ctrl-k** — everything: jump to a room by name, start a room on any agent,
-  change model, split, diff, commit, push, PR, rename, close, theme.
+Setup appears only for a missing CLI or a confirmed signed-out provider. **Installation guide** opens the provider's setup docs.
+After installation, restart Kiln if your shell PATH changed.
+
+If the CLI reports that you are signed out, **Sign in** runs its own login flow. Claude runs
+`claude auth login --claudeai`; Codex runs `codex login`. The terminal temporarily
+shows that CLI while you complete its browser login, then returns to Kiln and
+checks the connection again. Credentials stay with the provider. API-key
+billing is separate from subscription access. An expired login or organization
+restriction can still prevent a subsequent request.
+
+**New conversation** reopens the provider roster, including for people who
+already have rooms. **Check connection again** refreshes installed/login state.
+OpenCode's saved credential/environment counts indicate an existing setup,
+not that every credential is still valid. Other ACP agents launch using their
+normal CLI configuration; Kiln does not mislabel their authentication as verified.
+Browser-only sessions are not imported as CLI credentials.
+
+Once a conversation is open, type and send. Click **Models** to search all
+reported models and change provider within the same room. **Side chat**,
+**Changes**, **Todos**, and **Details** are clickable. Slash commands and the
+Ctrl-K command palette remain available as optional shortcuts.
 
 ## Keys
 
@@ -180,6 +209,38 @@ a system-prompt addition, codex as developer instructions; agy and opencode get 
 Codex only spawns subagents when its `multi_agent` feature is enabled, which
 it isn't by default. Subagents use more of your plan's usage.
 
+## Compare a task
+
+In a direct Claude or Codex room, write a task in the composer and click
+**Compare · 6 calls**. Enter still sends an ordinary message. For Codex, try
+“Trace how this repository handles a cancelled turn and cite the relevant
+functions.” For Claude, include the text you want it to work on in the draft.
+
+Kiln first records a baseline, asks for revised instructions, and runs the
+original task again with those instructions. A composer compares the outputs,
+writes a combined instruction set, and a fresh session replays it. A final
+model call compares the replay with the baseline. Every stage's answer is
+saved in the transcript. **Stop comparison** cancels the current stage.
+
+A Codex comparison uses a temporary checkout of the room's committed HEAD
+with the CLI's read-only sandbox. A Claude comparison starts in an empty
+directory with tools disabled. Each stage uses the room's configured model
+and effort, or its provider default. The experiment runs up to six sequential
+CLI sessions, with a three-minute timeout per session. Model usage depends
+on the work each session performs.
+
+When the reflector selects the replay, Kiln saves the composed instructions
+and reflection for the next comparison in the same project and provider.
+The verdict is model judgment. Concurrent comparisons can only update the
+recipe version they started from. An interrupted comparison keeps completed
+observations. Wide terminals show each stage in the **Run sheet**, alongside
+the room's subagents, processes, and review controls.
+
+This workflow implements prompt refinement inspired by the sequential recursion
+in [Harness²](https://github.com/google-research/harness2/tree/6868817518876de8fd170c6a8354daca273b6191/harness2/core).
+Kiln's ordinary coding turns, goal checks, and provider tool permissions are
+separate from its comparison recipes.
+
 ## Clicking
 
 Nearly everything you can do with a key you can do with the mouse: rooms, lane tabs,
@@ -283,3 +344,8 @@ fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`;
 Known: the frame that ends a long reply re-renders it whole (17–40 ms once
 for a 50 KB answer).
 
+
+The entrance can be checked without provider accounts with
+`python3 bench/entrance.py`; `python3 bench/onboarding.py` covers connection
+reuse, native login handoff, and cancellation. Both use isolated data and fake
+providers. Set `KILN_QA_PREVIEW_DIR` to export terminal captures.

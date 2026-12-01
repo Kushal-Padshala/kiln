@@ -1,15 +1,6 @@
-//! Drawing. kiln is a housing-block courtyard seen from the roof at night.
-//!
-//! Every thread is a room, and a room's state is how much light its window
-//! throws: dark when idle, a low glow when it has news for you, steady
-//! tungsten while it digs (brighter the more it is doing), a hot blinking
-//! white when it needs you, an ember when it failed. The one question you open
-//! kiln to answer — who needs me? — is printed in big stacked words above the
-//! rooms. The transcript is dug in strata: each turn is a layer, numbered.
-//!
-//! ≥120 columns: the court (statement + rooms, low and off to the left) beside
-//! the transcript. Narrower: the rooms collapse into a one-row strip of lit
-//! windows and the transcript gets everything else.
+//! Terminal drawing: a clay kiln entrance, a room for each agent, and visible
+//! controls for the work. The left column keeps attention and live state in
+//! view; narrow windows give the conversation the available width.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -46,6 +37,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
 
     app.menu_rows.clear();
+    if app.welcome {
+        if area.height < 16 {
+            put(f.buffer_mut(), area, "Enlarge to 30 × 16 for setup", Style::new().fg(pal.ink));
+            return;
+        }
+        draw_welcome(f.buffer_mut(), area, app, &pal);
+        if let Some(button) = app.hovered_control() {
+            let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
+            for y in button.top()..button.bottom() {
+                for x in button.left()..button.right() {
+                    if let Some(cell) = f.buffer_mut().cell_mut((x,y)) {
+                        cell.set_bg(mix(cell.bg,pal.ink,progress*0.12));
+                        cell.modifier.insert(Modifier::BOLD);
+                    }
+                }
+            }
+        }
+        if !crate::theme::truecolor() { downsample(f.buffer_mut(), area); }
+        return;
+    }
     let wide = area.width >= WIDE;
     // Two columns need room for two readable transcripts.
     let two = area.width >= PANEL_MIN && !app.threads.is_empty();
@@ -53,7 +64,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let side_view = two && !matches!(app.view, View::Chat);
     let mut main = area;
     if wide && ((panel.is_none() && !side_view) || area.width >= 160) {
-        let cw = (area.width / 5).clamp(SIDE_W, 44);
+        let cw = (area.width / 5).clamp(SIDE_W, 34);
         let side = Rect::new(area.x, area.y, cw, area.height);
         draw_side(f.buffer_mut(), side, app, &pal);
         main = Rect::new(area.x + cw, area.y, area.width - cw, area.height);
@@ -61,17 +72,40 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     }
-    let hint = Rect::new(main.x, main.bottom() - 1, main.width, 1);
-    let work = Rect::new(main.x, main.y, main.width, main.height - 1);
+    let toolbar_rows = if main.height >= 14 { 3 } else { 1 };
+    let hint = Rect::new(main.x, main.bottom()-toolbar_rows, main.width, toolbar_rows);
+    let attention = app.threads.iter().enumerate().find(|(i,t)| *i != app.focus && t.needs_you());
+    let notice = app.flash.as_ref().map(|(s,_)| (s.clone(), None))
+        .or_else(|| attention.map(|(i,t)| (format!("{} needs you →", t.meta.title), Some(i))));
+    let notice_rows = u16::from(notice.is_some() && main.height >= 12);
+    if let Some((label, room)) = notice.filter(|_| notice_rows > 0) {
+        let line = Rect::new(main.x, main.y, main.width, 1);
+        f.buffer_mut().set_string(line.x + 1, line.y, fit(&label, line.width as usize - 2), Style::new().fg(pal.signal));
+        if let Some(i) = room { app.hits.push((line, Hit::Focus(i))); }
+    }
+    let mut work = Rect::new(main.x, main.y + notice_rows, main.width, main.height - toolbar_rows - notice_rows);
 
+    // A dedicated run sheet makes live state visible alongside the conversation.
+    // A user-opened split always has priority over this summary.
+    if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
+        && !app.launcher && panel.is_none() && app.focused().is_some() {
+        let width = (work.width / 4).clamp(26, 34);
+        let rail = Rect::new(work.right() - width, work.y, width, work.height);
+        work.width -= width;
+        draw_run_sheet(f.buffer_mut(), rail, app, &pal);
+    }
     let mut cursor = None;
     if panel.is_some() || side_view {
         // The room on the left, the panel on the right; sides never swap.
-        let lw = work.width / 2;
+        let lw = ((work.width as u32 * app.split_percent as u32)/100) as u16;
         let a = Rect::new(work.x, work.y, lw, work.height);
         let b = Rect::new(work.x + lw + 1, work.y, work.width - lw - 1, work.height);
         for y in work.top()..work.bottom() {
             f.buffer_mut().set_string(work.x + lw, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
+        }
+        app.hits.push((Rect::new(work.x+lw,work.y,1,work.height), Hit::ResizePane { x: work.x, width: work.width }));
+        if work.height > 4 {
+            f.buffer_mut().set_string(work.x+lw,work.y+work.height/2,"↔",Style::new().fg(pal.beacon));
         }
         let left = panel.map(|p| p.0).unwrap_or(app.focus);
         let lbody = if panel.is_some() { Body::Room(left, Tabs::Chip) } else { Body::Room(left, Tabs::Lanes) };
@@ -91,7 +125,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let body = match app.view {
             View::Usage { .. } => Body::Usage,
             View::Todo { .. } => Body::Todo,
-            _ if app.threads.is_empty() => Body::Empty(wide),
+            _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
             View::Diff { .. } => Body::Diff,
         };
@@ -102,6 +136,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let buf = f.buffer_mut();
         let hh = draw_hint(buf, hint, app, &pal);
         app.hits.extend(hh);
+    }
+    if let Some(mut menu) = app.menu.take() {
+        let data = app.menu_data(&menu);
+        app.menu_rows = crate::menu::draw(f.buffer_mut(), area, area.bottom(), &mut menu, &data, &pal);
+        app.menu = Some(menu);
+    }
+    if let Some(button) = app.hovered_control() {
+        let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
+        if app.menu.is_some() {
+            f.buffer_mut().set_style(button, Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+        } else {
+            f.buffer_mut().set_style(button, Style::new().fg(pal.ink).bg(mix(pal.wall,pal.beacon,progress*0.24)).add_modifier(Modifier::BOLD));
+        }
     }
     if let Some(c) = cursor {
         f.set_cursor_position(c);
@@ -192,7 +239,7 @@ fn shelf(app: &App, i: usize) -> usize {
     let lanes = app.lanes(t.meta.id);
     if t.needs_you() || lanes.iter().any(|&j| app.threads[j].needs_you()) {
         0
-    } else if t.busy || t.starting || lanes.iter().any(|&j| app.threads[j].busy) {
+    } else if t.busy || t.starting || app.comparisons.contains_key(&t.meta.id) || lanes.iter().any(|&j| app.threads[j].busy) {
         1
     } else if t.unread || t.failed {
         2
@@ -213,14 +260,40 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let w = r.width - 1;
     let x = r.x + 1;
     let inner = w.saturating_sub(2) as usize;
-    let mut y = r.y;
-    // Wordmark, place, and the New button.
-    buf.set_string(x, y, " kiln ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
-    let new_lbl = if app.new_open { " × " } else { " + New " };
-    let nx = r.x + w - new_lbl.width() as u16 - 1;
-    buf.set_string(nx, y, new_lbl, Style::new().fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
-    app.hits.push((Rect::new(nx, y, new_lbl.width() as u16, 1), Hit::NewMenu));
-    y += 1;
+    let mut y = r.y + 1;
+    // The live agent state owns the masthead; the room list keeps its place.
+    if r.height >= 36 && app.focused().is_some() {
+        let t = app.focused().unwrap();
+        let (verb, hue) = if t.needs_you() { ("WAITING",pal.signal) }
+            else if t.failed { ("PAUSED",pal.ember) }
+            else if t.busy || t.starting { ("DIGGING",pal.hue(&t.meta.kind)) }
+            else { ("READY",pal.hue(&t.meta.kind)) };
+        let name = t.meta.kind.name().to_uppercase();
+        for word in [name.as_str(), "IS", verb] {
+            if big_w(word,1) <= inner {
+                big(buf,x,y,word,1,base.fg(hue));
+            } else { put(buf,Rect::new(x,y,inner as u16,1),word,base.fg(hue)); }
+            y+=4;
+        }
+        let moving = t.busy || t.starting;
+        for dx in 0..inner as u16 {
+            let active = moving && (dx as u64+app.step())%9<3;
+            buf.set_string(x+dx,y,if active {"━"}else{"─"},base.fg(if active {hue}else{pal.haze}));
+        }
+        y+=2;
+    } else if r.height >= 24 {
+        big(buf, x+1, y, "KILN", 1, base.fg(pal.beacon));
+        y += 4;
+    } else {
+        buf.set_string(x, y, "KILN", base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        y += 1;
+    }
+    let new_lbl = if app.new_open { " × Close agents " } else { " + New conversation " };
+    let button = Rect::new(x, y, inner as u16, 1);
+    buf.set_style(button, base.fg(pal.on_light).bg(pal.beacon));
+    buf.set_string(x, y, fit(new_lbl, inner), base.fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
+    app.hits.push((button, Hit::NewMenu));
+    y += 2;
     let where_ = app
         .focused()
         .map(|t| t.meta.cwd.clone())
@@ -265,7 +338,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].since)));
     let foot_h = 2u16;
     let avail = r.bottom().saturating_sub(y + foot_h);
-    let names = ["NEEDS YOU", "WORKING", "DONE", "ROOMS"];
+    let names = ["Needs you", "In progress", "Ready to review", "Conversations"];
     let root = app.root_of(app.focus);
     // Rows the list needs: two per room, one per shelf heading, a gap between shelves.
     let mut rows: Vec<(Option<usize>, Option<usize>)> = Vec::new(); // (heading shelf, room)
@@ -302,13 +375,17 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let count = order.iter().filter(|o| o.0 == s).count();
             let col = if s == 0 { pal.signal } else { pal.dim };
             buf.set_string(x, y, format!("{}  {count}", names[s]), base.fg(col).add_modifier(Modifier::BOLD));
+            let used = names[s].width() + count.to_string().width() + 4;
+            if used < inner {
+                buf.set_string(x + used as u16, y, "─".repeat(inner-used), base.fg(pal.haze));
+            }
             y += 1;
             continue;
         }
         let Some(i) = row.1 else { continue };
         let t = &app.threads[i];
         let here = i == root;
-        let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
+        let st = if here { Style::new().bg(mix(pal.wall, pal.hue(&t.meta.kind), 0.18)).fg(pal.ink) } else { base };
         let rr = Rect::new(r.x, y, w, 2);
         buf.set_style(rr, st);
         if here {
@@ -358,13 +435,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     if tops.is_empty() && !app.new_open {
         buf.set_string(x, y, "No rooms yet.", base.fg(pal.ink).add_modifier(Modifier::BOLD));
-        buf.set_string(x, y + 1, fit("Press + New, or just type.", inner), base.fg(pal.dim));
+        buf.set_string(x, y + 1, fit("Choose an agent to begin.", inner), base.fg(pal.dim));
     }
 
     // Footer: what is everywhere, as buttons.
     let fy = r.bottom() - 1;
     let open = app.todos.iter().filter(|t| !t.done).count();
-    let spend: f64 = app.threads.iter().map(|t| t.meta.spend).sum();
+    let spend = app.threads.iter().fold(0.0, |sum, t| sum + t.meta.spend);
     let dark = pal.ground == Pal::night().ground;
     let items: Vec<(String, Hit)> = vec![
         (format!(" ☐ {open} "), Hit::Run("todo".into())),
@@ -514,6 +591,7 @@ fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, mode: Tabs, pal
 /// 3×5 pixel font, one row of bits per line, left bit first.
 fn glyph(c: char) -> [u8; 5] {
     match c.to_ascii_uppercase() {
+        '\'' => [2, 2, 0, 0, 0],
         'A' => [2, 5, 7, 5, 5],
         'B' => [6, 5, 6, 5, 6],
         'C' => [3, 4, 4, 4, 3],
@@ -625,7 +703,7 @@ enum Body {
     Usage,
     Todo,
     Launcher(usize),
-    Empty(bool),
+    Empty,
 }
 
 /// One column: a body, then (when `stack` is set) that thread's approval,
@@ -647,7 +725,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     } else {
         (vec![], vec![], (0, 0), vec![])
     };
-    let input_h = if stack.is_some() { (input_lines.len() as u16).clamp(1, 6) } else { 0 };
+    let input_h = if stack.is_some() { (input_lines.len() as u16).clamp(2, 6) } else { 0 };
     let attach_h = u16::from(!attach.is_empty());
     let appr_h = (approval.len() as u16).min(r.height / 2);
     let bottom_h = if stack.is_some() { appr_h + attach_h + 1 + input_h } else { 0 };
@@ -688,8 +766,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             let hh = draw_launcher(buf, body_r, app, root, pal);
             app.hits.extend(hh);
         }
-        Body::Empty(wide) => {
-            let hh = draw_empty(buf, body_r, pal, &app.installed, wide);
+        Body::Empty => {
+            let hh = draw_empty(buf, body_r, pal, &app.installed);
             app.hits.extend(hh);
         }
     }
@@ -707,6 +785,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     }
     let rh = draw_rule(buf, rule, app, ti, live, two, pal);
     app.hits.extend(rh);
+    buf.set_style(input, Style::new().bg(pal.wall));
     let skip = input_lines.len().saturating_sub(input_h as usize);
     for (k, l) in input_lines.iter().skip(skip).enumerate() {
         buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
@@ -723,10 +802,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     // Menus float over the transcript, docked to the composer; never over an approval.
     if !pending {
         let bounds = Rect::new(r.x, r.y, r.width, rule.y.saturating_sub(r.y));
-        if let Some(mut m) = app.menu.take() {
-            let data = app.menu_data(&m);
-            app.menu_rows = crate::menu::draw(buf, bounds, rule.y, &mut m, &data, pal);
-            app.menu = Some(m);
+        if app.menu.is_some() {
+            // Global menus are rendered after the columns.
         } else {
             let data = app.menu_data(&app.slash);
             if !data.items.is_empty() {
@@ -742,6 +819,63 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let (cx, cy) = cur;
     let cy = cy.saturating_sub(skip as u16);
     Some(Position::new(input.x + 4 + cx, input.y + cy.min(input_h - 1)))
+}
+
+/// Summarize the focused room; drill-down rows open the existing detail views.
+fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let i = app.focus;
+    let t = &app.threads[i];
+    let root = app.root_of(i);
+    let root_id = app.threads[root].meta.id;
+    let base = Style::new().bg(pal.ground).fg(pal.ink);
+    buf.set_style(r, base);
+    let x = r.x + 2;
+    let width = r.width - 4;
+    let mut y = r.y + 1;
+    let mut hits = Vec::new();
+    let mut line = |label: &str, style: Style, action: Option<Hit>| {
+        if y >= r.bottom() { return; }
+        buf.set_string(x, y, fit(label, width as usize), style);
+        if let Some(action) = action { hits.push((Rect::new(x,y,width,1), action)); }
+        y += 1;
+    };
+    let title = base.add_modifier(Modifier::BOLD);
+    line(t.meta.kind.name(), title.fg(pal.hue(&t.meta.kind)), Some(Hit::Key(KeyEvent::new(KeyCode::Char('p'),KeyModifiers::CONTROL))));
+    line(t.meta.model.as_deref().unwrap_or("Provider default"), base.fg(pal.dim), Some(Hit::Key(KeyEvent::new(KeyCode::Char('p'),KeyModifiers::CONTROL))));
+    line("",base,None);
+    let status = if let Some(run) = app.comparisons.get(&t.meta.id) {
+        format!("Comparing · {}/6", run.stage + 1)
+    } else if t.needs_you() { "Approval needed".into() }
+    else if t.failed { "Run failed".into() }
+    else if t.busy { "Agent working".into() }
+    else { "Ready for a task".into() };
+    line(&format!("● {status}"), base.fg(if t.needs_you() {pal.signal}else{pal.beacon}), None);
+    line("", base, None);
+    if let Some(run) = app.comparisons.get(&t.meta.id) {
+        for (k, name) in crate::harness::STAGES.iter().enumerate() {
+            let (mark, color) = if k < run.stage { ("✓", pal.ok) } else if k == run.stage { ("▸", pal.beacon) } else { ("·", pal.dim) };
+            line(&format!("{mark}  {name}"), base.fg(color), None);
+        }
+        line("■ Stop comparison", title, Some(Hit::CancelCompare));
+    } else if let Some(drive) = &t.meta.drive {
+        line(&drive.chip(crate::todo::now()), title, Some(Hit::Run("open".into())));
+    } else if let Some(step) = t.plan.iter().find(|(_, status)| *status == 1) {
+        line(&step.0, title, Some(Hit::Run("open".into())));
+    }
+    line("Running here", title, None);
+    let lanes = app.lanes(root_id);
+    let subs = lanes.iter().filter(|&&j| app.threads[j].meta.lane.is_some()).count();
+    line(&format!("Subagents   {subs} →"), base, Some(Hit::Run("open".into())));
+    line(&format!("Processes   {} →", app.threads[root].procs.len()), base, Some(Hit::Run("open".into())));
+    for &j in lanes.iter().take(4) {
+        line(&format!("  ↳ {}", app.threads[j].meta.title), base.fg(pal.dim), Some(Hit::Focus(j)));
+    }
+    line("", base, None);
+    line("Review", title, None);
+    line("File changes →", base, Some(Hit::Run("diff".into())));
+    line("Todos and reminders →", base, Some(Hit::Run("todo".into())));
+    line("Project usage →", base, Some(Hit::Run("cost".into())));
+    app.hits.extend(hits);
 }
 
 /// The empty panel: what can open beside this room, and the lanes it has.
@@ -808,6 +942,7 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
     };
     let row = |buf: &mut Buffer, y: u16, mark: &str, mst: Style, text: &str, right: &str| {
         buf.set_string(x, y, mark, mst);
+        let right = fit(right, wu / 2);
         let rw = right.width();
         buf.set_string(x + 2, y, fit(text, wu.saturating_sub(rw + 4)), ink);
         buf.set_string(x + w - rw as u16, y, right, dim);
@@ -968,7 +1103,7 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
         y += 1;
     }
     if sides.is_empty() && y < bottom {
-        buf.set_string(x, y, "Ask something on the side without derailing the room.", dim);
+        buf.set_string(x, y, fit("No side chats yet.", wu), dim);
         y += 1;
     }
     let _ = y;
@@ -989,7 +1124,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let hue = pal.hue(&t.meta.kind);
 
     // Header band.
-    let band = if active { mix(pal.wall, pal.beacon, 0.22) } else { pal.wall };
+    let band = if in_focus { mix(pal.wall, hue, 0.16) } else if active { pal.wall } else { pal.ground };
     let hs = Style::new().bg(band).fg(pal.ink);
     buf.set_string(header.x, header.y, " ".repeat(header.width as usize), hs);
     let (wbg, _) = window(pal, lightv);
@@ -1103,6 +1238,28 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let margin = 2u16;
     let width = body.width.saturating_sub(margin * 2).max(10);
     let n = t.blocks.len();
+    if n == 0 && !t.busy && in_focus && t.meta.parent.is_none() && app.input.is_empty()
+        && body.height >= 9 && body.width >= 48 && matches!(app.view, View::Chat) {
+        let left = body.x + 3;
+        let top = body.y + (body.height / 4).min(5);
+        let heading = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("Project");
+        let label = fit(heading, width as usize - 3);
+        buf.set_string(left, top, label, Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
+        let actions = [
+            ("Explain this project", "Trace the main entry point and explain how the major pieces fit together. Reference the source files."),
+            ("Review the latest commit", "Review the latest commit for correctness and missing tests. Cite the files and lines behind each finding."),
+        ];
+        for (k, (label, draft)) in actions.iter().enumerate() {
+            let y = top + 2 + 2 * k as u16;
+            let w = width.saturating_sub(4).min(42);
+            let button = Rect::new(left, y, w, 1);
+            let st = Style::new().fg(pal.ink).bg(pal.wall);
+            buf.set_style(button, st);
+            buf.set_string(left + 1, y, label, st);
+            buf.set_string(button.right() - 2, y, "↗", st.fg(pal.beacon));
+            app.hits.push((button, Hit::Type((*draft).into())));
+        }
+    }
     // The live dig line under the last block while the agent works.
     let live = t.busy || t.starting;
     let view = body.height as usize;
@@ -1110,7 +1267,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     // newest turn, a 3,000-block thread costs the same as a 3-block one.
     // Hold the view still while it is scrolled up and lines arrive below it:
     // whatever grew under the old bottom block is added to the scroll.
-    let total_turns = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
+    let total_turns = t.turns;
     let bottom = |t: &mut crate::app::Thread, from: usize| -> usize {
         let mut sum = 0;
         let mut turn = total_turns;
@@ -1166,7 +1323,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let mut turn = tn;
 
     let mut line_no = 0usize;
-    let mut y = body.y + if acc < view { (view - acc) as u16 } else { 0 };
+    let mut y = body.y + u16::from(acc + 2 < view);
     let mut top_turn = 0usize;
     let mut first_drawn = usize::MAX;
     let mut last_drawn = 0;
@@ -1267,18 +1424,12 @@ fn gap_before(blocks: &[Block], i: usize) -> usize {
     }
 }
 
-fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, turn: usize) -> Vec<Line<'static>> {
+fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, _turn: usize) -> Vec<Line<'static>> {
     let w = width as usize;
     match b {
         Block::User(text) => {
             let mut out = Vec::new();
-            // A stratum line: each turn is a layer, numbered.
-            let label = format!(" {turn:02} ");
-            out.push(Line::from(vec![
-                Span::styled("──", Style::new().fg(pal.haze)),
-                Span::styled(label.clone(), Style::new().fg(pal.dim)),
-                Span::styled("─".repeat(w.saturating_sub(label.width() + 2)), Style::new().fg(pal.haze)),
-            ]));
+            out.push(Line::from(Span::styled(" YOU ", Style::new().fg(pal.beacon).bg(pal.wall).add_modifier(Modifier::BOLD))));
             let st = Style::new().fg(pal.ink).add_modifier(Modifier::BOLD);
             let mut body: Vec<Line<'static>> = Vec::new();
             for para in text.split('\n') {
@@ -1350,54 +1501,206 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, turn: usize) -> Ve
     }
 }
 
-fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)], wide: bool) -> Vec<(Rect, Hit)> {
-    let mut hits = Vec::new();
-    let x = r.x + 3;
-    let mut y = r.y + 1;
-    if !wide && r.height >= 16 {
-        let st = Style::new().fg(pal.ink);
-        for w in ["NOBODY", "HOME"] {
-            let s = fit_scale(w, r.width as usize - 6, 2);
-            if s > 0 {
-                big(buf, x, y, w, s, st);
-                y += glyph_h(s) + 1;
+// A wider alphabet for the entrance, where letters have room to breathe.
+fn hero_glyph(c: char) -> [u8; 7] {
+    match c {
+        'A'=>[14,17,17,31,17,17,17], 'B'=>[30,17,17,30,17,17,30],
+        'C'=>[14,17,16,16,16,17,14], 'D'=>[30,17,17,17,17,17,30],
+        'E'=>[31,16,16,30,16,16,31], 'F'=>[31,16,16,30,16,16,16],
+        'G'=>[14,17,16,23,17,17,15], 'H'=>[17,17,17,31,17,17,17],
+        'I'=>[31,4,4,4,4,4,31], 'J'=>[7,2,2,2,18,18,12],
+        'K'=>[17,18,20,24,20,18,17], 'L'=>[16,16,16,16,16,16,31],
+        'M'=>[17,27,21,21,17,17,17], 'N'=>[17,25,25,21,19,19,17],
+        'O'=>[14,17,17,17,17,17,14], 'P'=>[30,17,17,30,16,16,16],
+        'Q'=>[14,17,17,17,21,18,13], 'R'=>[30,17,17,30,20,18,17],
+        'S'=>[15,16,16,14,1,1,30], 'T'=>[31,4,4,4,4,4,4],
+        'U'=>[17,17,17,17,17,17,14], 'V'=>[17,17,17,17,17,10,4],
+        'W'=>[17,17,17,21,21,21,10], 'X'=>[17,17,10,4,10,17,17],
+        'Y'=>[17,17,10,4,4,4,4], 'Z'=>[31,1,2,4,8,16,31],
+        '\''=>[4,4,8,0,0,0,0], '.'=>[0,0,0,0,0,12,12],
+        '-'=>[0,0,0,31,0,0,0], _=>[0;7],
+    }
+}
+fn hero(buf: &mut Buffer, x: u16, y: u16, word: &str, scale: u16, st: Style) {
+    for (i,c) in word.chars().enumerate() {
+        let rows = hero_glyph(c);
+        for yy in 0..(7*scale).div_ceil(2) {
+            for xx in 0..5*scale {
+                let px = 4-xx/scale;
+                let top = rows[(yy*2/scale) as usize] & (1<<px) != 0;
+                let bottom_y = (yy*2+1)/scale;
+                let bottom = bottom_y<7 && rows[bottom_y as usize] & (1<<px) != 0;
+                let ch = match (top,bottom) { (true,true)=>"█",(true,false)=>"▀",(false,true)=>"▄",_=>" " };
+                if let Some(cell)=buf.cell_mut((x+i as u16*6*scale+xx,y+yy)) {cell.set_symbol(ch).set_style(st);}
             }
         }
-        y += 1;
+    }
+}
+
+/// A full-screen entrance. The typography is the invitation; the right-hand
+/// surface is entirely actionable, including providers not installed yet.
+fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::connect::Status;
+    let spacious = r.width >= 112 && r.height >= 32;
+    let selected = app.connection.and_then(|i| app.installed.get(i)).cloned();
+    let name = selected.as_ref().map(|(n,_)| n.as_str()).unwrap_or("kiln");
+    let status = app.connection_status(name);
+    let hue = crate::provider::Kind::parse(name).map(|k| pal.hue(&k)).unwrap_or(pal.beacon);
+    let base = Style::new().fg(pal.ink).bg(pal.ground);
+    let pad = if spacious { 5 } else { 2 };
+    let mut panel = Rect::new(r.x+pad, r.y+3, r.width-2*pad, r.height-5);
+    put(buf, Rect::new(r.x+pad,r.y+1,r.width-2*pad,1), "A place to put your work.", base.fg(pal.dim));
+    let illustrated = r.width >= 80 && r.height >= 24;
+    if illustrated {
+        let left_w = if spacious { (r.width*3/5).min(r.width-48) } else { (r.width/2).min(r.width-40) };
+        panel = Rect::new(r.x+left_w+2,r.y+3,r.width-left_w-4,r.height-6);
+        let x = r.x+pad;
+        let width = left_w.saturating_sub(pad+2);
+        let scale = if spacious && r.height>=38 {2} else {1};
+        let elapsed = if app.intro_motion {app.welcome_at.elapsed().as_secs_f32()} else {crate::entrance::DURATION_MS as f32/1000.};
+        hero(buf,x,r.y+4,"KILN",scale,base.fg(pal.ink));
+        let art_y = r.y+4+(7*scale).div_ceil(2)+1;
+        let art_bottom = r.bottom()-5;
+        crate::entrance::draw(buf,Rect::new(r.x+1,art_y,left_w-2,art_bottom.saturating_sub(art_y)),elapsed,pal);
+        put(buf,Rect::new(x,r.bottom()-4,width,1),&format!("Working in {}", app.cwd.file_name().unwrap_or_default().to_string_lossy()),base);
+        if spacious {put(buf,Rect::new(x,r.bottom()-2,width,1),"Choose an agent. Existing logins are reused.",base.fg(pal.dim));}
+    }
+    let surface = mix(pal.ground,hue,0.055);
+    let st = Style::new().bg(surface).fg(pal.ink);
+    buf.set_style(panel,st);
+    let inner = Rect::new(panel.x+2,panel.y+1,panel.width.saturating_sub(4),panel.height.saturating_sub(2));
+    if inner.height < 2 { return; }
+    let x = inner.x;
+    let w = inner.width;
+    let mut y = inner.y;
+    if let Some((name, installed)) = selected {
+        put(buf,Rect::new(x,y,w,1),&format!("CONNECT {}",name.to_uppercase()),st.fg(hue).add_modifier(Modifier::BOLD));
+        y+=2;
+        let color = match status { Status::Subscription=>pal.ok,Status::Missing|Status::SignedOut|Status::Api=>pal.signal,_=>pal.dim };
+        if inner.height >= 12 {
+            put(buf,Rect::new(x,y,w,1),status.label(),st.fg(color).add_modifier(Modifier::BOLD));
+            y+=2;
+        } else {
+            put(buf,Rect::new(panel.x,panel.y-1,panel.width,1),status.label(),base.fg(color));
+        }
+        let copy: &[&str] = match name.as_str() {
+            "claude" => &["Sign in with your Claude account.","An eligible subscription covers Claude Code.","Console / API billing is separate."],
+            "codex" => &["Sign in with your ChatGPT account.","Your plan must include Codex access.","API-key billing is separate."],
+            "opencode" => &["Connect a provider inside OpenCode.","Available login methods depend on it.","A subscription is not always supported."],
+            _ => &["Kiln reuses this agent's own CLI login.","Complete its setup outside Kiln first.","Access and billing depend on the provider."],
+        };
+        // At small heights, keep every action reachable before extra copy.
+        let action_h = if inner.height >= 24 {3} else {1};
+        let action_start = inner.bottom().saturating_sub(4*(action_h+1));
+        for line in copy {
+            if y+1 >= action_start { break; }
+            put(buf,Rect::new(x,y,w,1),line,st.fg(pal.dim)); y+=1;
+        }
+        if y+3 < action_start {
+            y+=2;
+            put(buf,Rect::new(x,y,w,1),if installed {"✓  Agent CLI found"} else {"○  Install the agent CLI first"},st);
+            if y+1 < action_start { put(buf,Rect::new(x,y+1,w,1),"Login stays with the provider.",st.fg(pal.dim)); }
+        }
+        let can_login = installed && status == Status::SignedOut && crate::connect::login(&name).is_some();
+        let can_docs = crate::connect::docs(&name).is_some();
+        let can_start = installed && status.can_reuse();
+        let actions = [
+            (if can_start {"Start conversation →"} else if installed {"Sign in to start"} else {"Start after installing"},Hit::ConnectStart,can_start),
+            (if status.can_reuse() {"Using your existing connection"} else if status == Status::Checking {"Checking existing login…"} else {"Sign in →"},Hit::ConnectLogin,can_login),
+            ("Check connection again",Hit::ConnectRefresh,true),
+            ("Installation guide ↗",Hit::ConnectDocs,can_docs),
+        ];
+        for (i,(label,hit,enabled)) in actions.into_iter().enumerate() {
+            let yy = action_start+i as u16*(action_h+1);
+            if yy < inner.y || yy+action_h > inner.bottom() { continue; }
+            let rr = Rect::new(x,yy,w,action_h);
+            let focused = app.connection_action == i;
+            let bg = if focused && enabled {hue} else {mix(surface,hue,0.10)};
+            let fg = if focused && enabled {pal.on_light} else if enabled {pal.ink} else {pal.dim};
+            buf.set_style(rr,st.bg(bg).fg(fg));
+            put(buf,Rect::new(x+1,yy+action_h/2,w-2,1),label,st.bg(bg).fg(fg).add_modifier(Modifier::BOLD));
+            if enabled { app.hits.push((rr,hit)); }
+        }
     } else {
-        y = r.y + r.height / 5;
-        buf.set_string(x, y, "Every room is dark.", Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
-        y += 2;
+        put(buf,Rect::new(x,y,w,1),"WHO'S COMING WITH YOU?",st.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        y+=2;
+        let row_h = if inner.height >= 20 {4} else if inner.height >= 12 {3} else {1};
+        let count = (inner.bottom().saturating_sub(y+1)/row_h).max(1) as usize;
+        let start = app.connection_cursor.saturating_sub(count-1);
+        for (i,(name,_)) in app.installed.iter().enumerate().skip(start).take(count) {
+            if y+row_h > inner.bottom() { break; }
+            let hue = crate::provider::Kind::parse(name).map(|k| pal.hue(&k)).unwrap_or(pal.beacon);
+            let focused = app.connection_cursor == i;
+            let bg = mix(surface,hue,if focused {0.19} else {0.07});
+            let row = Rect::new(x,y,w,row_h.saturating_sub(1).max(1));
+            let rs = st.bg(bg);
+            buf.set_style(row,rs);
+            for yy in row.top()..row.bottom() {buf.set_string(x,yy,"▌",rs.fg(hue));}
+            let yy = y+u16::from(row_h>=4);
+            let state = app.connection_status(name);
+            let action = if state.can_reuse() { "Start →" } else if state == Status::Checking { "…" } else { "Setup →" };
+            let aw = action.width() as u16;
+            put(buf,Rect::new(x+2,yy,w-aw-4,1),name,rs.fg(hue).add_modifier(Modifier::BOLD));
+            buf.set_string(x+w-aw-1,yy,action,rs.fg(hue));
+            if row_h>=3 {put(buf,Rect::new(x+2,yy+1,w-4,1),app.connection_status(name).label(),rs.fg(pal.dim));}
+            app.hits.push((row,Hit::Connect(i)));
+            y+=row_h;
+        }
+        if app.installed.len()>count && inner.bottom()>y {
+            let end = start+count >= app.installed.len();
+            put(buf,Rect::new(x,inner.bottom()-1,w,1),if end {"↑ First agents"} else {"↓ More agents"},st.fg(pal.dim));
+            let next = if end {0} else {(start+count*2-1).min(app.installed.len()-1)};
+            app.hits.push((Rect::new(x,inner.bottom()-1,w,1),Hit::ConnectPage(next)));
+        }
     }
-    let mut cx = x;
-    for (name, ok) in installed {
-        let cmd = format!("/new {name}");
-        let col = (cmd.width() as u16 + 4).max(16);
-        if cx + col > r.right() {
-            cx = x;
-            y += 3;
-        }
-        if y + 1 >= r.bottom() {
-            return hits;
-        }
-        let (bg, fg) = if *ok { (pal.beacon, pal.on_light) } else { (pal.wall, pal.dim) };
-        buf.set_string(cx, y, format!(" {cmd} "), Style::new().fg(fg).bg(bg));
-        if *ok {
-            hits.push((Rect::new(cx, y, cmd.width() as u16 + 2, 2), Hit::Run(format!("new {name}"))));
-        }
-        buf.set_string(cx, y + 1, if *ok { " ready" } else { " not installed" }, Style::new().fg(pal.dim));
-        cx += col;
+    let label = if app.connection.is_some() {"← All agents"} else if !app.threads.is_empty() {"← Back to conversation"} else {"↑ ↓ Choose   Enter Open   Ctrl C Quit"};
+    put(buf,Rect::new(r.x+pad,r.bottom()-1,r.width-2*pad,1),label,base.fg(pal.dim));
+    if app.connection.is_some() || !app.threads.is_empty() {
+        app.hits.push((Rect::new(r.x+pad,r.bottom()-1,label.width() as u16,1),Hit::ConnectBack));
     }
-    y += 3;
-    for l in [
-        "wt  gives it its own git worktree · bili routes it through billion-context",
-        "a model name picks the model:  /new codex wt gpt-5.5  ·  /new agy flash",
-        "or just start typing — the first ready agent takes it.",
-    ] {
-        if y >= r.bottom() {
-            break;
+    if illustrated {
+        let motion = if app.intro_motion {" Intro on "} else {" Intro off "};
+        let mw = motion.width() as u16;
+        let mx = r.right()-pad-mw;
+        put(buf,Rect::new(mx,r.bottom()-1,mw,1),motion,base.fg(pal.dim));
+        app.hits.push((Rect::new(mx,r.bottom()-1,mw,1),Hit::WelcomeMotion));
+        if app.intro_motion && r.width>=112 {
+            let label = " ↻ Replay firing ";
+            let rw = label.width() as u16;
+            put(buf,Rect::new(mx-rw-2,r.bottom()-1,rw,1),label,base.fg(pal.beacon));
+            app.hits.push((Rect::new(mx-rw-2,r.bottom()-1,rw,1),Hit::WelcomeReplay));
         }
-        buf.set_string(x, y, fit(l, r.width.saturating_sub(4) as usize), Style::new().fg(pal.dim));
+    }
+    if let Some((text,_))=&app.flash {put(buf,Rect::new(panel.x,panel.y.saturating_sub(2),panel.width,1),text,base.fg(pal.signal));}
+}
+
+fn put(buf: &mut Buffer, r: Rect, text: &str, style: Style) {
+    if r.width>0 && r.height>0 {buf.set_string(r.x,r.y,fit(text,r.width as usize),style);}
+}
+
+fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    let width = r.width.saturating_sub(6).min(48);
+    let x = r.x + (r.width - width) / 2;
+    let mut y = r.y + r.height.saturating_sub(installed.len() as u16 + 10) / 3;
+    if r.height >= installed.len() as u16 + 10 {
+        let scale = fit_scale("KILN", width as usize, 2);
+        big(buf, x, y, "KILN", scale, Style::new().fg(pal.ink));
+        y += glyph_h(scale) + 1;
+    }
+    if y < r.bottom() {
+        buf.set_string(x, y, "Choose an agent to start", Style::new().fg(pal.dim));
+        y += 1;
+    }
+    for (name, ready) in installed {
+        if y >= r.bottom() { break; }
+        let rect = Rect::new(x, y, width, 1);
+        let style = Style::new().bg(pal.wall).fg(if *ready { pal.ink } else { pal.dim });
+        let action = if *ready { "Start room → " } else { "Unavailable  " };
+        buf.set_style(rect, style);
+        buf.set_string(x + 1, y, fit(name, width as usize - action.width() - 2), style);
+        buf.set_string(rect.right() - action.width() as u16, y, action, style.fg(if *ready { pal.beacon } else { pal.dim }));
+        if *ready { hits.push((rect, Hit::Run(format!("new {name}")))); }
         y += 1;
     }
     hits
@@ -1780,6 +2083,21 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool,
     let typed = if live { !app.input.trim().is_empty() } else { !t.draft.trim().is_empty() };
     let mut btns: Vec<(&str, Style, Hit)> = Vec::new();
     if !lane {
+        if live && matches!(app.view, View::Chat) {
+            if let Some(run) = app.comparisons.get(&t.meta.id) {
+                let phase = format!(" {} · {}/6 ", crate::harness::STAGES[run.stage], run.stage + 1);
+                let stop = if r.width >= 46 { " ■ Stop comparison " } else { " ■ Stop " };
+                buf.set_string(r.x + 2, r.y, phase, st);
+                let rx = r.right() - stop.width() as u16 - 1;
+                buf.set_string(rx, r.y, stop, Style::new().bg(pal.beacon).fg(pal.on_light));
+                hits.push((Rect::new(rx, r.y, stop.width() as u16, 1), Hit::CancelCompare));
+                return hits;
+            }
+            if matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex)
+                && !t.meta.bili && !t.busy && t.meta.drive.is_none() {
+                btns.push((" Compare · 6 calls ", Style::new().bg(pal.wall).fg(pal.beacon), Hit::Compare));
+            }
+        }
         btns.push((" + image ", Style::new().bg(pal.wall).fg(pal.dim), Hit::Type("/image ".into())));
         if t.busy && !typed {
             btns.push((" ■ stop ", Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
@@ -1824,10 +2142,10 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
         } else if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
-            format!("type anything to start {} · / for commands · ctrl-k for everything", app.default_kind().name())
+            format!("Message {} to start a room…", app.default_kind().name())
         } else if !live {
             if side { "ask the side chat…".to_string() } else { format!("message {who}…") }
-        } else if busy { format!("{who} is digging — type to queue the next message") } else if side { format!("ask the side chat · {who} · esc back to the room") } else { format!("message {who} · / for commands · drop an image to attach") };
+        } else if busy { format!("{who} is digging — type to queue the next message") } else if side { format!("ask the side chat · {who} · esc back to the room") } else { format!("Message {who}…") };
         return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1869,17 +2187,13 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
 
 fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    if let Some((s, _)) = &app.flash {
-        buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
-        return hits;
-    }
     let key = |c: KeyCode, m: KeyModifiers| Hit::Key(KeyEvent::new(c, m));
     let none = KeyModifiers::NONE;
     let ctrl = KeyModifiers::CONTROL;
     let run = |s: &str| Hit::Run(s.into());
     // The toolbar: every action of the current view as a button.
     let mut left: Vec<(&str, &str, Hit)> = Vec::new();
-    let mut right: Vec<(String, Hit)> = Vec::new();
+    let right: Vec<(String, Hit)> = Vec::new();
     match &app.view {
         View::Todo { .. } => {
             left = vec![
@@ -1911,9 +2225,10 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             left = vec![("←", "Close", key(KeyCode::Esc, none))];
         }
         View::Chat if app.threads.is_empty() => {
-            left = vec![("+", "New room", Hit::NewMenu), ("↧", "Import a session", run("import")), ("$", "Usage", run("cost"))];
+            left = vec![("↧", "Import session", run("import")), ("$", "Usage", run("cost"))];
         }
         View::Chat => {
+            left.push(("◉", "Models", key(KeyCode::Char('p'), ctrl)));
             let lane = app.focused().is_some_and(|t| t.meta.lane.is_some());
             if app.split.is_some() {
                 left.push(("×", "Close panel", key(KeyCode::Char('\\'), ctrl)));
@@ -1931,50 +2246,54 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             }
             left.push(("☐", "Todo", run("todo")));
             left.push(("▸", "Details", key(KeyCode::Char('\\'), ctrl)));
-            left.push(("⋯", "More", key(KeyCode::Char('k'), ctrl)));
-            if let Some(t) = app.focused() {
-                let m = t.meta.model.clone().unwrap_or_else(|| "default".into());
-                right.push((format!(" {} · {} ▾ ", t.meta.kind.name(), fit(&m, 18)), key(KeyCode::Char('p'), ctrl)));
-            }
+
         }
     }
+    let base = Style::new().bg(pal.wall).fg(pal.ink);
+    buf.set_style(r, Style::new().bg(pal.ground));
     let mut x = r.x + 1;
-    // Point at another room that is signalling.
-    if let Some((i, o)) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
-        let s = format!(" ! {} needs you ", o.meta.kind.name());
-        let w = s.width() as u16;
-        if x + w < r.right() {
-            buf.set_string(x, r.y, &s, Style::new().fg(pal.on_light).bg(pal.signal).add_modifier(Modifier::BOLD));
-            hits.push((Rect::new(x, r.y, w, 1), Hit::Focus(i)));
-            x += w + 2;
-        }
+    let mut y = r.y + u16::from(r.height > 1);
+    let mut edge = r.right();
+    // Anchor overflow to the top-right so resizing never hides the action menu.
+    if matches!(app.view, View::Chat) && !app.threads.is_empty() && !app.launcher {
+        let label = " More ▾ ";
+        edge -= label.width() as u16;
+        buf.set_string(edge, y, label, base.fg(pal.beacon));
+        hits.push((Rect::new(edge, y, label.width() as u16, 1), key(KeyCode::Char('k'), ctrl)));
     }
-    let right_w: u16 = right.iter().map(|r| r.0.width() as u16 + 1).sum();
-    let avail = r.right().saturating_sub(x + right_w + 1);
-    // Labels when they fit, else icons only, so nothing silently disappears.
-    let full: u16 = left.iter().map(|(i, l, _)| (i.width() + l.width() + 3) as u16 + 1).sum();
-    let short = full > avail;
-    let btn = Style::new().bg(pal.wall).fg(pal.ink);
     for (icon, label, hit) in left {
-        let s = if short { format!(" {icon} ") } else { format!(" {icon} {label} ") };
-        let w = s.width() as u16;
-        if x + w > r.right().saturating_sub(right_w) {
-            break;
+        let text = format!(" {icon} {label} ");
+        let width = text.width() as u16;
+        if x + width > edge {
+            y += 1;
+            if y >= r.bottom() { break; }
+            x = r.x + 1;
+            edge = r.right();
         }
-        buf.set_string(x, r.y, &s, btn);
-        buf.set_string(x + 1, r.y, icon, btn.fg(pal.beacon));
-        hits.push((Rect::new(x, r.y, w, 1), hit));
-        x += w + 1;
+        if x + width > edge { continue; }
+        let primary = label == "Models";
+        let color = if primary { pal.beacon } else { pal.haze };
+        let style = if primary { base.bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { base };
+        let tall = y == r.y+1 && r.height >= 3;
+        let button = if tall { Rect::new(x,r.y,width,3) } else { Rect::new(x,y,width,1) };
+        buf.set_style(button, if primary { base.bg(mix(pal.wall,pal.beacon,0.15)) } else { base });
+        if tall { buf.set_string(x,r.y,"▁".repeat(width as usize),base.fg(color)); }
+        buf.set_string(x, y, &text, style);
+        buf.set_string(x + 1, y, icon, if primary { style } else { style.fg(pal.beacon) });
+        hits.push((button, hit));
+        x += width + 1;
     }
-    let mut rx = r.right().saturating_sub(right_w);
-    for (s, hit) in right {
-        let w = s.width() as u16;
-        if rx < x {
-            break;
+    for (label, hit) in right {
+        let width = label.width() as u16;
+        if x + width > edge && y + 1 < r.bottom() {
+            x = r.x + 1;
+            y += 1;
+            edge = r.right();
         }
-        buf.set_string(rx, r.y, &s, Style::new().fg(pal.dim));
-        hits.push((Rect::new(rx, r.y, w, 1), hit));
-        rx += w + 1;
+        if y < r.bottom() && x + width <= edge {
+            buf.set_string(edge - width, y, label, base.fg(pal.dim));
+            hits.push((Rect::new(edge - width, y, width, 1), hit));
+        }
     }
     hits
 }

@@ -5,9 +5,12 @@
 //! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
 
 mod app;
+mod connect;
 mod drive;
+mod entrance;
 mod event;
 mod git;
+mod harness;
 mod hl;
 mod import;
 mod md;
@@ -170,6 +173,46 @@ async fn run() -> anyhow::Result<()> {
             if app.quit {
                 break;
             }
+            if let Some(name) = app.login_request.take() {
+                if let Some((program, args)) = connect::login(&name) {
+                    // The provider owns browser auth and credentials. Give its login
+                    // process the real terminal, then rebuild our input stream.
+                    app.save_sessions();
+                    drop(events);
+                    if enhanced { let _ = execute!(stdout(), PopKeyboardEnhancementFlags); }
+                    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+                    ratatui::restore();
+                    println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
+                    let child = tokio::process::Command::new(program).args(args)
+                        .stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit())
+                        .stderr(std::process::Stdio::inherit()).kill_on_drop(true).spawn();
+                    let status = match child {
+                        Err(error) => Err(error),
+                        Ok(mut child) => loop {
+                            tokio::select! {
+                                result = child.wait() => break result,
+                                Some(msg) = rx.recv() => app.on_msg(msg),
+                                _ = hup.recv() => { app.quit = true; let _ = child.kill().await; break child.wait().await; },
+                                _ = term.recv() => { app.quit = true; let _ = child.kill().await; break child.wait().await; },
+                            }
+                        },
+                    };
+                    crossterm::terminal::enable_raw_mode()?;
+                    execute!(stdout(), crossterm::terminal::EnterAlternateScreen)?;
+                    let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
+                    if enhanced { let _ = execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)); }
+                    let (width, height) = crossterm::terminal::size()?;
+                    terminal.resize(ratatui::layout::Rect::new(0, 0, width, height))?;
+                    events = EventStream::new();
+                    app.flash = None;
+                    if !status.is_ok_and(|s| s.success()) {
+                        app.flash = Some(("Sign-in did not complete. Retry or check the provider CLI.".into(), Instant::now()));
+                    }
+                    app.refresh_connections();
+                    last_draw = Instant::now() - FRAME;
+                    continue;
+                }
+            }
             let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
             let reap_in = app.reap();
             let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
@@ -182,13 +225,14 @@ async fn run() -> anyhow::Result<()> {
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
-                    if matches!(ev, crossterm::event::Event::Key(_)) {
+                    let is_key = matches!(ev, crossterm::event::Event::Key(_));
+                    if is_key {
                         perf::mark("key", 0);
                     }
                     app.on_event(ev);
                     // Keys feel instant: draw right away instead of waiting out the frame gate.
                     // (Never poll the EventStream with a no-op waker: it loses its wakeup.)
-                    if app.dirty {
+                    if is_key && app.dirty {
                         last_draw = Instant::now() - FRAME;
                     }
                 }

@@ -99,6 +99,10 @@ pub enum Cmd {
 
 /// Everything the main loop can receive besides terminal input.
 pub enum Msg {
+    Connection(u64, String, crate::connect::Status),
+    Routed(ThreadId, u64, AgentEvent),
+    Catalog(String, Vec<ModelInfo>),
+    Experiment(ThreadId, u64, crate::harness::Update),
     Agent(ThreadId, AgentEvent),
     /// A fresh turn baseline (a tree id) for a room.
     Base(ThreadId, String),
@@ -108,5 +112,5 @@ pub enum Msg {
     Imports(Vec<crate::import::Found>),
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.
-    Check(ThreadId, bool, String),
+    Check(ThreadId, u64, bool, String),
 }

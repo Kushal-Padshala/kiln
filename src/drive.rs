@@ -148,7 +148,7 @@ pub fn retry_prompt(text: &str, check: Option<&str>, out: Option<&str>) -> Strin
 
 /// The agent said it is done: a line that is exactly the marker.
 pub fn says_met(reply: &str) -> bool {
-    reply.lines().rev().take(6).any(|l| l.trim().trim_matches(|c| c == '*' || c == '`').eq_ignore_ascii_case(MARK))
+    reply.trim_end().lines().next_back().is_some_and(|l| l.trim().trim_matches(|c| c == '*' || c == '`').eq_ignore_ascii_case(MARK))
 }
 
 /// What delegation asks of the agent (appended to its instructions).
@@ -207,5 +207,6 @@ mod tests {
     fn marker_must_stand_alone() {
         assert!(says_met("all tests pass\n\n**GOAL MET**"));
         assert!(!says_met("I will say GOAL MET when done"));
+        assert!(!says_met("GOAL MET\nActually, one test still fails"));
     }
 }
