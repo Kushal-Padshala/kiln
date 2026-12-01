@@ -216,6 +216,8 @@ pub struct Thread {
     /// Last time any token or tool event arrived.
     pub heard: Instant,
     pub since: Instant,
+    /// The user named this room; automatic titles leave it alone.
+    pub renamed: bool,
     /// An interrupt was sent; the error that ends this turn is expected.
     interrupting: bool,
     /// The tree at the start of the current turn: the baseline its diff is taken from.
@@ -307,6 +309,7 @@ impl Thread {
             ctx: None,
             heard: Instant::now(),
             since: Instant::now(),
+            renamed: false,
             interrupting: false,
             base: None,
             live: None,
@@ -1732,7 +1735,7 @@ impl App {
         // "hello" is a poor name: while the title is a short greeting and the room
         // is young, a longer message renames it.
         let users = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
-        let weak = t.meta.title.split_whitespace().count() < 4 && users < 3;
+        let weak = t.meta.title.split_whitespace().count() < 4 && users < 3 && !t.renamed;
         if t.meta.title.starts_with("new ")
             || (weak && text.split_whitespace().count() > t.meta.title.split_whitespace().count() && !text.trim_start().starts_with('/'))
         {
@@ -3666,6 +3669,7 @@ impl App {
             "rename" => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.meta.title = rest;
+                    t.renamed = true;
                     self.save(self.focus);
                 }
             }

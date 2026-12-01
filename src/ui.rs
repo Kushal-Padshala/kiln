@@ -73,7 +73,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     }
     let toolbar_rows = 1;
-    let hint = Rect::new(main.x, main.bottom()-toolbar_rows, main.width, toolbar_rows);
+    let mut hint = Rect::new(main.x, main.bottom()-toolbar_rows, main.width, toolbar_rows);
     let attention = app.threads.iter().enumerate().find(|(i,t)| *i != app.focus && t.needs_you());
     let notice = app.flash.as_ref().map(|(s,_)| (s.clone(), None))
         .or_else(|| attention.map(|(i,t)| (format!("{} needs you →", t.meta.title), Some(i))));
@@ -92,6 +92,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let width = (work.width / 4).clamp(26, 34);
         let rail = Rect::new(work.right() - width, work.y, width, work.height);
         work.width -= width;
+        // The sheet runs to the bottom so the toolbar ends with the composer.
+        let rail = Rect::new(rail.x, rail.y, rail.width, rail.height + toolbar_rows);
+        hint.width -= width;
         draw_run_sheet(f.buffer_mut(), rail, app, &pal);
     }
     let mut cursor = None;
@@ -262,13 +265,12 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let inner = w.saturating_sub(2) as usize;
     let mut y = r.y + 1;
     // Masthead: the word, and a quiet "+ New" that never competes with heat.
-    buf.set_string(x, y, "kiln", base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+    buf.set_string(x, y, "kiln", base.fg(pal.ink).add_modifier(Modifier::BOLD));
     let new_lbl = if app.new_open { " × close " } else { " + new " };
     let nw = new_lbl.width() as u16;
     let button = Rect::new(r.x + w - nw - 1, y, nw, 1);
     buf.set_string(button.x, y, new_lbl, Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD));
-    buf.set_string(button.x + 1, y, if app.new_open { "×" } else { "+" }, Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD));
-    app.hits.push((button, Hit::NewMenu));
+        app.hits.push((button, Hit::NewMenu));
     y += 2;
     // Where you are: the project by name, its branch beside it.
     let cwd = app.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| app.cwd.clone());
@@ -440,8 +442,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             fx = x;
         }
         buf.set_string(fx, fy, &lbl, base.fg(pal.dim));
-        buf.set_string(fx + 1, fy, lbl.trim_start().split(' ').next().unwrap_or(""), base.fg(pal.beacon));
-        app.hits.push((Rect::new(fx, fy, lw, 1), hit));
+                app.hits.push((Rect::new(fx, fy, lw, 1), hit));
         fx += lw;
     }
 }
@@ -1165,12 +1166,15 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let spent = match (now_spend, t.meta.tokens) {
         (c, _) if c >= 0.005 => Some(format!("${c:.2}")),
         (_, n) if n > 0 && t.meta.prior < 0.005 => Some(format!("{} tok", crate::usage::tokens(n))),
-        _ if t.meta.prior >= 0.005 => Some("$0.00".into()),
         _ => None,
     };
-    let spend_first = spent.is_some();
-    if let Some(s) = spent {
-        let mut g = vec![Span::styled(format!(" {s}"), hs.fg(pal.ink))];
+    let spend_first = spent.is_some() || t.meta.prior >= 0.005;
+    if spend_first {
+        let mut g = Vec::new();
+        if let Some(s) = spent {
+            g.push(Span::styled(format!(" {s}"), hs.fg(pal.ink)));
+        }
+        // Agents that report no cost show only what came before the switch.
         if t.meta.prior >= 0.005 {
             g.push(Span::styled(format!(" +${:.2} before", t.meta.prior), hs.fg(pal.dim)));
         }
@@ -1428,7 +1432,7 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, _turn: usize) -> V
     match b {
         Block::User(text) => {
             let mut out = Vec::new();
-            out.push(Line::from(Span::styled(" YOU ", Style::new().fg(pal.beacon).bg(pal.wall).add_modifier(Modifier::BOLD))));
+            out.push(Line::from(Span::styled(" YOU ", Style::new().fg(pal.dim).bg(pal.wall).add_modifier(Modifier::BOLD))));
             let st = Style::new().fg(pal.ink).add_modifier(Modifier::BOLD);
             let mut body: Vec<Line<'static>> = Vec::new();
             for para in text.split('\n') {
@@ -2262,7 +2266,9 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             && !t.meta.bili && !t.busy && t.meta.drive.is_none() && !app.comparisons.contains_key(&t.meta.id) && r.width >= 110 {
             tail.push((" compare ".into(), base, Hit::Compare));
         }
-        tail.push((" + image ".into(), base, Hit::Type("/image ".into())));
+        if r.width >= 100 {
+            tail.push((" + image ".into(), base, Hit::Type("/image ".into())));
+        }
         if t.busy && !typed {
             tail.push((" ■ stop ".into(), base.fg(pal.ink).add_modifier(Modifier::BOLD), Hit::Stop(i)));
         } else {
@@ -2305,16 +2311,15 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
     }
     edge = edge.saturating_sub(1);
     // Actions: full labels if they fit, icons alone if not.
-    let full: u16 = left.iter().map(|(_, l, _)| l.width() as u16 + 4).sum();
-    let short = x + full > edge;
+    // Labelled buttons until the row is full; the rest live behind ⋯.
     for (icon, label, hit) in left {
-        let text = if short { format!(" {icon} ") } else { format!(" {icon} {label} ") };
+        let text = format!(" {icon} {label} ");
         let w = text.width() as u16;
         if x + w > edge {
             break;
         }
         buf.set_string(x, y, &text, base.fg(pal.ink));
-        buf.set_string(x + 1, y, icon, base.fg(pal.beacon));
+        buf.set_string(x + 1, y, icon, base.fg(pal.dim));
         hits.push((Rect::new(x, y, w, 1), hit));
         x += w;
     }
