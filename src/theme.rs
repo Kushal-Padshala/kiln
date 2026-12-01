@@ -18,8 +18,6 @@ pub struct Pal {
     pub haze: Color,
     /// An unlit window / room floor.
     pub wall: Color,
-    /// Faint mashrabiya lattice drawn behind everything.
-    pub lattice: Color,
     pub code_bg: Color,
     pub code_fg: Color,
     /// Needs you: the brightest light on the block.
@@ -62,7 +60,6 @@ impl Pal {
             dim: rgb(0x92876F),
             haze: rgb(0x3A3229),
             wall: rgb(0x1C1813),
-            lattice: rgb(0x1A1611),
             code_bg: rgb(0x15120E),
             code_fg: rgb(0xE9B872),
             signal: rgb(0xFFF0C2),
@@ -91,7 +88,6 @@ impl Pal {
             dim: rgb(0x6F6452),
             haze: rgb(0xCDC3AF),
             wall: rgb(0xE2D9C7),
-            lattice: rgb(0xE6DECF),
             code_bg: rgb(0xE5DDCC),
             code_fg: rgb(0x8A4B12),
             signal: rgb(0x2A1608),

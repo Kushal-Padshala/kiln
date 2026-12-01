@@ -57,24 +57,14 @@ pub enum Hit {
     Unattach(usize),
     /// Take room's last queued message back into the composer.
     Unqueue(usize),
+    /// The sidebar's + New: open or close the agent buttons.
+    NewMenu,
+    /// Send room's composer (the rule's send button).
+    Send(usize),
+    /// Stop a background command: room, its key.
+    StopProc(usize, String),
 }
 
-/// Parse a hint label like `ctrl-k`, `tab`, `esc` into the key it names.
-pub fn hint_key(k: &str) -> Option<KeyEvent> {
-    let ev = |c, m| Some(KeyEvent::new(c, m));
-    let none = KeyModifiers::NONE;
-    match k {
-        "enter" => ev(KeyCode::Enter, none),
-        "tab" => ev(KeyCode::Tab, none),
-        "esc" => ev(KeyCode::Esc, none),
-        "←→" => ev(KeyCode::Right, none),
-        "pgup" => ev(KeyCode::PageUp, none),
-        _ => {
-            let c = k.strip_prefix("ctrl-")?.chars().next()?;
-            ev(KeyCode::Char(c), KeyModifiers::CONTROL)
-        }
-    }
-}
 
 pub struct ThreadMeta {
     pub id: ThreadId,
@@ -219,6 +209,10 @@ pub struct Thread {
     pub draft: String,
     pub draft_cur: usize,
     pub draft_attach: Vec<String>,
+    /// The agent's own checklist, latest version.
+    pub plan: Vec<(String, u8)>,
+    /// Commands the agent left running: (key to stop it, command, since).
+    pub procs: Vec<(String, String, Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -299,6 +293,8 @@ impl Thread {
             draft: String::new(),
             draft_cur: 0,
             draft_attach: Vec::new(),
+            plan: Vec::new(),
+            procs: Vec::new(),
         }
     }
 
@@ -508,6 +504,8 @@ pub struct App {
     pub left: Option<ThreadId>,
     /// The side panel shows the Open launcher instead of a thread.
     pub launcher: bool,
+    /// The sidebar shows a button per agent to start a room with.
+    pub new_open: bool,
     /// Screen areas from the last frame, for the mouse: transcript panes and rooms.
     pub panes: Vec<(Rect, usize)>,
     pub rooms: Vec<(Rect, usize)>,
@@ -595,6 +593,7 @@ impl App {
             slash: Menu::new(MenuKind::Slash),
             slash_off: false,
             menu_rows: Vec::new(),
+            new_open: false,
             hits: Vec::new(),
             drag: None,
             glide_at: None,
@@ -646,6 +645,8 @@ impl App {
         self.flash.is_some()
             || self.motion()
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
+            // Running-process clocks tick only while the Details panel shows them.
+            || (self.launcher && self.threads.iter().any(|t| !t.procs.is_empty()))
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
@@ -881,7 +882,7 @@ impl App {
             if running.contains(&t.meta.id) {
                 continue;
             }
-            if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() {
+            if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() || !t.procs.is_empty() {
                 continue;
             }
             let idle = t.since.elapsed().min(t.heard.elapsed());
@@ -1090,11 +1091,18 @@ impl App {
                     t.push(Block::Error(e));
                 }
             }
+            AgentEvent::Plan(steps) => t.plan = steps,
+            AgentEvent::ProcStart { key, command } => {
+                t.procs.retain(|p| p.0 != key);
+                t.procs.push((key, command, Instant::now()));
+            }
+            AgentEvent::ProcDone { key } => t.procs.retain(|p| p.0 != key),
             AgentEvent::Exited(why) => {
                 // A restarted thread already has a live sender; this exit is the old process.
                 if t.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                     return;
                 }
+                t.procs.clear();
                 t.tx = None;
                 t.busy = false;
                 t.starting = false;
@@ -2671,7 +2679,25 @@ impl App {
                 self.input = s;
                 self.cursor = self.input.len();
             }
-            Hit::Run(c) => self.slash(&c),
+            Hit::Run(c) => {
+                if c.starts_with("new") || c == "import" {
+                    self.new_open = false;
+                }
+                self.slash(&c)
+            }
+            Hit::NewMenu => self.new_open = !self.new_open,
+            Hit::StopProc(i, key) => {
+                if let Some(tx) = self.threads.get(i).and_then(|t| t.tx.as_ref()) {
+                    let _ = tx.send(Cmd::StopProc(key));
+                    self.say("stopping it…");
+                }
+            }
+            Hit::Send(i) => {
+                if i != self.focus {
+                    self.set_focus(i);
+                }
+                self.submit();
+            }
             Hit::Focus(i) => self.set_focus(i),
             Hit::Code { room, block, line, width } => {
                 // Which code block: count runs of code lines up to the click.

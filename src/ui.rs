@@ -24,7 +24,7 @@ use crate::md;
 use crate::provider::one_line;
 use crate::theme::{mix, Pal};
 
-const COURT_W: u16 = 38;
+const SIDE_W: u16 = 30;
 const WIDE: u16 = 120;
 /// Total width below which a panel falls back to a full-screen lane.
 const PANEL_MIN: u16 = 110;
@@ -52,11 +52,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let panel = if two { app.panel() } else { None };
     let side_view = two && !matches!(app.view, View::Chat);
     let mut main = area;
-    if wide && panel.is_none() && !side_view {
-        // The court grows with the window so the statement can be set larger.
-        let cw = (area.width / 4).clamp(COURT_W, 52);
-        let court = Rect::new(area.x, area.y, cw, area.height);
-        draw_court(f.buffer_mut(), court, app, &pal);
+    if wide && ((panel.is_none() && !side_view) || area.width >= 160) {
+        let cw = (area.width / 5).clamp(SIDE_W, 44);
+        let side = Rect::new(area.x, area.y, cw, area.height);
+        draw_side(f.buffer_mut(), side, app, &pal);
         main = Rect::new(area.x + cw, area.y, area.width - cw, area.height);
     } else if !app.threads.is_empty() {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
@@ -173,32 +172,6 @@ impl Pal {
     }
 }
 
-fn state_word(t: &Thread) -> String {
-    let secs = t.since.elapsed().as_secs();
-    let clock = clock(secs);
-    if t.needs_you() {
-        if t.approvals.len() > 1 {
-            format!("needs you ×{}", t.approvals.len())
-        } else {
-            "needs you".into()
-        }
-    } else if t.starting {
-        "waking".into()
-    } else if t.busy {
-        format!("digging {clock}")
-    } else if t.failed {
-        "failed".into()
-    } else if t.unread {
-        "news".into()
-    } else if t.tx.is_none() && t.loaded && t.blocks.is_empty() {
-        "empty".into()
-    } else if t.asleep {
-        format!("asleep {clock}")
-    } else {
-        format!("quiet {clock}")
-    }
-}
-
 fn clock(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -211,178 +184,198 @@ fn clock(secs: u64) -> String {
     }
 }
 
-// ───────────────────────────── the court ─────────────────────────────
+// ───────────────────────────── the sidebar ─────────────────────────────
 
-/// Mashrabiya: a faint diamond lattice of turned beads behind the court.
-fn lattice(buf: &mut Buffer, r: Rect, pal: &Pal) {
-    for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            let (a, b) = (x as i32 + 2 * y as i32, x as i32 - 2 * y as i32);
-            let ch = if a.rem_euclid(6) == 0 && b.rem_euclid(6) == 0 {
-                "◇"
-            } else if a.rem_euclid(6) == 0 || b.rem_euclid(6) == 0 {
-                "·"
-            } else {
-                " "
-            };
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_symbol(ch).set_fg(pal.lattice).set_bg(pal.ground);
-            }
-        }
+/// Where a room sits in the sidebar: what needs you first, then what is working.
+fn shelf(app: &App, i: usize) -> usize {
+    let t = &app.threads[i];
+    let lanes = app.lanes(t.meta.id);
+    if t.needs_you() || lanes.iter().any(|&j| app.threads[j].needs_you()) {
+        0
+    } else if t.busy || t.starting || lanes.iter().any(|&j| app.threads[j].busy) {
+        1
+    } else if t.unread || t.failed {
+        2
+    } else {
+        3
     }
 }
 
-fn draw_court(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
-    lattice(buf, Rect::new(r.x, r.y, r.width - 1, r.height), pal);
-    // Wordmark and place.
+/// The left column at ≥120 columns: a button to start a room, then every room on
+/// shelves (Needs you, Working, Done, Rooms), then buttons for what is everywhere.
+fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let side = mix(pal.ground, pal.wall, 0.45);
+    let base = Style::new().bg(side).fg(pal.ink);
+    buf.set_style(Rect::new(r.x, r.y, r.width - 1, r.height), base);
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.right() - 1, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
+    }
+    let w = r.width - 1;
+    let x = r.x + 1;
+    let inner = w.saturating_sub(2) as usize;
+    let mut y = r.y;
+    // Wordmark, place, and the New button.
+    buf.set_string(x, y, " kiln ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
+    let new_lbl = if app.new_open { " × " } else { " + New " };
+    let nx = r.x + w - new_lbl.width() as u16 - 1;
+    buf.set_string(nx, y, new_lbl, Style::new().fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
+    app.hits.push((Rect::new(nx, y, new_lbl.width() as u16, 1), Hit::NewMenu));
+    y += 1;
     let where_ = app
         .focused()
         .map(|t| t.meta.cwd.clone())
         .unwrap_or_else(|| app.cwd.clone())
         .to_string_lossy()
         .replace(&dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default(), "~");
-    buf.set_string(r.x + 2, r.y + 1, " kiln ", Style::new().fg(pal.ground).bg(pal.ink).add_modifier(Modifier::BOLD));
-    buf.set_string(r.x + 9, r.y + 1, format!(" {} ", tail(&where_, r.width as usize - 12)), Style::new().fg(pal.dim).bg(pal.ground));
-
-    // Rooms, low: rows of two, three lines each, a lattice row between.
-    let inner = r.width - 3;
-    let room_w = (inner - 1) / 2;
-    let tops = app.top();
-    let n = tops.len();
-    let max_rows = ((r.height.saturating_sub(8)) / 4).max(1) as usize;
-    let rows_needed = n.div_ceil(2);
-    let rows = rows_needed.min(max_rows);
-    let root = app.root_of(app.focus);
-    let focus_row = tops.iter().position(|&i| i == root).unwrap_or(0) / 2;
-    let first_row = if focus_row >= rows { focus_row + 1 - rows } else { 0 };
-    let rooms_h = if rows == 0 { 0 } else { rows as u16 * 4 - 1 };
-    let rooms_top = r.bottom().saturating_sub(rooms_h + 1);
-    for row in 0..rows {
-        for col in 0..2 {
-            let Some(&i) = tops.get((first_row + row) * 2 + col) else { break };
-            let rr = Rect::new(r.x + 2 + col as u16 * (room_w + 1), rooms_top + row as u16 * 4, room_w, 3);
-            draw_room(buf, rr, app, i, pal);
-            app.rooms.push((rr, i));
-        }
-    }
-    if first_row > 0 {
-        buf.set_string(r.x + 2, rooms_top.saturating_sub(1), format!(" ↑ {} more rooms ", first_row * 2), Style::new().fg(pal.dim).bg(pal.ground));
-    }
-    let hidden_below = n.saturating_sub((first_row + rows) * 2);
-    if hidden_below > 0 {
-        buf.set_string(r.x + 2, r.bottom() - 1, format!(" ↓ {hidden_below} more "), Style::new().fg(pal.dim).bg(pal.ground));
-    }
-
-    // The statement: who needs you, in big stacked words, above the rooms.
-    let (words, small, color) = statement(app, pal);
-    let top = r.y + 3;
-    let bottom = rooms_top.saturating_sub(if rows > 0 { 2 } else { 0 });
-    let room = bottom.saturating_sub(top);
-    let maxw = inner as usize;
-    // Largest scale per word that fits, shrinking until the stack fits vertically.
-    let mut cap = 3u16;
-    let layout = loop {
-        // The last word is the answer: nothing above it may be bigger.
-        let last = words.last().map(|w| fit_scale(w, maxw, cap)).unwrap_or(1).max(1);
-        let scales: Vec<u16> = words.iter().map(|w| fit_scale(w, maxw, cap.min(last))).collect();
-        let h: u16 = scales.iter().map(|&s| glyph_h(s) + 1).sum::<u16>() + 2;
-        if h <= room || cap == 1 {
-            break if h <= room { Some((scales, h)) } else { None };
-        }
-        cap -= 1;
-    };
-    if let Some((scales, h)) = layout {
-        let mut y = bottom - h;
-        // A clearing in the lattice so the words stand alone.
-        let clear = Style::new().bg(pal.ground);
-        for cy in y.saturating_sub(1)..(y + h).min(bottom + 1) {
-            buf.set_string(r.x, cy, " ".repeat(inner as usize + 2), clear);
-        }
-        for (k, (w, s)) in words.iter().zip(&scales).enumerate() {
-            if *s == 0 {
-                continue;
+    buf.set_string(x, y, tail(&where_, inner), base.fg(pal.dim));
+    y += 2;
+    if app.new_open {
+        // One button per agent; the first ready one is what typing would start.
+        buf.set_string(x, y, "START A ROOM WITH", base.fg(pal.dim));
+        y += 1;
+        let agents: Vec<(String, bool)> = app.installed.clone();
+        for (name, ok) in agents {
+            if y + 2 >= r.bottom() {
+                break;
             }
-            let st = Style::new().fg(if k + 1 == words.len() { color } else { pal.ink }).bg(pal.ground);
-            big(buf, r.x + 2, y, w, *s, st);
-            y += glyph_h(*s) + 1;
+            let st = if ok { base.fg(pal.ink) } else { base.fg(pal.haze) };
+            let lbl = format!(" ▸ {name}");
+            buf.set_string(x, y, format!("{:<inner$}", lbl), st);
+            if !ok {
+                buf.set_string(x + inner as u16 - 13, y, "not installed", base.fg(pal.haze));
+            } else {
+                app.hits.push((Rect::new(x, y, inner as u16, 1), Hit::Run(format!("new {name}"))));
+            }
+            y += 1;
         }
-        buf.set_string(r.x + 2, y + 1, format!(" {} ", fit(&small, maxw - 2)), Style::new().fg(pal.dim).bg(pal.ground));
-    } else if room >= 2 {
-        let line = format!(" {} — {} ", words.join(" ").to_lowercase(), small);
-        buf.set_string(r.x + 2, bottom - 1, fit(&line, maxw), Style::new().fg(color).bg(pal.ground));
-    }
-}
-
-fn draw_room(buf: &mut Buffer, r: Rect, app: &App, i: usize, pal: &Pal) {
-    let t = &app.threads[i];
-    let (bg, fg) = window(pal, light(t, app));
-    let focused = i == app.root_of(app.focus);
-    let base = Style::new().bg(bg).fg(fg);
-    for y in r.top()..r.bottom() {
-        buf.set_string(r.x, y, " ".repeat(r.width as usize), base);
-    }
-    let w = r.width as usize;
-    let hue = pal.hue(&t.meta.kind);
-    // The shutter: a strip of the agent's paint on the room's left edge.
-    for y in r.top()..r.bottom() {
-        buf.set_string(r.x, y, if focused { "█" } else { "▌" }, Style::new().fg(if focused { pal.ink } else { hue }).bg(bg));
-    }
-    let name = t.meta.kind.name();
-    buf.set_string(r.x + 2, r.y, fit(name, w - 3), base.add_modifier(Modifier::BOLD));
-    let title_style = if focused { base.add_modifier(Modifier::BOLD) } else { base };
-    buf.set_string(r.x + 2, r.y + 1, fit(&t.meta.title, w - 3), title_style);
-    let lanes = app.threads.iter().filter(|l| l.meta.parent == Some(t.meta.id)).count();
-    let badge = if lanes == 0 {
-        String::new()
-    } else {
-        match app.lanes_busy(t.meta.id) {
-            0 => format!(" ⑃ {lanes}"),
-            b => format!(" ⑃ {b}/{lanes}"),
+        y += 1;
+        for (lbl, cmd) in [(" ▸ in a new git worktree", "new wt"), (" ↧ import a session", "import")] {
+            if y + 2 < r.bottom() {
+                buf.set_string(x, y, lbl, base.fg(pal.dim));
+                app.hits.push((Rect::new(x, y, inner as u16, 1), Hit::Run(cmd.into())));
+                y += 1;
+            }
         }
-    };
-    let room = w.saturating_sub(3 + badge.width());
-    buf.set_string(r.x + 2, r.y + 2, fit(&state_word(t), room), base.add_modifier(Modifier::DIM));
-    if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
-        let s = format!("{}%", used * 100 / size);
-        let x = r.right().saturating_sub(s.width() as u16 + 1);
-        buf.set_string(x, r.y, s, base);
+        y += 1;
     }
-    // Lanes: how many side chats and subagents, and how many are still at work.
-    if lanes > 0 {
-        let x = r.right().saturating_sub(badge.width() as u16 + 1);
-        let st = if app.lanes_busy(t.meta.id) > 0 { base.add_modifier(Modifier::BOLD) } else { base.add_modifier(Modifier::DIM) };
-        buf.set_string(x, r.y + 2, badge, st);
-    }
-}
 
-/// What the big stacked words say, the small exact line under them, and the
-/// colour of the last word (the light that answers the question).
-fn statement(app: &App, pal: &Pal) -> (Vec<String>, String, Color) {
-    let up = |t: &Thread| t.meta.kind.name().to_uppercase();
-    if app.threads.is_empty() {
-        return (vec!["NOBODY".into(), "HOME".into()], "type to wake an agent".into(), pal.dim);
+    // Rooms by shelf.
+    let tops = app.top();
+    let mut order: Vec<(usize, usize)> = tops.iter().map(|&i| (shelf(app, i), i)).collect();
+    order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].since)));
+    let foot_h = 2u16;
+    let avail = r.bottom().saturating_sub(y + foot_h);
+    let names = ["NEEDS YOU", "WORKING", "DONE", "ROOMS"];
+    let root = app.root_of(app.focus);
+    // Rows the list needs: two per room, one per shelf heading, a gap between shelves.
+    let mut rows: Vec<(Option<usize>, Option<usize>)> = Vec::new(); // (heading shelf, room)
+    let mut last = usize::MAX;
+    for &(s, i) in &order {
+        if s != last {
+            rows.push((Some(s), None));
+            last = s;
+        }
+        rows.push((None, Some(i)));
     }
-    if let Some(t) = app.threads.iter().find(|t| t.needs_you()) {
-        let req = t.approvals.front().map(|r| r.title.clone()).unwrap_or_default();
-        let where_ = if app.focused().is_some_and(|f| std::ptr::eq(f, t)) { "y / a / n" } else { "tab" };
-        return (vec![up(t), "NEEDS".into(), "YOU".into()], format!("{where_} · {req}"), pal.signal);
+    let h_of = |r: &(Option<usize>, Option<usize>)| if r.0.is_some() { 2u16 } else { 2 };
+    // Keep the focused room on screen.
+    let fpos = rows.iter().position(|r| r.1 == Some(root)).unwrap_or(0);
+    let mut first = 0;
+    while first < fpos && rows[first..=fpos].iter().map(h_of).sum::<u16>() > avail {
+        first += 1;
     }
-    if let Some(t) = app.threads.iter().find(|t| t.failed) {
-        return (vec![up(t), "FELL".into()], fit(&t.meta.title, 40), pal.ember);
+    if first > 0 {
+        buf.set_string(x, y, format!("↑ {first} more"), base.fg(pal.dim));
+        y += 1;
     }
-    let busy: Vec<&Thread> = app.threads.iter().filter(|t| t.busy || t.starting).collect();
-    if busy.len() > 1 {
-        let names: Vec<&str> = busy.iter().map(|t| t.meta.kind.name()).collect();
-        return (vec![format!("{} ROOMS", busy.len()), "DIGGING".into()], names.join(" · "), pal.beacon);
+    let step = app.step();
+    let list_end = r.bottom() - foot_h;
+    for (k, row) in rows.iter().enumerate().skip(first) {
+        if y + 2 > list_end {
+            buf.set_string(x, list_end.saturating_sub(1), format!("↓ {} more", rows.len() - k), base.fg(pal.dim));
+            break;
+        }
+        if let Some(s) = row.0 {
+            if k > first {
+                y += 1;
+            }
+            let count = order.iter().filter(|o| o.0 == s).count();
+            let col = if s == 0 { pal.signal } else { pal.dim };
+            buf.set_string(x, y, format!("{}  {count}", names[s]), base.fg(col).add_modifier(Modifier::BOLD));
+            y += 1;
+            continue;
+        }
+        let Some(i) = row.1 else { continue };
+        let t = &app.threads[i];
+        let here = i == root;
+        let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
+        let rr = Rect::new(r.x, y, w, 2);
+        buf.set_style(rr, st);
+        if here {
+            buf.set_string(r.x, y, "▌", st.fg(pal.hue(&t.meta.kind)));
+            buf.set_string(r.x, y + 1, "▌", st.fg(pal.hue(&t.meta.kind)));
+        }
+        let (mark, mst) = if t.needs_you() {
+            ("!", Style::new().bg(pal.signal).fg(pal.on_light).add_modifier(Modifier::BOLD))
+        } else if t.busy || t.starting {
+            (SPIN[(step % 8) as usize], st.fg(pal.beacon))
+        } else if t.failed {
+            ("✗", st.fg(pal.ember))
+        } else if t.unread {
+            ("●", st.fg(pal.glow))
+        } else if t.asleep || t.tx.is_none() {
+            ("◌", st.fg(pal.haze))
+        } else {
+            ("○", st.fg(pal.dim))
+        };
+        buf.set_string(x + 1, y, mark, mst);
+        let when = clock(t.since.elapsed().as_secs());
+        let tw = inner.saturating_sub(when.width() + 4);
+        let title_st = if here || t.unread { st.add_modifier(Modifier::BOLD) } else { st };
+        buf.set_string(x + 3, y, fit(&t.meta.title, tw), title_st);
+        buf.set_string(r.x + w - when.width() as u16 - 1, y, &when, st.fg(pal.dim));
+        let mut sub = t.meta.kind.name().to_string();
+        if let Some(m) = &t.meta.model {
+            sub.push_str(" · ");
+            sub.push_str(m);
+        }
+        let n = app.threads.iter().filter(|l| l.meta.parent == Some(t.meta.id)).count();
+        let badge = if n > 0 { format!("⑃ {}/{n}", app.lanes_busy(t.meta.id)) } else { String::new() };
+        let sw = inner.saturating_sub(badge.width() + 4);
+        buf.set_string(x + 3, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.4)));
+        if !badge.is_empty() {
+            buf.set_string(r.x + w - badge.width() as u16 - 1, y + 1, &badge, st.fg(pal.dim));
+        }
+        app.rooms.push((rr, i));
+        app.hits.push((rr, Hit::Focus(i)));
+        y += 2;
     }
-    if let Some(t) = busy.first() {
-        let secs = t.since.elapsed().as_secs();
-        return (vec![up(t), "IS".into(), "DIGGING".into()], format!("{} · {}", t.meta.title, clock(secs)), pal.beacon);
+    if tops.is_empty() && !app.new_open {
+        buf.set_string(x, y, "No rooms yet.", base.fg(pal.ink).add_modifier(Modifier::BOLD));
+        buf.set_string(x, y + 1, fit("Press + New, or just type.", inner), base.fg(pal.dim));
     }
-    if let Some(t) = app.threads.iter().find(|t| t.unread) {
-        return (vec![up(t), "IS".into(), "DONE".into()], t.meta.title.clone(), mix(pal.glow, pal.ink, 0.4));
+
+    // Footer: what is everywhere, as buttons.
+    let fy = r.bottom() - 1;
+    let open = app.todos.iter().filter(|t| !t.done).count();
+    let spend: f64 = app.threads.iter().map(|t| t.meta.spend).sum();
+    let dark = pal.ground == Pal::night().ground;
+    let items: Vec<(String, Hit)> = vec![
+        (format!(" ☐ {open} "), Hit::Run("todo".into())),
+        (format!(" $ {spend:.2} "), Hit::Run("cost".into())),
+        (" ↧ ".into(), Hit::Run("import".into())),
+        ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
+    ];
+    let mut fx = x;
+    for (lbl, hit) in items {
+        let lw = lbl.width() as u16;
+        if fx + lw > r.x + w {
+            break;
+        }
+        buf.set_string(fx, fy, &lbl, Style::new().bg(pal.wall).fg(pal.ink));
+        app.hits.push((Rect::new(fx, fy, lw, 1), hit));
+        fx += lw + 1;
     }
-    (vec!["ALL".into(), "QUIET".into()], match app.threads.len() { 1 => "one room · /new for another".to_string(), n => format!("{n} rooms · tab to walk") }, pal.dim)
 }
 
 /// One-row strip of windows for narrow terminals.
@@ -706,9 +699,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             app.hits.extend(hits);
         }
     }
-    if let Some(h) = draw_rule(buf, rule, app, ti, live && two, pal) {
-        app.hits.push(h);
-    }
+    let rh = draw_rule(buf, rule, app, ti, live, two, pal);
+    app.hits.extend(rh);
     let skip = input_lines.len().saturating_sub(input_h as usize);
     for (k, l) in input_lines.iter().skip(skip).enumerate() {
         buf.set_line(input.x + 2, input.y + k as u16, l, input.width.saturating_sub(3));
@@ -749,63 +741,167 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The empty panel: what can open beside this room, and the lanes it has.
 fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    let w = r.width.saturating_sub(8).min(60);
-    let x = r.x + (r.width.saturating_sub(w)) / 2;
-    let mut y = r.y + (r.height / 6).min(8);
+    let x = r.x + 2;
+    let w = r.width.saturating_sub(4);
+    let wu = w as usize;
+    let mut y = r.y;
     let dim = Style::new().fg(pal.dim);
     let ink = Style::new().fg(pal.ink);
+    let head = Style::new().fg(pal.dim).add_modifier(Modifier::BOLD);
+    let btn = Style::new().bg(pal.wall).fg(pal.ink);
     let t = &app.threads[root];
-    let rows_needed = 4 + 7;
-    if r.height < rows_needed {
-        y = r.y + 1;
-    }
     let hue = pal.hue(&t.meta.kind);
-    buf.set_string(x, y, "▌", Style::new().fg(hue));
-    buf.set_string(x + 2, y, fit(&t.meta.title, w as usize - 2), ink.add_modifier(Modifier::BOLD));
+    let step = app.step();
+    let bottom = r.bottom();
+    buf.set_string(x - 2, y, "▌", Style::new().fg(hue));
+    buf.set_string(x, y, fit(&format!("Details · {}", t.meta.title), wu.saturating_sub(4)), ink.add_modifier(Modifier::BOLD));
+    buf.set_string(r.right() - 4, y, " × ", dim);
+    hits.push((Rect::new(r.right() - 4, y, 3, 1), Hit::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
     y += 1;
     let cwd = t.meta.cwd.to_string_lossy().replace(&std::env::var("HOME").unwrap_or_default(), "~");
-    buf.set_string(x + 2, y, tail(&cwd, w as usize - 2), dim);
+    let mut sub = format!("{} · {}", t.meta.kind.name(), tail(&cwd, wu.saturating_sub(20)));
+    if let Some(b) = &t.meta.branch {
+        sub.push_str(&format!(" · ⑂ {b}"));
+    }
+    buf.set_string(x, y, fit(&sub, wu), dim);
     y += 2;
-    buf.set_string(x, y, "Open", dim);
-    y += 1;
+
+    // Buttons, wrapped, each with its launcher key.
     let items: [(&str, &str, char); 7] = [
         ("◇", "Side chat", 's'),
-        ("⑂", "Fork chat", 'k'),
+        ("⑂", "Fork", 'k'),
         ("Δ", "Changes", 'c'),
-        ("☐", "Todo & reminders", 't'),
+        ("☐", "Todo", 't'),
         ("$", "Usage", 'u'),
-        ("↧", "Import a session", 'h'),
+        ("↧", "Import", 'h'),
         ("▤", "Another room", 'r'),
     ];
+    let mut bx = x;
     for (g, label, key) in items {
-        if y + 1 >= r.bottom() {
-            break;
+        let s = format!(" {g} {label} ");
+        let bw = s.width() as u16;
+        if bx + bw > x + w {
+            bx = x;
+            y += 2;
         }
-        buf.set_string(x, y, g, dim);
-        buf.set_string(x + 3, y, label, ink);
-        let k = format!(" {} ", key.to_ascii_uppercase());
-        buf.set_string(x + w - 3, y, &k, Style::new().fg(pal.dim).bg(pal.wall));
-        hits.push((Rect::new(x, y, w, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))));
+        if y >= bottom {
+            return hits;
+        }
+        buf.set_string(bx, y, &s, btn);
+        buf.set_string(bx + 1, y, g, btn.fg(pal.beacon));
+        hits.push((Rect::new(bx, y, bw, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))));
+        bx += bw + 1;
+    }
+    y += 2;
+
+    let section = |buf: &mut Buffer, y: &mut u16, title: String| {
+        if *y < bottom {
+            buf.set_string(x, *y, title, head);
+        }
+        *y += 1;
+    };
+    let row = |buf: &mut Buffer, y: u16, mark: &str, mst: Style, text: &str, right: &str| {
+        buf.set_string(x, y, mark, mst);
+        let rw = right.width();
+        buf.set_string(x + 2, y, fit(text, wu.saturating_sub(rw + 4)), ink);
+        buf.set_string(x + w - rw as u16, y, right, dim);
+    };
+
+    // Running: commands the agent left going.
+    if !t.procs.is_empty() {
+        section(buf, &mut y, format!("RUNNING  {}", t.procs.len()));
+        for (key, cmd, since) in &t.procs {
+            if y + 1 >= bottom {
+                break;
+            }
+            let right = format!("{}  ■ stop", clock(since.elapsed().as_secs()));
+            row(buf, y, SPIN[(step % 8) as usize], dim.fg(pal.beacon), cmd, &right);
+            hits.push((Rect::new(x + w - 6, y, 6, 1), Hit::StopProc(root, key.clone())));
+            y += 1;
+        }
         y += 1;
     }
+
+    // Plan: the agent's own checklist.
+    if !t.plan.is_empty() {
+        let done = t.plan.iter().filter(|p| p.1 == 2).count();
+        section(buf, &mut y, format!("PLAN  {done}/{}", t.plan.len()));
+        // Long plans fold around the step in progress.
+        let cur = t.plan.iter().position(|p| p.1 != 2).unwrap_or(t.plan.len().saturating_sub(1));
+        let room = (bottom.saturating_sub(y + 8) as usize).clamp(3, 10);
+        let first = cur.saturating_sub(room / 3).min(t.plan.len().saturating_sub(room));
+        if first > 0 && y < bottom {
+            buf.set_string(x + 2, y, format!("{first} earlier"), dim);
+            y += 1;
+        }
+        for (k, (step_s, st)) in t.plan.iter().enumerate().skip(first).take(room) {
+            if y >= bottom {
+                break;
+            }
+            let (m, ms) = match st { 2 => ("✓", dim.fg(pal.ok)), 1 => ("▸", dim.fg(pal.beacon)), _ => ("○", dim) };
+            buf.set_string(x, y, m, ms);
+            let st2 = if *st == 2 { dim } else if *st == 1 { ink.add_modifier(Modifier::BOLD) } else { ink };
+            buf.set_string(x + 2, y, fit(step_s, wu.saturating_sub(2)), st2);
+            y += 1;
+            let _ = k;
+        }
+        let later = t.plan.len().saturating_sub(first + room);
+        if later > 0 && y < bottom {
+            buf.set_string(x + 2, y, format!("{later} later"), dim);
+            y += 1;
+        }
+        y += 1;
+    }
+
+    // Subagents: running first; finished ones fold.
     let lanes = app.lanes(t.meta.id);
-    if !lanes.is_empty() && y + 3 < r.bottom() {
-        y += 1;
-        buf.set_string(x, y, "Lanes", dim);
-        y += 1;
-        for j in lanes {
-            if y + 1 >= r.bottom() {
+    let (mut subs, sides): (Vec<usize>, Vec<usize>) = lanes.into_iter().partition(|&j| app.threads[j].meta.lane.is_some());
+    if !subs.is_empty() {
+        subs.sort_by_key(|&j| !(app.threads[j].busy || app.threads[j].starting));
+        let busy = subs.iter().filter(|&&j| app.threads[j].busy || app.threads[j].starting).count();
+        section(buf, &mut y, format!("SUBAGENTS  {busy} running · {} total", subs.len()));
+        let show = if busy > 0 { busy.max(3) } else { 4 };
+        for &j in subs.iter().take(show) {
+            if y >= bottom {
                 break;
             }
             let l = &app.threads[j];
-            let g = if l.busy || l.starting { "◌" } else if l.meta.lane.is_some() { "✓" } else { "◇" };
-            buf.set_string(x, y, g, dim);
-            buf.set_string(x + 3, y, fit(&l.meta.title, w as usize - 12), if l.unread { ink.add_modifier(Modifier::BOLD) } else { ink });
-            buf.set_string(x + w - 7, y, fit(l.meta.kind.name(), 7), dim);
+            let (m, ms) = if l.busy || l.starting {
+                (SPIN[((step + j as u64) % 8) as usize], dim.fg(pal.beacon))
+            } else if l.meta.done == Some(false) || l.failed {
+                ("✗", dim.fg(pal.ember))
+            } else {
+                ("✓", dim.fg(pal.ok))
+            };
+            let right = format!("{}  {}", l.meta.model.clone().unwrap_or_default(), clock(l.since.elapsed().as_secs()));
+            row(buf, y, m, ms, &l.meta.title, right.trim());
             hits.push((Rect::new(x, y, w, 1), Hit::Focus(j)));
             y += 1;
         }
+        if subs.len() > show && y < bottom {
+            buf.set_string(x + 2, y, format!("{} finished", subs.len() - show), dim);
+            y += 1;
+        }
+        y += 1;
     }
+
+    // Side chats and forks.
+    section(buf, &mut y, if sides.is_empty() { "SIDE CHATS".into() } else { format!("SIDE CHATS  {}", sides.len()) });
+    for &j in sides.iter().rev().take(6) {
+        if y >= bottom {
+            break;
+        }
+        let l = &app.threads[j];
+        let (m, ms) = if l.busy || l.starting { (SPIN[(step % 8) as usize], dim.fg(pal.beacon)) } else if l.unread { ("●", dim.fg(pal.glow)) } else { ("◇", dim) };
+        row(buf, y, m, ms, &l.meta.title, &clock(l.since.elapsed().as_secs()));
+        hits.push((Rect::new(x, y, w, 1), Hit::Focus(j)));
+        y += 1;
+    }
+    if sides.is_empty() && y < bottom {
+        buf.set_string(x, y, "Ask something on the side without derailing the room.", dim);
+        y += 1;
+    }
+    let _ = y;
     hits
 }
 
@@ -1589,24 +1685,51 @@ fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) -> Vec<(
     hits
 }
 
-fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, lit: bool, pal: &Pal) -> Option<(Rect, Hit)> {
+fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool, two: bool, pal: &Pal) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
     // The live composer's rule is brighter when two columns compete for it.
-    let line = if lit { pal.dim } else { pal.haze };
+    let line = if live && two { pal.dim } else { pal.haze };
     buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
-    let t = i.and_then(|i| app.threads.get(i))?;
+    let Some(i) = i.filter(|&i| i < app.threads.len()) else { return hits };
+    let t = &app.threads[i];
     let label = format!(" to {} ", t.meta.kind.name());
     let st = Style::new().fg(pal.hue(&t.meta.kind));
     buf.set_string(r.x + 2, r.y, &label, st);
-    if t.queue.is_empty() {
-        return None;
+    let mut x = r.x + 2 + label.width() as u16;
+    if !t.queue.is_empty() {
+        // "· 2 queued ×": click takes the last queued message back into the composer.
+        let q = format!("· {} queued ", t.queue.len());
+        buf.set_string(x, r.y, &q, st);
+        let xx = x + q.width() as u16;
+        buf.set_string(xx, r.y, " × ", Style::new().fg(pal.on_light).bg(pal.hue(&t.meta.kind)));
+        hits.push((Rect::new(x, r.y, q.width() as u16 + 3, 1), Hit::Unqueue(i)));
+        x = xx + 4;
     }
-    // "· 2 queued ×": click takes the last queued message back into the composer.
-    let x = r.x + 2 + label.width() as u16;
-    let q = format!("· {} queued ", t.queue.len());
-    buf.set_string(x, r.y, &q, st);
-    let xx = x + q.width() as u16;
-    buf.set_string(xx, r.y, " × ", Style::new().fg(pal.on_light).bg(pal.hue(&t.meta.kind)));
-    Some((Rect::new(x, r.y, q.width() as u16 + 3, 1), Hit::Unqueue(i?)))
+    // Right end: attach, then send (or stop while the agent works).
+    let lane = t.meta.lane.is_some();
+    let typed = if live { !app.input.trim().is_empty() } else { !t.draft.trim().is_empty() };
+    let mut btns: Vec<(&str, Style, Hit)> = Vec::new();
+    if !lane {
+        btns.push((" + image ", Style::new().bg(pal.wall).fg(pal.dim), Hit::Type("/image ".into())));
+        if t.busy && !typed {
+            btns.push((" ■ stop ", Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
+        } else {
+            let st = if typed { Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { Style::new().bg(pal.wall).fg(pal.dim) };
+            let lbl = if t.busy { " queue ⏎ " } else { " send ⏎ " };
+            btns.push((lbl, st, Hit::Send(i)));
+        }
+    }
+    let mut rx = r.right().saturating_sub(1);
+    for (lbl, st, hit) in btns.into_iter().rev() {
+        let w = lbl.width() as u16;
+        if rx < x + w + 1 {
+            break;
+        }
+        rx -= w + 1;
+        buf.set_string(rx, r.y, lbl, st);
+        hits.push((Rect::new(rx, r.y, w, 1), hit));
+    }
+    hits
 }
 
 /// Composer lines with a hard wrap at `w`; returns the cursor (col, row).
@@ -1680,54 +1803,103 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         buf.set_string(r.x + 2, r.y, fit(s, r.width as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD));
         return hits;
     }
-    let keys: &[(&str, &str)] = if matches!(app.view, View::Todo { .. }) {
-        &[("enter", "add"), ("space", "tick"), ("del", "remove"), ("↑↓", "select"), ("tab", "this project / all"), ("esc", "back")]
-    } else if matches!(app.view, View::Usage { .. }) {
-        &[("←→", "period"), ("tab", "this project / all"), ("↑↓", "scroll"), ("esc", "back")]
-    } else if matches!(app.view, View::Diff { .. }) {
-        &[("/commit", "msg"), ("/push", ""), ("/pr", ""), ("esc", "back"), ("pgup", "dig")]
-    } else if app.launcher {
-        &[("s", "side chat"), ("k", "fork"), ("c", "changes"), ("t", "todo"), ("h", "import"), ("r", "another room"), ("esc", "close")]
-    } else if app.split.is_some() && app.split != app.threads.get(app.focus).map(|t| t.meta.id) {
-        &[("enter", "send"), ("ctrl-o", "other side"), ("ctrl-\\", "close panel"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
-    } else if app.split.is_some() {
-        &[("enter", "send"), ("ctrl-o", "other side"), ("esc", "to the room"), ("ctrl-l", "next lane"), ("ctrl-\\", "close panel"), ("ctrl-k", "menu"), ("ctrl-p", "model")]
-    } else {
-        &[("enter", "send"), ("ctrl-k", "menu"), ("ctrl-p", "model"), ("/", "commands"), ("tab", "next room"), ("ctrl-\\", "open"), ("ctrl-y", "copy"), ("ctrl-c", "stop")]
-    };
-    let mut spans: Vec<Span> = Vec::new();
-    let mut x = r.x + 2;
-    let mut hit = |x: &mut u16, w: usize, gap: u16, h: Option<Hit>| {
-        if let Some(h) = h.filter(|_| *x < r.right()) {
-            hits.push((Rect::new(*x, r.y, (w as u16).min(r.right() - *x), 1), h));
+    let key = |c: KeyCode, m: KeyModifiers| Hit::Key(KeyEvent::new(c, m));
+    let none = KeyModifiers::NONE;
+    let ctrl = KeyModifiers::CONTROL;
+    let run = |s: &str| Hit::Run(s.into());
+    // The toolbar: every action of the current view as a button.
+    let mut left: Vec<(&str, &str, Hit)> = Vec::new();
+    let mut right: Vec<(String, Hit)> = Vec::new();
+    match &app.view {
+        View::Todo { .. } => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("+", "Add", key(KeyCode::Enter, none)),
+                ("☐", "Tick", key(KeyCode::Char(' '), none)),
+                ("×", "Remove", key(KeyCode::Delete, none)),
+                ("⇄", "This project / all", key(KeyCode::Tab, none)),
+            ];
         }
-        *x = x.saturating_add(w as u16 + gap);
-    };
+        View::Usage { .. } => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("◂", "Earlier", key(KeyCode::Left, none)),
+                ("▸", "Later", key(KeyCode::Right, none)),
+                ("⇄", "This project / all", key(KeyCode::Tab, none)),
+            ];
+        }
+        View::Diff { turn, .. } => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("⟲", if *turn { "Show all uncommitted" } else { "Show this turn" }, key(KeyCode::Char('d'), ctrl)),
+                ("✓", "Commit", Hit::Type("/commit ".into())),
+                ("↑", "Push", run("push")),
+                ("⇡", "Pull request", run("pr")),
+            ];
+        }
+        View::Chat if app.launcher => {
+            left = vec![("←", "Close", key(KeyCode::Esc, none))];
+        }
+        View::Chat if app.threads.is_empty() => {
+            left = vec![("+", "New room", Hit::NewMenu), ("↧", "Import a session", run("import")), ("$", "Usage", run("cost"))];
+        }
+        View::Chat => {
+            let lane = app.focused().is_some_and(|t| t.meta.lane.is_some());
+            if app.split.is_some() {
+                left.push(("×", "Close panel", key(KeyCode::Char('\\'), ctrl)));
+            }
+            if !lane {
+                left.push(("◇", "Side chat", run("side")));
+                left.push(("⑂", "Fork", run("fork")));
+            }
+            left.push(("Δ", "Changes", run("diff")));
+            left.push(("☐", "Todo", run("todo")));
+            left.push(("▸", "Details", key(KeyCode::Char('\\'), ctrl)));
+            left.push(("⋯", "More", key(KeyCode::Char('k'), ctrl)));
+            if let Some(t) = app.focused() {
+                let m = t.meta.model.clone().unwrap_or_else(|| "default".into());
+                right.push((format!(" {} · {} ▾ ", t.meta.kind.name(), fit(&m, 18)), key(KeyCode::Char('p'), ctrl)));
+            }
+        }
+    }
+    let mut x = r.x + 1;
     // Point at another room that is signalling.
     if let Some((i, o)) = app.threads.iter().enumerate().find(|(i, t)| *i != app.focus && t.needs_you()) {
-        let s = format!(" tab → {} needs you ", o.meta.kind.name());
-        hit(&mut x, s.width(), 2, Some(Hit::Focus(i)));
-        spans.push(Span::styled(s, Style::new().fg(pal.on_light).bg(pal.signal)));
-        spans.push(Span::raw("  "));
-    }
-    for (k, v) in keys {
-        let action = match *k {
-            "/" => Some(Hit::Type("/".into())),
-            "/commit" => Some(Hit::Type("/commit ".into())),
-            "/push" => Some(Hit::Run("push".into())),
-            "/pr" => Some(Hit::Run("pr".into())),
-            k if k.chars().count() == 1 => k.chars().next().map(|c| Hit::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))),
-            k => crate::app::hint_key(k).map(Hit::Key),
-        };
-        let w = k.width() + if v.is_empty() { 0 } else { v.width() + 1 };
-        hit(&mut x, w, 3, action);
-        spans.push(Span::styled(k.to_string(), Style::new().fg(pal.ink)));
-        if !v.is_empty() {
-            spans.push(Span::styled(format!(" {v}"), Style::new().fg(pal.dim)));
+        let s = format!(" ! {} needs you ", o.meta.kind.name());
+        let w = s.width() as u16;
+        if x + w < r.right() {
+            buf.set_string(x, r.y, &s, Style::new().fg(pal.on_light).bg(pal.signal).add_modifier(Modifier::BOLD));
+            hits.push((Rect::new(x, r.y, w, 1), Hit::Focus(i)));
+            x += w + 2;
         }
-        spans.push(Span::raw("   "));
     }
-    buf.set_line(r.x + 2, r.y, &Line::from(spans), r.width.saturating_sub(3));
+    let right_w: u16 = right.iter().map(|r| r.0.width() as u16 + 1).sum();
+    let avail = r.right().saturating_sub(x + right_w + 1);
+    // Labels when they fit, else icons only, so nothing silently disappears.
+    let full: u16 = left.iter().map(|(i, l, _)| (i.width() + l.width() + 3) as u16 + 1).sum();
+    let short = full > avail;
+    let btn = Style::new().bg(pal.wall).fg(pal.ink);
+    for (icon, label, hit) in left {
+        let s = if short { format!(" {icon} ") } else { format!(" {icon} {label} ") };
+        let w = s.width() as u16;
+        if x + w > r.right().saturating_sub(right_w) {
+            break;
+        }
+        buf.set_string(x, r.y, &s, btn);
+        buf.set_string(x + 1, r.y, icon, btn.fg(pal.beacon));
+        hits.push((Rect::new(x, r.y, w, 1), hit));
+        x += w + 1;
+    }
+    let mut rx = r.right().saturating_sub(right_w);
+    for (s, hit) in right {
+        let w = s.width() as u16;
+        if rx < x {
+            break;
+        }
+        buf.set_string(rx, r.y, &s, Style::new().fg(pal.dim));
+        hits.push((Rect::new(rx, r.y, w, 1), hit));
+        rx += w + 1;
+    }
     hits
 }
 

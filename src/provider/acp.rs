@@ -90,7 +90,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
                         }
                     }
-                    Cmd::SetEffort(_) => {}
+                    Cmd::SetEffort(_) | Cmd::StopProc(_) => {}
                     Cmd::SetModel(m) => {
                         if let Some(s) = &session {
                             let req = send_req(&mut pending, "session/set_config_option",
@@ -319,6 +319,25 @@ fn update(u: &Value, emit: &Emitter) {
                 detail: preview(&u["rawInput"]),
             });
             finish_if_done(u, id, emit);
+        }
+        // ACP's plan: entries with content and status pending | in_progress | completed.
+        "plan" => {
+            let steps = u["entries"]
+                .as_array()
+                .map(|es| {
+                    es.iter()
+                        .map(|e| {
+                            let st = match e["status"].as_str().unwrap_or("") {
+                                "completed" => 2,
+                                "in_progress" => 1,
+                                _ => 0,
+                            };
+                            (e["content"].as_str().unwrap_or("").to_string(), st)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            emit.send(AgentEvent::Plan(steps));
         }
         "usage_update" => {
             if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {

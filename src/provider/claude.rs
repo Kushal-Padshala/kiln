@@ -82,6 +82,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"interrupt"}})).await?;
                     }
+                    Cmd::StopProc(task) => {
+                        p.send(&json!({"type":"control_request","request_id":format!("kiln-stop-{seq}"),
+                            "request":{"subtype":"stop_task","task_id":task}})).await?;
+                    }
                     Cmd::SetModel(m) => {
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"set_model","model":m}})).await?;
@@ -135,7 +139,15 @@ fn handle(
         return None;
     }
     match v["type"].as_str()? {
-        // Background shell commands are tasks too (task_type local_bash); only agents get a lane.
+        // Background shell commands are tasks too (task_type local_bash): they go to the
+        // room's process list, keyed by task id, which is what stop_task takes.
+        "system" if v["subtype"] == "task_started" && v["task_type"] == "local_bash" => {
+            let task = v["task_id"].as_str().unwrap_or("").to_string();
+            let tool = v["tool_use_id"].as_str().unwrap_or("");
+            let command = tasks.remove(&format!("cmd:{tool}")).or_else(|| v["description"].as_str().map(String::from)).unwrap_or_else(|| "command".into());
+            tasks.insert(format!("bash:{task}"), String::new());
+            emit.send(AgentEvent::ProcStart { key: task, command });
+        }
         "system" if v["subtype"] == "task_started" && (v["task_type"] == "local_agent" || v["subagent_type"].is_string()) => {
             let key = v["tool_use_id"].as_str().unwrap_or("").to_string();
             if let Some(task) = v["task_id"].as_str() {
@@ -147,6 +159,16 @@ fn handle(
                 agent: v["subagent_type"].as_str().unwrap_or("agent").into(),
                 prompt: v["prompt"].as_str().unwrap_or("").into(),
             });
+        }
+        "system" if matches!(v["subtype"].as_str(), Some("task_updated" | "task_notification"))
+            && v["task_id"].as_str().is_some_and(|t| tasks.contains_key(&format!("bash:{t}"))) =>
+        {
+            let st = v["patch"]["status"].as_str().or(v["status"].as_str()).unwrap_or("");
+            if v["subtype"] == "task_notification" || !matches!(st, "running" | "pending" | "") {
+                let task = v["task_id"].as_str().unwrap_or("").to_string();
+                tasks.remove(&format!("bash:{task}"));
+                emit.send(AgentEvent::ProcDone { key: task });
+            }
         }
         "system" if v["subtype"] == "task_updated" => {
             let st = v["patch"]["status"].as_str().unwrap_or("");
@@ -216,6 +238,20 @@ fn handle(
             // Text already arrived as deltas; only tool calls matter here.
             for b in v["message"]["content"].as_array()? {
                 if b["type"] == "tool_use" {
+                    let input = &b["input"];
+                    // A background command's own text, for its row in the process list.
+                    if input["run_in_background"] == true {
+                        if let Some(c) = input["command"].as_str() {
+                            tasks.insert(format!("cmd:{}", b["id"].as_str().unwrap_or("")), one_line(c, 200));
+                        }
+                    }
+                    if b["name"] == "TodoWrite" {
+                        let steps = input["todos"].as_array().into_iter().flatten().map(|t| {
+                            let st = match t["status"].as_str() { Some("completed") => 2, Some("in_progress") => 1, _ => 0 };
+                            (t["content"].as_str().unwrap_or("").to_string(), st)
+                        }).collect();
+                        emit.send(AgentEvent::Plan(steps));
+                    }
                     emit.send(AgentEvent::ToolStart {
                         id: b["id"].as_str().unwrap_or("").into(),
                         title: b["name"].as_str().unwrap_or("tool").to_lowercase(),

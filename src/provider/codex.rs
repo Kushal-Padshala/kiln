@@ -38,6 +38,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
     // Child threads (spawned subagents) reporting on this connection, by thread id.
     let mut lanes: std::collections::HashSet<String> = Default::default();
+    // Command items not yet completed: item id → (process key, command, announced as background).
+    let mut open_cmds: std::collections::HashMap<String, (String, String, bool)> = Default::default();
 
     loop {
         tokio::select! {
@@ -68,6 +70,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                     }
                     Cmd::Answer { token, value } => {
                         p.send(&json!({"jsonrpc":"2.0","id":token,"result":{"decision":value}})).await?;
+                    }
+                    Cmd::StopProc(process) => {
+                        if let Some(t) = &thread_id {
+                            next_id += 1;
+                            p.send(&json!({"jsonrpc":"2.0","id":next_id,"method":"thread/backgroundTerminals/terminate",
+                                "params":{"threadId":t,"processId":process}})).await?;
+                        }
                     }
                 }
             }
@@ -165,6 +174,28 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                     continue;
                 }
 
+                // Commands still open when the turn ends keep running in the background.
+                if params["threadId"].as_str() == thread_id.as_deref() || params["threadId"].is_null() {
+                    let it = &params["item"];
+                    if it["type"] == "commandExecution" {
+                        let id = it["id"].as_str().unwrap_or("").to_string();
+                        let key = it["processId"].as_str().map(String::from).unwrap_or_else(|| id.clone());
+                        if method == "item/started" {
+                            open_cmds.insert(id, (key, one_line(it["command"].as_str().unwrap_or("command"), 200), false));
+                        } else if method == "item/completed" {
+                            if let Some((key, _, true)) = open_cmds.remove(&id) {
+                                emit.send(AgentEvent::ProcDone { key });
+                            }
+                        }
+                    } else if method == "turn/completed" {
+                        for (key, cmd, bg) in open_cmds.values_mut() {
+                            if !*bg {
+                                *bg = true;
+                                emit.send(AgentEvent::ProcStart { key: key.clone(), command: cmd.clone() });
+                            }
+                        }
+                    }
+                }
                 route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes);
             }
         }
@@ -276,6 +307,13 @@ fn notification(method: &str, p: &Value, emit: &dyn Sink, turn_id: &mut Option<S
     match method {
         "turn/started" => *turn_id = p["turn"]["id"].as_str().map(String::from),
         "turn/diff/updated" => emit.send(AgentEvent::TurnDiff),
+        "turn/plan/updated" => {
+            let steps = p["plan"].as_array().into_iter().flatten().map(|s| {
+                let st = match s["status"].as_str() { Some("completed") => 2, Some("inProgress") => 1, _ => 0 };
+                (s["step"].as_str().unwrap_or("").to_string(), st)
+            }).collect();
+            emit.send(AgentEvent::Plan(steps));
+        }
         "item/agentMessage/delta" => {
             if let Some(d) = p["delta"].as_str() {
                 emit.send(AgentEvent::TextDelta(d.into()));

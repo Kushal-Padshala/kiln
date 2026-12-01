@@ -6,6 +6,7 @@ Prompt commands (first word):
   big [R]      ~50 KB markdown reply with code fences, R chunks/s (default: as fast as possible)
   tools K      K tool calls, then a short reply
   code         a short reply with two fenced code blocks
+  plan         sends an ACP plan, advancing one step at a time
   ask          asks permission for a command, then replies with the answer
   anything else: replies "ok"
 """
@@ -55,6 +56,15 @@ for line in sys.stdin:
                 chunk(sid, s[i:i + 24])
                 if rate:
                     time.sleep(1 / rate)
+        elif cmd == "plan":
+            steps = ["read the code", "write the patch", "run the tests", "summarize"]
+            for k in range(len(steps) + 1):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "plan", "entries": [{"content": s, "priority": "medium",
+                    "status": "completed" if j < k else ("in_progress" if j == k else "pending")}
+                    for j, s in enumerate(steps)]}}})
+                time.sleep(0.3)
+            chunk(sid, "planned")
         elif cmd == "code":
             chunk(sid, "First:\n\n```sh\necho one\n```\n\nSecond:\n\n```python\nprint('two')\nprint('three')\n```\n\ndone")
         elif cmd == "ask":

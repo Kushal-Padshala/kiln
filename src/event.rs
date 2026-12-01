@@ -76,6 +76,11 @@ pub enum AgentEvent {
     LaneDone { key: String, ok: bool, summary: String },
     /// The whole turn's diff, when the agent reports one itself (codex).
     TurnDiff,
+    /// The agent's own checklist: (step, 0 pending | 1 doing | 2 done).
+    Plan(Vec<(String, u8)>),
+    /// A command the agent left running in the background. `key` stops it.
+    ProcStart { key: String, command: String },
+    ProcDone { key: String },
 }
 
 /// What the UI asks a provider to do.
@@ -88,6 +93,8 @@ pub enum Cmd {
     /// Reasoning effort for the next turn and after.
     SetEffort(String),
     Answer { token: Value, value: Value },
+    /// Stop a background command by the key from `ProcStart`.
+    StopProc(String),
 }
 
 /// Everything the main loop can receive besides terminal input.
