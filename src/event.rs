@@ -113,4 +113,6 @@ pub enum Msg {
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.
     Check(ThreadId, u64, bool, String),
+    /// A request from `kiln mcp` over the room socket (agent_start / agent_status).
+    Delegate(serde_json::Value, tokio::sync::oneshot::Sender<serde_json::Value>),
 }

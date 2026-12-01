@@ -21,7 +21,7 @@ enum Purpose {
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     // kiln's todo/reminder tools, offered to the agent as a stdio MCP server.
-    let mcp = match crate::todo::server(&spec.cwd) {
+    let mcp = match crate::todo::server(&spec.cwd, &spec.link) {
         Some((exe, a, env)) => json!([{"name":"kiln","command":exe,"args":a,
             "env":env.into_iter().map(|(k, v)| json!({"name":k,"value":v})).collect::<Vec<_>>()}]),
         None => json!([]),
@@ -270,7 +270,7 @@ fn own_tool_allow(params: &Value) -> Option<String> {
         return None;
     }
     let name = tc["name"].as_str().or(tc["toolName"].as_str())?;
-    let ours = crate::todo::TOOLS.iter().any(|t| name == format!("mcp_kiln_{t}") || name == format!("mcp__kiln__{t}") || name == format!("kiln.{t}"));
+    let ours = crate::todo::allowed().any(|t| name == format!("mcp_kiln_{t}") || name == format!("mcp__kiln__{t}") || name == format!("kiln.{t}"));
     if !ours {
         return None;
     }

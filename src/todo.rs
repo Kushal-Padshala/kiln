@@ -202,16 +202,67 @@ pub fn when_label(due: i64, now: i64, off: i64) -> String {
 // ---------------------------------------------------------------- MCP server
 
 /// How an agent should start kiln's MCP server for a room in `cwd`.
-pub fn server(cwd: &Path) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
+/// `link` adds env for the agent tools (kiln's socket and the asking room); a delegated
+/// room gets none, so it can't hand work on again.
+pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<String>, Vec<(String, String)>)> {
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
     let args = vec!["mcp".to_string(), "--project".to_string(), project_of(cwd)];
-    let env = vec![("KILN_DATA".to_string(), crate::store::data_dir().to_string_lossy().into_owned())];
+    let mut env = vec![("KILN_DATA".to_string(), crate::store::data_dir().to_string_lossy().into_owned())];
+    env.extend(link.iter().cloned());
     Some((exe, args, env))
 }
 
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
+/// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
+pub const AGENT_TOOLS: [&str; 2] = ["agent_start", "agent_wait"];
+
+/// Every tool the agents may call without their own prompt.
+pub fn allowed() -> impl Iterator<Item = &'static str> {
+    TOOLS.iter().chain(AGENT_TOOLS.iter()).copied()
+}
+
+fn agent_tools() -> Value {
+    json!([
+        {"name":"agent_start","description":"Hand a task to another coding agent the user is signed in to (for example codex, claude, agy, opencode), running beside you in kiln as a side chat the user can watch. Use when the user asks you to have, ask or use another agent, or when a second opinion or parallel work from a different model helps. The user approves each hand-off in kiln. Returns an id at once; then call agent_wait with it until the status is done.",
+         "inputSchema":{"type":"object","properties":{
+            "agent":{"type":"string","description":"Which agent: codex, claude, agy, opencode, cursor, copilot, grok, or another the user set up."},
+            "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."}},
+          "required":["agent","task"]}},
+        {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again.",
+         "inputSchema":{"type":"object","properties":{
+            "id":{"type":"integer"},
+            "seconds":{"type":"integer","description":"How long to wait, at most 45 (default 40)."}},
+          "required":["id"]}}
+    ])
+}
+
+/// One request over kiln's socket, answered with one line.
+fn ask_kiln(req: Value) -> Result<String, String> {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::net::UnixStream;
+    let path = std::env::var("KILN_SOCK").map_err(|_| "agent hand-off needs kiln running".to_string())?;
+    let mut s = UnixStream::connect(&path).map_err(|e| format!("can't reach kiln: {e}"))?;
+    writeln!(s, "{req}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| "kiln closed the request".to_string())?;
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(v["text"].as_str().unwrap_or("").to_string()),
+    }
+}
 
 fn tools() -> Value {
+    let mut t = base_tools();
+    if std::env::var_os("KILN_SOCK").is_some() {
+        if let (Some(a), Some(b)) = (t.as_array_mut(), agent_tools().as_array()) {
+            a.extend(b.iter().cloned());
+        }
+    }
+    t
+}
+
+fn base_tools() -> Value {
     json!([
         {"name":"todo_add","description":"Add an item to the user's todo list in kiln (the terminal they are using). Use when the user says to add something to their todo/list/backlog, or to remember to do something later. Optionally give `remind` to also ring a reminder.",
          "inputSchema":{"type":"object","properties":{
@@ -231,6 +282,13 @@ fn tools() -> Value {
 }
 
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
+    if AGENT_TOOLS.contains(&name) {
+        let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
+        let mut req = a.clone();
+        req["op"] = json!(name);
+        req["room"] = json!(room);
+        return ask_kiln(req);
+    }
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let now = now();
     let due_of = |w: Option<String>| -> Result<Option<i64>, String> {

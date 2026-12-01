@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::event::{AgentEvent, ApprovalReq, Cmd, ModelInfo, Msg, ThreadId};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Msg, ThreadId};
 use crate::menu::{self, Act, Data as MenuData, Item, Kind as MenuKind, Menu};
 use crate::git;
 use crate::provider::{self, Kind, Spec};
@@ -228,6 +228,8 @@ pub struct Thread {
     diff_again: bool,
     /// A file the first message should point at (an ACP fork's earlier conversation).
     pub pending_note: Option<String>,
+    /// Started by another agent through agent_start: the request number.
+    pub delegated: Option<u64>,
     /// What was typed here while another pane had the keyboard.
     pub draft: String,
     pub draft_cur: usize,
@@ -316,6 +318,7 @@ impl Thread {
             diffing: false,
             diff_again: false,
             pending_note: None,
+            delegated: None,
             draft: String::new(),
             draft_cur: 0,
             draft_attach: Vec::new(),
@@ -508,6 +511,10 @@ pub struct App {
     pub input: String,
     pub cursor: usize,
     pub out: UnboundedSender<Msg>,
+    /// Room socket for `kiln mcp` (agent_start / agent_wait), bound on first use.
+    sock: Option<PathBuf>,
+    delegs: HashMap<u64, Deleg>,
+    next_deleg: u64,
     store: Option<Store>,
     pub cwd: PathBuf,
     start: Instant,
@@ -630,6 +637,9 @@ impl App {
             input: String::new(),
             cursor: 0,
             out,
+            sock: None,
+            delegs: HashMap::new(),
+            next_deleg: 1,
             store,
             cwd,
             start: Instant::now(),
@@ -1400,6 +1410,10 @@ impl App {
                     self.refresh_live(id);
                 }
             }
+            Msg::Delegate(req, reply) => {
+                let _ = reply.send(self.delegate(&req));
+                self.dirty = true;
+            }
             Msg::Check(id, serial, ok, out) => {
                 if !self.checks.get(&id).is_some_and(|(current, _)| *current == serial) { return; }
                 self.checks.remove(&id);
@@ -1521,6 +1535,7 @@ impl App {
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
                 self.refresh_live(id);
+                self.delegate_done(i, if stopped { "stopped" } else { "done" });
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
                 } else {
@@ -1560,6 +1575,7 @@ impl App {
                 t.busy = false;
                 t.starting = false;
                 t.approvals.clear();
+                let was = t.delegated;
                 if why != "stopped" {
                     t.failed = true;
                     t.push(Block::Error(format!("{} {why}", t.meta.kind.name())));
@@ -1568,6 +1584,13 @@ impl App {
                         d.set_paused(true);
                         t.push(Block::Notice("agent exited — loop/goal paused".into()));
                     }
+                }
+                if was.is_some() {
+                    self.delegate_done(i, "failed");
+                }
+                // Questions this room was asking on another agent's behalf go with it.
+                for d in self.delegs.values_mut().filter(|d| d.room == id && d.state == DState::Asking) {
+                    d.state = DState::Declined;
                 }
                 self.save(i);
                 for j in self.lanes(id) {
@@ -1710,7 +1733,18 @@ impl App {
             effort: t.meta.effort.clone(),
             fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
             instructions: (!instructions.is_empty()).then_some(instructions),
+            link: Vec::new(),
         };
+        // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
+        let delegated = t.delegated.is_some();
+        let room = t.meta.id;
+        let mut spec = spec;
+        if !delegated {
+            if let Some(sock) = self.socket() {
+                spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
+            }
+        }
+        let t = &mut self.threads[i];
         t.starting = true;
         t.asleep = false;
         if !t.busy {
@@ -1933,8 +1967,8 @@ impl App {
         }
         self.launcher = false;
         match c {
-            's' => self.open_lane(false),
-            'k' => self.open_lane(true),
+            's' => self.open_lane(false, None),
+            'k' => self.open_lane(true, None),
             'c' => self.open_diff(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
@@ -1981,7 +2015,7 @@ impl App {
     }
 
     /// A side chat (`fork`: false), or a fork that starts as a copy of this conversation.
-    fn open_lane(&mut self, fork: bool) {
+    fn open_lane(&mut self, fork: bool, with: Option<Kind>) {
         let Some(t) = self.threads.get(self.focus) else {
             self.say("start a room first");
             return;
@@ -2006,7 +2040,14 @@ impl App {
             self.threads[root].meta.id,
             s.meta.session.clone(),
         );
-        let native = matches!(kind, Kind::Claude | Kind::Codex);
+        // Another agent can't resume this one's session: start it fresh, and for a
+        // fork hand the conversation over as a file, as /handoff does.
+        let other = with.filter(|k| k.name() != kind.name());
+        let (kind, model, effort) = match other.clone() {
+            Some(k) => (k, None, None),
+            None => (kind, model, effort),
+        };
+        let native = other.is_none() && matches!(kind, Kind::Claude | Kind::Codex);
         let blocks = if fork { s.blocks.clone() } else { Vec::new() };
         let n = self.lanes(parent).iter().filter(|&&j| self.threads[j].meta.lane.is_none()).count() + 1;
         let id = self.next_id;
@@ -2014,7 +2055,12 @@ impl App {
         let mut t = Thread::new(
             ThreadMeta {
                 id,
-                title: if fork { format!("fork {n}") } else { format!("side {n}") },
+                title: match (&other, fork) {
+                    (Some(k), true) => format!("{} fork {n}", k.name()),
+                    (Some(k), false) => format!("{} side {n}", k.name()),
+                    (None, true) => format!("fork {n}"),
+                    (None, false) => format!("side {n}"),
+                },
                 kind,
                 model,
                 cwd,
@@ -2059,11 +2105,210 @@ impl App {
         self.save(i);
     }
 
+    /// The room socket path, binding it the first time a room needs it.
+    fn socket(&mut self) -> Option<PathBuf> {
+        if self.sock.is_none() {
+            let path = std::env::temp_dir().join(format!("kiln-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            // A kiln that was killed outright leaves its socket behind; clear those.
+            if let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) {
+                for e in dir.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let Some(pid) = name.strip_prefix("kiln-").and_then(|n| n.strip_suffix(".sock")).and_then(|n| n.parse::<i32>().ok()) else { continue };
+                    let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    if !alive {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let listener = tokio::net::UnixListener::bind(&path).ok()?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+            let out = self.out.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(serve_link(stream, out.clone()));
+                }
+            });
+            self.sock = Some(path);
+        }
+        self.sock.clone()
+    }
+
+    /// One request from an agent's `kiln mcp`: start a helper, or report on one.
+    fn delegate(&mut self, req: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let room: ThreadId = req["room"].as_str().and_then(|s| s.parse().ok()).or_else(|| req["room"].as_u64()).unwrap_or(0);
+        let Some(i) = self.threads.iter().position(|t| t.meta.id == room) else {
+            return json!({"error": "this room is gone"});
+        };
+        let a = req; // tool arguments arrive flat, beside op and room
+        match req["op"].as_str().unwrap_or("") {
+            "agent_start" => {
+                let name = a["agent"].as_str().unwrap_or("").trim().to_lowercase();
+                let task = a["task"].as_str().unwrap_or("").trim().to_string();
+                if task.is_empty() {
+                    return json!({"error": "task is empty"});
+                }
+                let Some(kind) = self.parse_kind(&name) else {
+                    let ready: Vec<&str> = self.installed.iter().filter(|(_, ok)| *ok).map(|(n, _)| n.as_str()).collect();
+                    return json!({"error": format!("no agent called {name:?}; signed in here: {}", ready.join(", "))});
+                };
+                let live = self.delegs.values().filter(|d| d.room == room && matches!(d.state, DState::Asking | DState::Running)).count();
+                if live >= 3 {
+                    return json!({"error": "three helpers are already running for this room; wait for one to finish"});
+                }
+                let n = self.next_deleg;
+                self.next_deleg += 1;
+                let asker = self.threads[i].meta.kind.name().to_string();
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new() });
+                let t = &mut self.threads[i];
+                t.approvals.push_back(ApprovalReq {
+                    token: json!({"kiln_delegate": n}),
+                    title: format!("{asker} wants {} to help", kind.name()),
+                    detail: provider::one_line(&task, 400),
+                    choices: vec![
+                        Choice { key: 'y', label: format!("let {} do it", kind.name()), value: json!(true) },
+                        Choice { key: 'n', label: "deny".into(), value: json!(false) },
+                    ],
+                });
+                if self.on_screen(i) {
+                    self.deferred = false;
+                } else {
+                    self.threads[i].unread = true;
+                }
+                json!({"text": format!("Request {n} sent: kiln is asking the user to let {} do this. Call agent_wait with id {n} until it returns a result.", kind.name())})
+            }
+            "agent_status" => {
+                let n = a["id"].as_u64().or_else(|| a["id"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0);
+                let Some(d) = self.delegs.get(&n).filter(|d| d.room == room) else {
+                    return json!({"error": format!("no request {n} from this room")});
+                };
+                let name = d.kind.name();
+                let text = match d.state {
+                    DState::Asking => format!("waiting for the user to approve {name}"),
+                    DState::Running => format!("{name} is still working"),
+                    DState::Declined => return json!({"done": true, "text": format!("The user declined: {name} was not started.")}),
+                    DState::Done | DState::Failed => {
+                        let how = if d.state == DState::Done { "finished" } else { "stopped before finishing" };
+                        return json!({"done": true, "text": format!("{name} {how}. Its reply:\n\n{}", d.text)});
+                    }
+                };
+                json!({"done": false, "text": text})
+            }
+            other => json!({"error": format!("unknown request {other}")}),
+        }
+    }
+
+    fn delegate_answer(&mut self, n: u64, yes: bool) {
+        let Some(d) = self.delegs.get_mut(&n) else { return };
+        if d.state != DState::Asking {
+            return;
+        }
+        if !yes {
+            d.state = DState::Declined;
+            return;
+        }
+        let (room, kind, task) = (d.room, d.kind.clone(), d.task.clone());
+        let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
+        let root = self.root_of(src);
+        let s = &self.threads[root];
+        let asker = self.threads[src].meta.kind.name().to_string();
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut t = Thread::new(
+            ThreadMeta {
+                id,
+                title: format!("{} for {asker}", kind.name()),
+                kind,
+                model: None,
+                cwd: s.meta.cwd.clone(),
+                branch: s.meta.branch.clone(),
+                session: None,
+                bili: s.meta.bili,
+                effort: None,
+                spend: 0.0,
+                prior: 0.0,
+                tokens: 0,
+                parent: Some(s.meta.id),
+                lane: None,
+                done: None,
+                delegate: false,
+                drive: None,
+            },
+            Vec::new(),
+            true,
+        );
+        t.delegated = Some(n);
+        t.renamed = true;
+        t.push(Block::Notice(format!("{asker} asked for this · shares the room's folder")));
+        self.threads.push(t);
+        let i = self.threads.len() - 1;
+        if let Some(d) = self.delegs.get_mut(&n) {
+            d.state = DState::Running;
+            d.thread = Some(id);
+        }
+        let prompt = format!("{task}\n\n(Another agent, {asker}, asked you for this. End with a short, complete answer it can use.)");
+        self.send_prompt(i, prompt, Vec::new());
+        self.threads[i].unread = true;
+        self.save(i);
+    }
+
+    /// A helper room finished a turn or died: its last reply becomes the result.
+    fn delegate_done(&mut self, i: usize, how: &str) {
+        let Some(n) = self.threads[i].delegated else { return };
+        let Some(d) = self.delegs.get_mut(&n) else { return };
+        if d.state != DState::Running {
+            return;
+        }
+        let t = &self.threads[i];
+        let from = t.blocks.iter().rposition(|b| matches!(b, Block::User(_))).map_or(0, |k| k + 1);
+        let mut text = String::new();
+        for b in &t.blocks[from..] {
+            if let Block::Assistant(s) = b {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(s);
+            }
+        }
+        if text.trim().is_empty() {
+            text = "(no reply text)".into();
+        }
+        // Long replies: the first part inline, all of it in a file the asker can read.
+        const CAP: usize = 20_000;
+        if text.len() > CAP {
+            let dir = crate::store::data_dir().join("helpers");
+            let path = dir.join(format!("{}-{n}.md", t.meta.id));
+            let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &text)).is_ok();
+            let mut cut = CAP;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            if saved {
+                text.push_str(&format!("\n\n… cut here; the whole reply is in {}", path.display()));
+            }
+        }
+        d.text = text;
+        d.state = if how == "done" { DState::Done } else { DState::Failed };
+        self.threads[i].meta.done = None;
+    }
+
     fn answer(&mut self, key: char) -> bool {
         let Some(t) = self.threads.get_mut(self.focus) else { return false };
         let Some(req) = t.approvals.front() else { return false };
         let Some(choice) = req.choices.iter().find(|c| c.key == key).cloned() else { return false };
         let req = t.approvals.pop_front().unwrap();
+        // kiln's own question (another agent asked to help): answered here, not by the agent.
+        if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
+            let yes = choice.value.as_bool() == Some(true);
+            t.push(Block::Notice(format!("{} — {}", req.title, choice.label)));
+            self.delegate_answer(n, yes);
+            return true;
+        }
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Answer { token: req.token, value: choice.value });
         }
@@ -2608,7 +2853,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new() };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -3595,8 +3840,20 @@ impl App {
                     self.save(self.focus);
                 }
             }
-            "side" => self.open_lane(false),
-            "fork" => self.open_lane(true),
+            "side" | "fork" => {
+                let fork = cmd.trim_start_matches('/') == "fork" || menu::command(cmd) == Some("fork");
+                let with = match args.first() {
+                    Some(a) => match self.parse_kind(a) {
+                        Some(k) => Some(k),
+                        None => {
+                            self.say(&format!("no agent called {a}"));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                self.open_lane(fork, with);
+            }
             "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
                     self.say("usage: /handoff <claude|codex|agy|opencode|…> [note]");
@@ -3915,4 +4172,62 @@ pub fn diff_stat(text: &str) -> (usize, usize, usize) {
         }
     }
     (f, a, d)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DState {
+    Asking,
+    Running,
+    Declined,
+    Done,
+    Failed,
+}
+
+/// Work one agent asked another to do (agent_start), tracked until its reply comes back.
+struct Deleg {
+    room: ThreadId,
+    kind: Kind,
+    task: String,
+    state: DState,
+    thread: Option<ThreadId>,
+    text: String,
+}
+
+/// One connection from `kiln mcp`: a JSON line in, a JSON line out. agent_wait polls
+/// the app once a second here, so the app never blocks and nothing ticks when idle.
+async fn serve_link(stream: tokio::net::UnixStream, out: UnboundedSender<Msg>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (r, mut w) = stream.into_split();
+    let mut line = String::new();
+    if BufReader::new(r).read_line(&mut line).await.is_err() {
+        return;
+    }
+    let Ok(mut req) = serde_json::from_str::<serde_json::Value>(&line) else { return };
+    let ask = |req: serde_json::Value| {
+        let out = out.clone();
+        async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if out.send(Msg::Delegate(req, tx)).is_err() {
+                return serde_json::json!({"error": "kiln is closing"});
+            }
+            rx.await.unwrap_or_else(|_| serde_json::json!({"error": "kiln is closing"}))
+        }
+    };
+    let reply = if req["op"] == "agent_wait" {
+        let secs = req["args"]["seconds"].as_u64().unwrap_or(40).clamp(1, 45);
+        req["op"] = "agent_status".into();
+        let until = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let r = ask(req.clone()).await;
+            if r.get("error").is_some() || r["done"] == true || Instant::now() >= until {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    } else {
+        ask(req).await
+    };
+    let mut s = reply.to_string();
+    s.push('\n');
+    let _ = w.write_all(s.as_bytes()).await;
 }

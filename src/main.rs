@@ -77,6 +77,7 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let r = rt.block_on(run());
     perf::flush();
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("kiln-{}.sock", std::process::id())));
     r
 }
 

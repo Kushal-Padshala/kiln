@@ -16,7 +16,7 @@ const LIMITS: i64 = 4;
 pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     let mut args = vec!["app-server".to_string()];
     // kiln's todo/reminder tools as an extra MCP server (TOML values via -c).
-    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd) {
+    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
         let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
         let arr = a.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
         let envs = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect::<Vec<_>>().join(",");

@@ -818,6 +818,8 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let x = r.x + 2;
     let width = r.width - 4;
     let mut y = r.y + 1;
+    let here_kind = app.threads[root].meta.kind.name().to_string();
+    let others: Vec<String> = app.installed.iter().filter(|(n, ok)| *ok && *n != here_kind && n != "fake").map(|(n, _)| n.clone()).collect();
     let mut hits = Vec::new();
     let mut line = |label: &str, style: Style, action: Option<Hit>| {
         if y >= r.bottom() { return; }
@@ -856,8 +858,10 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let sides: Vec<usize> = lanes.iter().copied().filter(|&j| app.threads[j].meta.lane.is_none()).collect();
     line("", base, None);
     line("Side chats", title, None);
-    if sides.is_empty() {
-        line("◇ Start one →", base, Some(Hit::Run("side".into())));
+    line(&format!("◇ New with {} →", here_kind), base, Some(Hit::Run("side".into())));
+    // Any other signed-in agent can sit beside this one.
+    for name in others.iter().take(4) {
+        line(&format!("◇ New with {name} →"), base.fg(pal.dim), Some(Hit::Run(format!("side {name}"))));
     }
     for &j in sides.iter().take(4) {
         line(&format!("◇ {}", app.threads[j].meta.title), base.fg(pal.dim), Some(Hit::Focus(j)));

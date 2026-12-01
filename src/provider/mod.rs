@@ -108,6 +108,8 @@ pub struct Spec {
     /// Extra standing instructions (claude: appended system prompt; codex:
     /// developer instructions; ACP: put before the first prompt).
     pub instructions: Option<String>,
+    /// Env for kiln's agent tools (socket and room); empty hides them.
+    pub link: Vec<(String, String)>,
 }
 
 /// Start a provider task. Returns the command sender for it.
