@@ -149,6 +149,34 @@ earliest reminder, so nothing ticks while you wait. kiln can't ring while it
 isn't running; reminders that came due while it was closed are flagged on the
 next launch.
 
+## Loops and goals
+
+Two ways to keep an agent working without you typing. Both are buttons
+(**↻ Loop**, **◎ Goal**) in the room's toolbar and in Details.
+
+- **Loop** — send the same prompt again: `/loop 10m x6 check CI and fix what broke`
+  runs every 10 minutes, six times. With no interval it runs again as soon as
+  each turn ends. A loop never fires while the room is busy, starting or
+  waiting on an approval; it pauses on an error and when you type into the
+  room. One timer is armed for the next run, so a waiting loop costs no CPU.
+- **Goal** — work until something is true: `/goal x8 all tests pass check: cargo test`.
+  After every turn kiln runs the check command itself in the room's folder.
+  If it fails, the agent gets the goal again with the tail of the output; when
+  it passes, the goal is met. Without `check:` kiln falls back to the agent
+  ending its reply with `GOAL MET`, and says that it was self-reported. It
+  stops at the turn budget (default 8), on ■, or when you type.
+
+The room's sidebar row shows `↻ 2/6` or `◎ 3/8`; Details shows the next run,
+the last check, and Pause / Resume / Stop. Loops and goals are saved with the
+room and a room with one is never put to sleep.
+
+**Big tasks go to subagents.** On by default (toggle in Details or
+`/delegate`). kiln asks the agent to split multi-step or multi-file work into
+parallel subagents and summarize; each one appears as a lane. Claude gets it as
+a system-prompt addition, codex as developer instructions; agy and opencode get it before the first message.
+Codex only spawns subagents when its `multi_agent` feature is enabled, which
+it isn't by default. Subagents use more of your plan's usage.
+
 ## Clicking
 
 Nearly everything you can do with a key you can do with the mouse: rooms, lane tabs,
@@ -178,6 +206,9 @@ composer for editing). Still keyboard-only: composer editing keys and history
 /fork                  a copy of this conversation to try another direction
 /todo [add text @10m]  your todo list for this project (tab: all projects)
 /remind 10m|15:30 text ring a reminder: bell + desktop notification
+/loop [10m] [x6] <prompt>        send a prompt again on a timer or after each turn
+/goal [x8] <goal> [check: <cmd>] work until the check passes (or GOAL MET)
+/loop pause|resume|stop  ·  /delegate   big tasks to subagents on/off
 /split  /image <path>  /copy
 /diff  /commit <msg>  /push  /pr     review and ship from the thread's tree
 /rename <title>  /close  /day  /night  /quit

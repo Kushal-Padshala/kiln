@@ -81,6 +81,11 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN done INTEGER", []);
             db.execute_batch("PRAGMA user_version = 2")?;
         }
+        if v < 3 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN delegate INTEGER", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN drive TEXT", []);
+            db.execute_batch("PRAGMA user_version = 3")?;
+        }
         Ok(Store { db })
     }
 
@@ -93,8 +98,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 m.id as i64,
                 m.title,
@@ -111,7 +116,9 @@ impl Store {
                 m.tokens as i64,
                 m.parent.map(|p| p as i64),
                 m.lane,
-                m.done.map(|d| d as i64)
+                m.done.map(|d| d as i64),
+                m.delegate as i64,
+                m.drive.as_ref().and_then(|d| serde_json::to_string(d).ok())
             ],
         )?;
         if let Some(from) = from {
@@ -152,7 +159,7 @@ impl Store {
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
             "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive
              FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
@@ -178,6 +185,8 @@ impl Store {
                     parent: r.get::<_, Option<i64>>(13)?.map(|p| p as u64),
                     lane: r.get(14)?,
                     done: r.get::<_, Option<i64>>(15)?.map(|d| d != 0),
+                    delegate: r.get::<_, Option<i64>>(16)?.is_none_or(|d| d != 0),
+                    drive: r.get::<_, Option<String>>(17)?.and_then(|j| serde_json::from_str(&j).ok()),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -241,6 +250,8 @@ mod tests {
             parent: None,
             lane: None,
             done: None,
+            delegate: false,
+            drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![
             Block::User("hi".into()),
@@ -251,6 +262,8 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0.title, "fix auth");
         assert!(got[0].0.bili);
+        assert!(!got[0].0.delegate);
+        assert_eq!(got[0].0.drive, m.drive);
         assert_eq!(got[0].0.effort.as_deref(), Some("high"));
         assert_eq!((got[0].0.spend, got[0].0.tokens), (0.25, 1234));
         let b = s.blocks(7).unwrap();

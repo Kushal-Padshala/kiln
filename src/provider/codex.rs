@@ -90,7 +90,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
                             p.send(&json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                 "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
-                                    "sandbox":"workspace-write"}})).await?;
+                                    "sandbox":"workspace-write","developerInstructions":spec.instructions}})).await?;
                             spec.resume = None;
                             continue;
                         }
@@ -103,13 +103,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                             let req = match &spec.resume {
                                 Some(r) if spec.fork => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/fork",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":"on-request","sandbox":"workspace-write"}}),
+                                        "approvalPolicy":"on-request","sandbox":"workspace-write","developerInstructions":spec.instructions}}),
                                 Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":"on-request","sandbox":"workspace-write"}}),
+                                        "approvalPolicy":"on-request","sandbox":"workspace-write","developerInstructions":spec.instructions}}),
                                 None => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                     "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
-                                        "sandbox":"workspace-write"}}),
+                                        "sandbox":"workspace-write","developerInstructions":spec.instructions}}),
                             };
                             p.send(&req).await?;
                             p.send(&json!({"jsonrpc":"2.0","id":MODELS,"method":"model/list","params":{}})).await?;

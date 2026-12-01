@@ -107,4 +107,6 @@ pub enum Msg {
     Usage(Vec<crate::usage::Row>, i64),
     Imports(Vec<crate::import::Found>),
     GitDone(ThreadId, Result<String, String>),
+    /// A goal's check command finished: passed, last lines of output.
+    Check(ThreadId, bool, String),
 }

@@ -86,6 +86,10 @@ pub struct ThreadMeta {
     pub lane: Option<String>,
     /// Subagent outcome: `None` while running.
     pub done: Option<bool>,
+    /// Ask the agent to hand big tasks to subagents.
+    pub delegate: bool,
+    /// A loop or goal keeping this room going.
+    pub drive: Option<crate::drive::Drive>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -855,6 +859,225 @@ impl App {
         true
     }
 
+    // ------------------------------------------------------------ loops and goals
+
+    /// `/loop …` or `/goal …` on the focused room; no arguments shows what is running.
+    fn start_drive(&mut self, rest: &str, is_loop: bool) {
+        let i = self.root_of(self.focus);
+        let now = crate::todo::now();
+        match rest.trim() {
+            "" => {
+                let s = match &self.threads[i].meta.drive {
+                    Some(d) => d.chip(now),
+                    None if is_loop => "usage: /loop [10m] [x5] <prompt> — no interval: again right after each turn".into(),
+                    None => "usage: /goal [x8] <objective> [check: <command that passes when it is done>]".into(),
+                };
+                return self.say(s);
+            }
+            "stop" | "off" => return self.drive_cmd("stop"),
+            "pause" => return self.drive_cmd("pause"),
+            "resume" => return self.drive_cmd("resume"),
+            _ => {}
+        }
+        let parsed = if is_loop { crate::drive::parse_loop(rest, now) } else { crate::drive::parse_goal(rest) };
+        let d = match parsed {
+            Ok(d) => d,
+            Err(e) => return self.say(e),
+        };
+        let t = &mut self.threads[i];
+        if t.meta.title.starts_with("new ") {
+            let what = match &d {
+                crate::drive::Drive::Loop { prompt, .. } => format!("↻ {prompt}"),
+                crate::drive::Drive::Goal { text, .. } => format!("◎ {text}"),
+            };
+            t.meta.title = provider::one_line(&what, 40);
+        }
+        t.meta.drive = Some(d);
+        self.save(i);
+        self.set_focus(i);
+        if self.threads[i].busy {
+            self.say("starts when this turn ends");
+        } else {
+            self.drive_step(i);
+        }
+    }
+
+    /// Pause, resume or stop the focused room's loop or goal.
+    fn drive_cmd(&mut self, what: &str) {
+        let i = self.root_of(self.focus);
+        let Some(d) = self.threads[i].meta.drive.as_mut() else { return self.say("no loop or goal here") };
+        match what.trim() {
+            "pause" => d.set_paused(true),
+            "resume" => {
+                d.set_paused(false);
+                if let crate::drive::Drive::Loop { every: Some(e), next, .. } = d {
+                    *next = crate::todo::now() + *e as i64;
+                }
+                if !self.threads[i].busy && matches!(self.threads[i].meta.drive, Some(crate::drive::Drive::Goal { .. } | crate::drive::Drive::Loop { every: None, .. })) {
+                    self.drive_step(i);
+                }
+            }
+            _ => {
+                self.threads[i].meta.drive = None;
+                self.threads[i].push(Block::Notice("stopped the loop/goal".into()));
+            }
+        }
+        self.save(i);
+        self.dirty = true;
+    }
+
+    /// Send the next prompt of room `i`'s loop or goal.
+    fn drive_step(&mut self, i: usize) {
+        use crate::drive::{goal_prompt, retry_prompt, Drive};
+        let now = crate::todo::now();
+        let t = &mut self.threads[i];
+        let text = match t.meta.drive.as_mut() {
+            Some(Drive::Loop { prompt, every, runs, max, next, paused: false }) => {
+                if *runs >= *max {
+                    t.meta.drive = None;
+                    t.push(Block::Notice("↻ loop finished".into()));
+                    self.save(i);
+                    return;
+                }
+                *runs += 1;
+                if let Some(e) = every {
+                    *next = now + *e as i64;
+                }
+                prompt.clone()
+            }
+            Some(Drive::Goal { text, check, turns, status, paused: false, .. }) => {
+                let first = *turns == 0;
+                *turns += 1;
+                *status = "working".into();
+                if first { goal_prompt(text, check.as_deref()) } else { retry_prompt(text, check.as_deref(), None) }
+            }
+            _ => return,
+        };
+        self.send_prompt(i, text, Vec::new());
+    }
+
+    /// A turn ended in a room that may have a loop or goal.
+    fn drive_after_turn(&mut self, i: usize, stopped: bool) {
+        use crate::drive::Drive;
+        let t = &mut self.threads[i];
+        let Some(d) = t.meta.drive.as_mut().filter(|d| !d.paused()) else { return };
+        if stopped || t.failed {
+            d.set_paused(true);
+            if let Drive::Goal { status, .. } = d {
+                *status = if stopped { "stopped".into() } else { "turn failed".into() };
+            }
+            t.push(Block::Notice(format!("{} — paused", if stopped { "interrupted" } else { "turn failed" })));
+            self.save(i);
+            return;
+        }
+        match d {
+            Drive::Loop { every: None, .. } => self.drive_step(i),
+            Drive::Loop { runs, max, .. } => {
+                if *runs >= *max {
+                    t.meta.drive = None;
+                    t.push(Block::Notice("↻ loop finished".into()));
+                    self.save(i);
+                }
+                // A timed loop waits for its timer (`fire_loops`).
+            }
+            Drive::Goal { check: Some(cmd), status, .. } => {
+                *status = "checking".into();
+                let (id, dir, cmd, out) = (t.meta.id, t.meta.cwd.clone(), cmd.clone(), self.out.clone());
+                tokio::spawn(async move {
+                    let (ok, tail) = crate::drive::run_check(dir, cmd).await;
+                    let _ = out.send(Msg::Check(id, ok, tail));
+                });
+                self.dirty = true;
+            }
+            Drive::Goal { check: None, turns, budget, status, .. } => {
+                let reply = t.blocks.iter().rev().find_map(|b| match b {
+                    Block::Assistant(s) => Some(s.as_str()),
+                    _ => None,
+                });
+                if reply.is_some_and(crate::drive::says_met) {
+                    t.meta.drive = None;
+                    t.push(Block::Notice("◎ goal met — the agent says so (no check command to confirm)".into()));
+                    self.notify.push(format!("goal met · {}", t.meta.title));
+                    self.save(i);
+                } else if *turns >= *budget {
+                    *status = format!("not met after {turns} turns");
+                    d.set_paused(true);
+                    self.save(i);
+                } else {
+                    self.drive_step(i);
+                }
+            }
+        }
+    }
+
+    fn goal_checked(&mut self, i: usize, ok: bool, out: String) {
+        use crate::drive::{retry_prompt, Drive};
+        let t = &mut self.threads[i];
+        let Some(Drive::Goal { text, check, turns, budget, status, paused }) = t.meta.drive.as_mut() else { return };
+        if ok {
+            let c = check.clone().unwrap_or_default();
+            t.meta.drive = None;
+            t.push(Block::Notice(format!("◎ goal met — `{c}` passes")));
+            self.notify.push(format!("goal met · {}", t.meta.title));
+            self.save(i);
+            return;
+        }
+        if *paused || t.busy {
+            *status = "check failing".into();
+            return;
+        }
+        if *turns >= *budget {
+            *status = format!("check failing after {turns} turns");
+            *paused = true;
+            let msg = format!("goal not met after {turns} turns — `{}` still fails", check.clone().unwrap_or_default());
+            t.push(Block::Error(msg));
+            self.save(i);
+            return;
+        }
+        *turns += 1;
+        *status = "check failing".into();
+        let prompt = retry_prompt(text, check.as_deref(), Some(&out));
+        self.send_prompt(i, prompt, Vec::new());
+    }
+
+    /// When the next timed loop run is due (rooms that are free to take it).
+    pub fn next_loop(&self) -> Option<i64> {
+        self.threads
+            .iter()
+            .filter(|t| !t.busy && !t.starting && t.approvals.is_empty())
+            .filter_map(|t| match &t.meta.drive {
+                Some(crate::drive::Drive::Loop { every: Some(_), next, paused: false, .. }) => Some(*next),
+                _ => None,
+            })
+            .min()
+    }
+
+    pub fn fire_loops(&mut self) {
+        let now = crate::todo::now();
+        for i in 0..self.threads.len() {
+            let t = &self.threads[i];
+            let due = matches!(&t.meta.drive, Some(crate::drive::Drive::Loop { every: Some(_), next, paused: false, .. }) if *next <= now);
+            if due && !t.busy && !t.starting && t.approvals.is_empty() {
+                self.drive_step(i);
+            }
+        }
+    }
+
+    /// Ask this room's agent to hand big work to subagents, or stop asking.
+    fn toggle_delegate(&mut self) {
+        let i = self.root_of(self.focus);
+        let t = &mut self.threads[i];
+        t.meta.delegate = !t.meta.delegate;
+        let on = t.meta.delegate;
+        // Instructions go in at spawn: an idle process restarts (its session resumes) on the next message.
+        if t.tx.is_some() && !t.busy && !t.starting && t.resumable {
+            t.tx = None;
+            t.asleep = true;
+        }
+        self.save(i);
+        self.say(if on { "delegation on — big tasks go to subagents (from the next message)" } else { "delegation off" });
+    }
+
     fn say(&mut self, s: impl Into<String>) {
         self.flash = Some((s.into(), Instant::now()));
     }
@@ -882,7 +1105,7 @@ impl App {
             if running.contains(&t.meta.id) {
                 continue;
             }
-            if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() || !t.procs.is_empty() {
+            if t.tx.is_none() || t.busy || t.starting || !t.resumable || !t.approvals.is_empty() || !t.queue.is_empty() || !t.procs.is_empty() || t.meta.drive.as_ref().is_some_and(|d| !d.paused()) {
                 continue;
             }
             let idle = t.since.elapsed().min(t.heard.elapsed());
@@ -955,6 +1178,11 @@ impl App {
                 }
                 if again {
                     self.refresh_live(id);
+                }
+            }
+            Msg::Check(id, ok, out) => {
+                if let Some(i) = self.idx(id) {
+                    self.goal_checked(i, ok, out);
                 }
             }
             Msg::GitDone(id, res) => {
@@ -1043,7 +1271,8 @@ impl App {
             }
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
-                if std::mem::take(&mut t.interrupting) {
+                let stopped = std::mem::take(&mut t.interrupting);
+                if stopped {
                     t.push(Block::Notice("interrupted".into()));
                 }
                 t.busy = false;
@@ -1072,6 +1301,8 @@ impl App {
                 self.refresh_live(id);
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
+                } else {
+                    self.drive_after_turn(i, stopped);
                 }
             }
             AgentEvent::Quota(q) => t.quota = Some(q),
@@ -1143,6 +1374,8 @@ impl App {
                     parent: Some(id),
                     lane: Some(key),
                     done: None,
+                    delegate: true,
+                    drive: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
                 if !prompt.is_empty() {
@@ -1241,6 +1474,7 @@ impl App {
             resume: t.meta.session.as_deref().map(|s| s.strip_prefix("fork:").unwrap_or(s).to_string()),
             effort: t.meta.effort.clone(),
             fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
+            instructions: t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()),
         };
         t.starting = true;
         t.asleep = false;
@@ -1334,6 +1568,8 @@ impl App {
             parent: None,
             lane: None,
             done: None,
+            delegate: true,
+            drive: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -1443,6 +1679,11 @@ impl App {
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
         }
+        // Letters are shortcuts only on an empty composer and only for known keys;
+        // anything else is typing, which goes to the composer and leaves the panel open.
+        if !self.input.is_empty() || !"skcuhrt".contains(c) {
+            return false;
+        }
         self.launcher = false;
         match c {
             's' => self.open_lane(false),
@@ -1539,6 +1780,8 @@ impl App {
                 parent: Some(parent),
                 lane: None,
                 done: None,
+                delegate: true,
+                drive: None,
             },
             Vec::new(),
             true,
@@ -1680,6 +1923,8 @@ impl App {
             parent: None,
             lane: None,
             done: None,
+            delegate: true,
+            drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
         t.push(Block::Notice(format!("resumed {} session {} — the agent keeps its own context", f.kind.name(), short_id(&f.id))));
@@ -2611,6 +2856,10 @@ impl App {
             return;
         }
         let images = std::mem::take(&mut self.attach);
+        if let Some(d) = self.threads[i].meta.drive.as_mut().filter(|d| !d.paused()) {
+            d.set_paused(true);
+            self.say("paused the loop/goal while you talk — resume it from Details");
+        }
         let text = match self.threads[i].pending_note.take() {
             Some(p) => format!("Earlier conversation (read this file for context): {p}\n\n{text}"),
             None => text,
@@ -2920,6 +3169,10 @@ impl App {
                 None => self.add_todo(&rest),
             },
             "remind" => self.remind(&rest),
+            "loop" => self.start_drive(&rest, true),
+            "goal" => self.start_drive(&rest, false),
+            "drive" => self.drive_cmd(&rest),
+            "delegate" => self.toggle_delegate(),
             "import" => self.find_imports(),
             "export" => {
                 let json = args.first().is_some_and(|a| *a == "json");

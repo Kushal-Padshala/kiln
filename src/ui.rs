@@ -340,7 +340,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             sub.push_str(m);
         }
         let n = app.threads.iter().filter(|l| l.meta.parent == Some(t.meta.id)).count();
-        let badge = if n > 0 { format!("⑃ {}/{n}", app.lanes_busy(t.meta.id)) } else { String::new() };
+        let mut badge = if n > 0 { format!("⑃ {}/{n}", app.lanes_busy(t.meta.id)) } else { String::new() };
+        match &t.meta.drive {
+            Some(crate::drive::Drive::Loop { runs, max, .. }) => badge = format!("↻{runs}/{max} {badge}"),
+            Some(crate::drive::Drive::Goal { turns, budget, .. }) => badge = format!("◎{turns}/{budget} {badge}"),
+            None => {}
+        }
+        let badge = badge.trim().to_string();
         let sw = inner.saturating_sub(badge.width() + 4);
         buf.set_string(x + 3, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.4)));
         if !badge.is_empty() {
@@ -806,6 +812,70 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
         buf.set_string(x + 2, y, fit(text, wu.saturating_sub(rw + 4)), ink);
         buf.set_string(x + w - rw as u16, y, right, dim);
     };
+
+    // Loop or goal, and whether big work goes to subagents.
+    {
+        let now = crate::todo::now();
+        section(buf, &mut y, "KEEP GOING".into());
+        if let Some(d) = &t.meta.drive {
+            if y < bottom {
+                let what = match d {
+                    crate::drive::Drive::Loop { prompt, .. } => prompt.as_str(),
+                    crate::drive::Drive::Goal { text, .. } => text.as_str(),
+                };
+                buf.set_string(x, y, fit(what, wu), ink);
+                y += 1;
+            }
+            if y < bottom {
+                let chip = d.chip(now);
+                buf.set_string(x, y, fit(&chip, wu), dim.fg(if d.paused() { pal.dim } else { pal.beacon }));
+                y += 1;
+            }
+            if let crate::drive::Drive::Goal { check, .. } = d {
+                if y < bottom {
+                    let c = match check {
+                        Some(c) => format!("done when `{c}` passes"),
+                        None => "done when the agent says so (no check)".into(),
+                    };
+                    buf.set_string(x, y, fit(&c, wu), dim);
+                    y += 1;
+                }
+            }
+            if y < bottom {
+                let mut bx = x;
+                let pr = if d.paused() { (" ▸ Resume ", "drive resume") } else { (" ‖ Pause ", "drive pause") };
+                for (label, cmd) in [pr, (" × Stop ", "drive stop")] {
+                    let bw = label.width() as u16;
+                    buf.set_string(bx, y, label, btn);
+                    hits.push((Rect::new(bx, y, bw, 1), Hit::Run(cmd.into())));
+                    bx += bw + 1;
+                }
+                y += 1;
+            }
+        } else if y < bottom {
+            let mut bx = x;
+            for (label, text) in [(" ↻ Loop ", "/loop "), (" ◎ Goal ", "/goal ")] {
+                let bw = label.width() as u16;
+                buf.set_string(bx, y, label, btn);
+                buf.set_string(bx + 1, y, &label[1..4], btn.fg(pal.beacon));
+                hits.push((Rect::new(bx, y, bw, 1), Hit::Type(text.into())));
+                bx += bw + 1;
+            }
+            buf.set_string(bx + 1, y, fit("repeat a prompt · work until done", wu.saturating_sub((bx - x) as usize + 1)), dim);
+            y += 1;
+        }
+        if y < bottom {
+            let on = t.meta.delegate;
+            let (m, ms) = if on { ("●", dim.fg(pal.ok)) } else { ("○", dim) };
+            buf.set_string(x, y, m, ms);
+            buf.set_string(x + 2, y, fit("Big tasks go to subagents", wu.saturating_sub(8)), ink);
+            let sw = if on { " on " } else { " off " };
+            buf.set_string(x + w - sw.width() as u16, y, sw, btn);
+            hits.push((Rect::new(x, y, w, 1), Hit::Run("delegate".into())));
+            y += 1;
+        }
+        y += 1;
+    }
 
     // Running: commands the agent left going.
     if !t.procs.is_empty() {
@@ -1853,6 +1923,12 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                 left.push(("⑂", "Fork", run("fork")));
             }
             left.push(("Δ", "Changes", run("diff")));
+            if !lane {
+                if app.threads[app.root_of(app.focus)].meta.drive.is_none() {
+                    left.push(("↻", "Loop", Hit::Type("/loop ".into())));
+                    left.push(("◎", "Goal", Hit::Type("/goal ".into())));
+                }
+            }
             left.push(("☐", "Todo", run("todo")));
             left.push(("▸", "Details", key(KeyCode::Char('\\'), ctrl)));
             left.push(("⋯", "More", key(KeyCode::Char('k'), ctrl)));

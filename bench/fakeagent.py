@@ -10,7 +10,7 @@ Prompt commands (first word):
   ask          asks permission for a command, then replies with the answer
   anything else: replies "ok"
 """
-import json, sys, time
+import json, os, sys, time
 
 out = sys.stdout
 def send(o):
@@ -40,8 +40,16 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-%d" % time.time_ns()}})
     elif meth == "session/prompt":
         sid = m["params"]["sessionId"]
-        text = " ".join(p.get("text", "") for p in m["params"]["prompt"] if p.get("type") == "text").split()
+        full = " ".join(p.get("text", "") for p in m["params"]["prompt"] if p.get("type") == "text")
+        # kiln may put standing instructions first, separated by a rule.
+        full = full.split("\n\n---\n\n")[-1]
+        text = full.split()
         cmd = text[0] if text else ""
+        if "Goal:" in full:
+            # Goal turns: count them in the room's folder; `saymet` claims done on turn 2.
+            n = int(open("goalcount").read()) + 1 if os.path.exists("goalcount") else 1
+            open("goalcount", "w").write(str(n))
+            cmd = "goal"
         if cmd == "stream":
             n = int(text[1]) if len(text) > 1 else 500
             rate = float(text[2]) if len(text) > 2 else 0
@@ -65,6 +73,8 @@ for line in sys.stdin:
                     for j, s in enumerate(steps)]}}})
                 time.sleep(0.3)
             chunk(sid, "planned")
+        elif cmd == "goal":
+            chunk(sid, f"goal turn {n}" + ("\n\nGOAL MET" if "saymet" in full and n >= 2 else ""))
         elif cmd == "code":
             chunk(sid, "First:\n\n```sh\necho one\n```\n\nSecond:\n\n```python\nprint('two')\nprint('three')\n```\n\ndone")
         elif cmd == "ask":

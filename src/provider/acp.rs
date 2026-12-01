@@ -68,20 +68,27 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut auth_methods: Vec<String> = Vec::new();
     let mut resumable = false;
     let mut tried_auth = false;
+    let mut extra = spec.instructions.clone();
 
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 match cmd {
-                    Cmd::Prompt { text, images } => match (&session, loading) {
+                    Cmd::Prompt { text, images } => {
+                        // ACP has no system prompt: standing instructions ride on this process's first prompt.
+                        let text = match extra.take() {
+                            Some(x) => format!("{x}\n\n---\n\n{text}"),
+                            None => text,
+                        };
+                        match (&session, loading) {
                         (Some(s), false) => {
                             let m = send_req(&mut pending, "session/prompt",
                                 json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Prompt);
                             p.send(&m).await?;
                         }
                         _ => queued.push((text, images)),
-                    },
+                    }},
                     Cmd::Interrupt => {
                         for id in asks.drain(..) {
                             p.send(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await?;

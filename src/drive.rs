@@ -1,0 +1,211 @@
+//! Loops and goals: kiln keeps a room going without you.
+//!
+//! A loop sends the same prompt again, after each turn or on a timer, a set
+//! number of times. A goal keeps prompting until it is met: when it has a
+//! check command, kiln runs it after every turn and only a passing check ends
+//! the goal (the agent's word is not enough); without one, the agent ends it by
+//! saying GOAL MET, and kiln labels that as the agent's own claim. Both stop on
+//! a failed or interrupted turn, and a goal stops when its turn budget is used.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Drive {
+    Loop {
+        prompt: String,
+        /// Seconds between runs; `None`: right after each turn.
+        every: Option<u64>,
+        runs: u32,
+        max: u32,
+        /// Unix time of the next timed run.
+        next: i64,
+        paused: bool,
+    },
+    Goal {
+        text: String,
+        check: Option<String>,
+        turns: u32,
+        budget: u32,
+        /// What happened last, shown beside the goal.
+        status: String,
+        paused: bool,
+    },
+}
+
+pub const MARK: &str = "GOAL MET";
+const LOOP_MAX: u32 = 10;
+const GOAL_BUDGET: u32 = 8;
+
+impl Drive {
+    pub fn paused(&self) -> bool {
+        match self {
+            Drive::Loop { paused, .. } | Drive::Goal { paused, .. } => *paused,
+        }
+    }
+
+    pub fn set_paused(&mut self, p: bool) {
+        match self {
+            Drive::Loop { paused, .. } | Drive::Goal { paused, .. } => *paused = p,
+        }
+    }
+
+    /// Short chip text: `↻ 2/10 · in 8m`, `◎ 3/8 · check failed`.
+    pub fn chip(&self, now: i64) -> String {
+        match self {
+            Drive::Loop { runs, max, every, next, paused, .. } => {
+                let when = if *paused {
+                    "paused".to_string()
+                } else {
+                    match every {
+                        Some(_) => format!("in {}", span(next - now)),
+                        None => "after each turn".into(),
+                    }
+                };
+                format!("↻ {runs}/{max} · {when}")
+            }
+            Drive::Goal { turns, budget, status, paused, .. } => {
+                format!("◎ {turns}/{budget} · {}", if *paused { "paused" } else { status })
+            }
+        }
+    }
+}
+
+/// `"30s" | "10m" | "2h"` → seconds.
+pub fn every(s: &str) -> Option<u64> {
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok().filter(|&n| n > 0)?;
+    match unit {
+        "s" => Some(n.max(10)),
+        "m" => Some(n * 60),
+        "h" => Some(n * 3600),
+        _ => None,
+    }
+}
+
+/// `x5` → 5.
+fn times(s: &str) -> Option<u32> {
+    s.strip_prefix('x').and_then(|n| n.parse().ok()).filter(|&n| n > 0)
+}
+
+/// `/loop [10m] [x5] prompt`
+pub fn parse_loop(args: &str, now: i64) -> Result<Drive, String> {
+    let mut words = args.split_whitespace().peekable();
+    let (mut ev, mut max) = (None, LOOP_MAX);
+    while let Some(w) = words.peek() {
+        if let Some(s) = every(w) {
+            ev = Some(s);
+        } else if let Some(n) = times(w) {
+            max = n;
+        } else {
+            break;
+        }
+        words.next();
+    }
+    let prompt = words.collect::<Vec<_>>().join(" ");
+    if prompt.is_empty() {
+        return Err("usage: /loop [10m] [x5] <prompt> — no interval: again right after each turn".into());
+    }
+    Ok(Drive::Loop { prompt, every: ev, runs: 0, max, next: now + ev.unwrap_or(0) as i64, paused: false })
+}
+
+/// `/goal [x8] objective [check: command]`
+pub fn parse_goal(args: &str) -> Result<Drive, String> {
+    let (mut head, check) = match args.split_once("check:") {
+        Some((h, c)) if !c.trim().is_empty() => (h.trim(), Some(c.trim().to_string())),
+        _ => (args.trim(), None),
+    };
+    let mut budget = GOAL_BUDGET;
+    if let Some((first, rest)) = head.split_once(' ') {
+        if let Some(n) = times(first) {
+            budget = n;
+            head = rest.trim();
+        }
+    }
+    if head.is_empty() {
+        return Err("usage: /goal [x8] <objective> [check: <command that passes when it is done>]".into());
+    }
+    Ok(Drive::Goal { text: head.to_string(), check, turns: 0, budget, status: "starting".into(), paused: false })
+}
+
+pub fn goal_prompt(text: &str, check: Option<&str>) -> String {
+    let check = match check {
+        Some(c) => format!(" Each time you stop, kiln runs `{c}`; the goal counts as met only when it passes."),
+        None => String::new(),
+    };
+    format!("Goal: {text}\n\nKeep working until this goal is fully met.{check} When it is fully met, end your reply with a line that says exactly: {MARK}")
+}
+
+pub fn retry_prompt(text: &str, check: Option<&str>, out: Option<&str>) -> String {
+    match (check, out) {
+        (Some(c), Some(o)) if o.trim().is_empty() => format!("The goal is not met yet: `{c}` still fails (it printed nothing).\n\nKeep going. Goal: {text}"),
+        (Some(c), Some(o)) => format!(
+            "The goal is not met yet: `{c}` still fails.\n\n```\n{o}\n```\n\nKeep going. Goal: {text}"
+        ),
+        _ => format!("Is the goal fully met? If not, keep going; if it is, end your reply with {MARK}. Goal: {text}"),
+    }
+}
+
+/// The agent said it is done: a line that is exactly the marker.
+pub fn says_met(reply: &str) -> bool {
+    reply.lines().rev().take(6).any(|l| l.trim().trim_matches(|c| c == '*' || c == '`').eq_ignore_ascii_case(MARK))
+}
+
+/// What delegation asks of the agent (appended to its instructions).
+pub const DELEGATE: &str = "When a task is big (several files, several independent steps, or a lot of reading), \
+split it into subagents that work in parallel, each with a clear self-contained brief, then check and combine \
+their results. Do small tasks yourself.";
+
+fn span(s: i64) -> String {
+    let s = s.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h{:02}", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Run a goal's check in `dir`; `(passed, last lines of output)`. Ten minutes at most.
+pub async fn run_check(dir: std::path::PathBuf, cmd: String) -> (bool, String) {
+    let child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(600), child).await {
+        Ok(Ok(o)) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            let lines: Vec<&str> = s.lines().collect();
+            (o.status.success(), lines[lines.len().saturating_sub(30)..].join("\n"))
+        }
+        Ok(Err(e)) => (false, format!("could not run it: {e}")),
+        Err(_) => (false, "timed out after 10 minutes".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_loops_and_goals() {
+        let l = parse_loop("10m x3 check the deploy", 100).unwrap();
+        assert_eq!(l, Drive::Loop { prompt: "check the deploy".into(), every: Some(600), runs: 0, max: 3, next: 700, paused: false });
+        let l = parse_loop("summarize new issues", 0).unwrap();
+        assert!(matches!(l, Drive::Loop { every: None, max: 10, .. }));
+        assert!(parse_loop("10m", 0).is_err());
+        let g = parse_goal("x4 make the build green check: cargo test -q").unwrap();
+        assert_eq!(g, Drive::Goal { text: "make the build green".into(), check: Some("cargo test -q".into()), turns: 0, budget: 4, status: "starting".into(), paused: false });
+        assert!(matches!(parse_goal("tidy the readme").unwrap(), Drive::Goal { check: None, budget: 8, .. }));
+        assert!(parse_goal(" check: x").is_err());
+    }
+
+    #[test]
+    fn marker_must_stand_alone() {
+        assert!(says_met("all tests pass\n\n**GOAL MET**"));
+        assert!(!says_met("I will say GOAL MET when done"));
+    }
+}

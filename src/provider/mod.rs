@@ -105,6 +105,9 @@ pub struct Spec {
     pub effort: Option<String>,
     /// Start as a copy of `resume` under a new session id (a fork), leaving the original as it was.
     pub fork: bool,
+    /// Extra standing instructions (claude: appended system prompt; codex:
+    /// developer instructions; ACP: put before the first prompt).
+    pub instructions: Option<String>,
 }
 
 /// Start a provider task. Returns the command sender for it.

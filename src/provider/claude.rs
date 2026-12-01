@@ -41,6 +41,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             args.push("--fork-session".into());
         }
     }
+    if let Some(x) = &spec.instructions {
+        args.push("--append-system-prompt".into());
+        args.push(x.clone());
+    }
     // kiln's todo/reminder tools, added beside the user's own MCP servers and pre-allowed.
     if let Some((exe, a, env)) = crate::todo::server(&spec.cwd) {
         let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
