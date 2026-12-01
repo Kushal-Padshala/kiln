@@ -143,12 +143,25 @@ tabs.
   Codex child threads are routed the same way (their `turn/completed` no longer
   ends the parent's turn); codex spawning is behind an unstable feature flag,
   so that path is untested live.
-- **Side chats** (`/side`) are a fresh session of the same agent in the same
-  folder: ask a question without polluting the main thread.
-- **Forks** (`/fork`) copy the conversation (claude `--fork-session`, codex
-  `thread/fork`, ACP agents get the transcript as a handoff file — the ACP
-  path is untested live) so you can try another approach; the room above is
-  left untouched. A fork you quit before messaging still forks when woken.
+- **Side chats and forks, by asking.** Tell the agent "open an agy side chat",
+  "spin up a codex chat for me" or "fork this conversation over to codex". It
+  opens beside the room, on any signed-in agent. A fork carries the
+  conversation so far (claude `--fork-session`, codex `thread/fork`, otherwise
+  as a hand-over file, which also covers a fork asked for mid-turn). The room
+  above is left untouched, and your keyboard stays where it was unless your
+  composer was empty. Opening one costs nothing, so it is not gated.
+- **Asking another agent for help.** Say "ask codex to review main.rs", "have
+  agy write the tests" or "get a second opinion from claude". The agent hands
+  the task over through kiln's `agent_start`/`agent_wait` tools. kiln asks you
+  first ("claude wants codex to help": **y** yes, **a** always in this room,
+  **n** no). The helper runs as a side chat you can watch and stop, and its
+  final reply goes back to the asking agent. It works between claude, codex
+  and agy in any direction (tested live). A helper cannot hand off again, a room
+  has at most three at once, and each one uses the other provider's quota.
+  Very long helper runs are untested: `agent_wait` returns every 45 seconds
+  and the agent calls it again.
+- Buttons and keys do the same: **◇ Side chat** / **⑂ Fork** in the toolbar,
+  "◇ New with <agent>" in Details, or `/side [agent]`, `/fork [agent]`.
 
 Side chats and forks share the room's folder, and say so. Start the room with
 `wt` if lanes should not touch each other's files.
@@ -266,8 +279,8 @@ composer for editing). Still keyboard-only: composer editing keys and history
 /import                resume a claude or codex session from this project as a room
 /export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
-/side                  a side chat: same agent and folder, fresh context
-/fork                  a copy of this conversation to try another direction
+/side [agent]          a side chat (or just ask: "open a codex side chat")
+/fork [agent]          a copy of this conversation (or: "fork this to agy")
 /todo [add text @10m]  your todo list for this project (tab: all projects)
 /remind 10m|15:30 text ring a reminder: bell + desktop notification
 /loop [10m] [x6] <prompt>        send a prompt again on a timer or after each turn

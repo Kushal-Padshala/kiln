@@ -515,6 +515,8 @@ pub struct App {
     sock: Option<PathBuf>,
     delegs: HashMap<u64, Deleg>,
     next_deleg: u64,
+    /// (room, agent) pairs the user said may always help without asking. Not saved.
+    trusted: std::collections::HashSet<(ThreadId, String)>,
     store: Option<Store>,
     pub cwd: PathBuf,
     start: Instant,
@@ -640,6 +642,7 @@ impl App {
             sock: None,
             delegs: HashMap::new(),
             next_deleg: 1,
+            trusted: Default::default(),
             store,
             cwd,
             start: Instant::now(),
@@ -1470,6 +1473,7 @@ impl App {
                 t.heard = Instant::now();
                 t.first_at.get_or_insert(t.heard);
                 t.trail.add(bucket, 60.0);
+                let (title, detail) = kiln_tool_label(title, detail);
                 t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
             }
             AgentEvent::ToolEnd { id, ok, output } => {
@@ -1742,6 +1746,9 @@ impl App {
         if !delegated {
             if let Some(sock) = self.socket() {
                 spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
+                let mut ins = spec.instructions.take().unwrap_or_default();
+                ins.insert_str(0, &format!("{}\n", crate::drive::KILN_HINT));
+                spec.instructions = Some(ins);
             }
         }
         let t = &mut self.threads[i];
@@ -2016,20 +2023,28 @@ impl App {
 
     /// A side chat (`fork`: false), or a fork that starts as a copy of this conversation.
     fn open_lane(&mut self, fork: bool, with: Option<Kind>) {
-        let Some(t) = self.threads.get(self.focus) else {
-            self.say("start a room first");
-            return;
-        };
-        let root = self.root_of(self.focus);
-        let src = if t.meta.lane.is_some() { root } else { self.focus };
-        let s = &self.threads[src];
-        if fork && s.busy {
-            self.say("wait for the turn to finish, then fork");
-            return;
+        if self.threads.get(self.focus).is_none() {
+            return self.say("start a room first");
         }
-        if fork && s.meta.session.is_none() {
-            self.say("nothing to fork yet — send a message first");
-            return;
+        if let Err(e) = self.open_lane_at(self.focus, fork, with, None, true) {
+            self.say(e);
+        }
+    }
+
+    /// A side chat (or fork) beside room `at`. Without `take_focus` (an agent asked for it
+    /// mid-turn) it only takes the keyboard if the user is on that room with nothing typed.
+    fn open_lane_at(&mut self, at: usize, fork: bool, with: Option<Kind>, draft: Option<String>, take_focus: bool) -> Result<usize, String> {
+        let t = &self.threads[at];
+        let root = self.root_of(at);
+        let src = if t.meta.lane.is_some() { root } else { at };
+        let s = &self.threads[src];
+        if fork && s.blocks.is_empty() {
+            return Err("nothing to fork yet — send a message first".into());
+        }
+        // Mid-turn the session can't be forked natively; the conversation so far goes over as a file.
+        let midturn = s.busy;
+        if fork && !midturn && s.meta.session.is_none() {
+            return Err("nothing to fork yet — send a message first".into());
         }
         let (kind, model, effort, bili, cwd, parent, session) = (
             s.meta.kind.clone(),
@@ -2047,8 +2062,14 @@ impl App {
             Some(k) => (k, None, None),
             None => (kind, model, effort),
         };
-        let native = other.is_none() && matches!(kind, Kind::Claude | Kind::Codex);
-        let blocks = if fork { s.blocks.clone() } else { Vec::new() };
+        let native = other.is_none() && !midturn && matches!(kind, Kind::Claude | Kind::Codex);
+        let mut blocks = if fork { s.blocks.clone() } else { Vec::new() };
+        // A fork taken mid-turn copies tools that are still running there; here they are history.
+        for b in &mut blocks {
+            if let Block::Tool { state: st @ ToolState::Running, .. } = b {
+                *st = ToolState::Ok;
+            }
+        }
         let n = self.lanes(parent).iter().filter(|&&j| self.threads[j].meta.lane.is_none()).count() + 1;
         let id = self.next_id;
         self.next_id += 1;
@@ -2094,15 +2115,31 @@ impl App {
         t.push(Block::Notice("shares the room's folder: edits here land in the same files".into()));
         self.threads.push(t);
         let i = self.threads.len() - 1;
-        self.set_focus(i);
+        if let Some(d) = draft.filter(|d| !d.trim().is_empty()) {
+            self.threads[i].draft_cur = d.len();
+            self.threads[i].draft = d;
+        }
+        let user_here = self.focus == root || self.focus == src;
+        if take_focus || (user_here && self.input.trim().is_empty()) {
+            self.set_focus(i);
+        } else if user_here {
+            // Show it beside the room, but leave the keyboard where the user is typing.
+            self.left = Some(self.threads[root].meta.id);
+            self.split = Some(id);
+            self.launcher = false;
+            self.threads[i].unread = true;
+        } else {
+            self.threads[i].unread = true;
+        }
         if fork && !native {
-            // ACP has no fork: hand the transcript over as a file.
+            // No native fork here (another agent, ACP, or mid-turn): hand the transcript over as a file.
             if let Some(p) = self.export_of(src) {
                 self.threads[i].pending_note = Some(p.display().to_string());
             }
         }
         self.ensure_running(i);
         self.save(i);
+        Ok(i)
     }
 
     /// The room socket path, binding it the first time a room needs it.
@@ -2164,6 +2201,11 @@ impl App {
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
                 self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new() });
+                if self.trusted.contains(&(room, kind.name().to_string())) {
+                    self.threads[i].push(Block::Notice(format!("{asker} handed this to {}: {}", kind.name(), provider::one_line(&task, 80))));
+                    self.delegate_answer(n, true);
+                    return json!({"text": format!("Request {n} started ({} is allowed in this room). Call agent_wait with id {n} until it returns a result.", kind.name())});
+                }
                 let t = &mut self.threads[i];
                 t.approvals.push_back(ApprovalReq {
                     token: json!({"kiln_delegate": n}),
@@ -2171,6 +2213,7 @@ impl App {
                     detail: provider::one_line(&task, 400),
                     choices: vec![
                         Choice { key: 'y', label: format!("let {} do it", kind.name()), value: json!(true) },
+                        Choice { key: 'a', label: format!("always let {} help here", kind.name()), value: json!("always") },
                         Choice { key: 'n', label: "deny".into(), value: json!(false) },
                     ],
                 });
@@ -2180,6 +2223,31 @@ impl App {
                     self.threads[i].unread = true;
                 }
                 json!({"text": format!("Request {n} sent: kiln is asking the user to let {} do this. Call agent_wait with id {n} until it returns a result.", kind.name())})
+            }
+            "side_chat" => {
+                if self.threads[i].delegated.is_some() {
+                    return json!({"error": "helpers can't open side chats"});
+                }
+                let name = a["agent"].as_str().unwrap_or("").trim().to_lowercase();
+                let with = if name.is_empty() {
+                    None
+                } else {
+                    match self.parse_kind(&name) {
+                        Some(k) => Some(k),
+                        None => return json!({"error": format!("no agent called {name:?}")}),
+                    }
+                };
+                let fork = a["fork"].as_bool().unwrap_or(false);
+                let draft = a["message"].as_str().map(str::to_string);
+                match self.open_lane_at(i, fork, with, draft.clone(), false) {
+                    Ok(j) => {
+                        let t = &self.threads[j];
+                        let what = if fork { "fork" } else { "side chat" };
+                        let typed = if draft.is_some_and(|d| !d.trim().is_empty()) { " with the message typed in, ready for the user to send" } else { "" };
+                        json!({"text": format!("Opened a {} {what} \"{}\" beside this room{typed}. The user talks to it directly; you don't get its replies.", t.meta.kind.name(), t.meta.title)})
+                    }
+                    Err(e) => json!({"error": e}),
+                }
             }
             "agent_status" => {
                 let n = a["id"].as_u64().or_else(|| a["id"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0);
@@ -2304,8 +2372,14 @@ impl App {
         let req = t.approvals.pop_front().unwrap();
         // kiln's own question (another agent asked to help): answered here, not by the agent.
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
-            let yes = choice.value.as_bool() == Some(true);
+            let always = choice.value.as_str() == Some("always");
+            let yes = always || choice.value.as_bool() == Some(true);
             t.push(Block::Notice(format!("{} — {}", req.title, choice.label)));
+            if always {
+                if let Some(d) = self.delegs.get(&n) {
+                    self.trusted.insert((d.room, d.kind.name().to_string()));
+                }
+            }
             self.delegate_answer(n, yes);
             return true;
         }
@@ -4230,4 +4304,24 @@ async fn serve_link(stream: tokio::net::UnixStream, out: UnboundedSender<Msg>) {
     let mut s = reply.to_string();
     s.push('\n');
     let _ = w.write_all(s.as_bytes()).await;
+}
+
+/// kiln's own MCP tools under a person's words instead of `mcp__kiln__agent_start`.
+fn kiln_tool_label(title: String, detail: String) -> (String, String) {
+    let bare = title.trim_start_matches("mcp__kiln__").trim_start_matches("mcp_kiln_").trim_start_matches("kiln.");
+    if bare.len() == title.len() {
+        return (title, detail);
+    }
+    let label = match bare {
+        "agent_start" => "hand off to",
+        "agent_wait" => "waiting on helper",
+        "side_chat" => "open side chat",
+        "todo_add" => "add todo",
+        "todo_list" => "read todos",
+        "todo_done" => "tick todo",
+        "remind" => "set reminder",
+        _ => return (title, detail),
+    };
+    let detail = if bare == "agent_wait" { String::new() } else { detail };
+    (label.to_string(), detail)
 }

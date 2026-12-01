@@ -152,6 +152,14 @@ pub fn says_met(reply: &str) -> bool {
 }
 
 /// What delegation asks of the agent (appended to its instructions).
+/// Told to every room that can reach kiln (not helpers): what the kiln tools are for,
+/// so "ask codex to…" or "open an agy side chat" works without naming a tool.
+pub const KILN_HINT: &str = "You are running inside kiln, which lets the user work with several coding agents \
+they are signed in to (claude, codex, agy and others). Through the kiln tools you can hand a task to another agent \
+and get its answer back (agent_start, then agent_wait), and open a side chat or fork of this conversation on any \
+agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
+chat with another agent, use these tools; don't do that agent's part yourself.";
+
 pub const DELEGATE: &str = "When a task is big (several files, several independent steps, or a lot of reading), \
 split it into subagents that work in parallel, each with a clear self-contained brief, then check and combine \
 their results. Do small tasks yourself.";

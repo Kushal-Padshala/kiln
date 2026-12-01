@@ -214,7 +214,7 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
 
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
-pub const AGENT_TOOLS: [&str; 2] = ["agent_start", "agent_wait"];
+pub const AGENT_TOOLS: [&str; 3] = ["agent_start", "agent_wait", "side_chat"];
 
 /// Every tool the agents may call without their own prompt.
 pub fn allowed() -> impl Iterator<Item = &'static str> {
@@ -232,7 +232,12 @@ fn agent_tools() -> Value {
          "inputSchema":{"type":"object","properties":{
             "id":{"type":"integer"},
             "seconds":{"type":"integer","description":"How long to wait, at most 45 (default 40)."}},
-          "required":["id"]}}
+          "required":["id"]}},
+        {"name":"side_chat","description":"Open a side chat for the user beside this conversation, on any signed-in agent (codex, claude, agy, opencode…), for them to talk to directly. Use when the user asks to open, start or spin up a chat or side chat with an agent, or to fork or branch this conversation (fork: true carries the conversation so far over). You don't see its replies; to get an answer back yourself use agent_start instead.",
+         "inputSchema":{"type":"object","properties":{
+            "agent":{"type":"string","description":"Which agent; leave out for the same one as you."},
+            "fork":{"type":"boolean","description":"Carry this conversation over (default false: a fresh chat)."},
+            "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}}
     ])
 }
 
