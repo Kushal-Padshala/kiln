@@ -74,6 +74,8 @@ for line in sys.stdin:
                 time.sleep(0.3)
             chunk(sid, "planned")
         elif cmd == "goal":
+            if "slow" in full:
+                time.sleep(3)
             chunk(sid, f"goal turn {n}" + ("\n\nGOAL MET" if "saymet" in full and n >= 2 else ""))
         elif cmd == "code":
             chunk(sid, "First:\n\n```sh\necho one\n```\n\nSecond:\n\n```python\nprint('two')\nprint('three')\n```\n\ndone")

@@ -492,6 +492,8 @@ pub struct App {
     pub ringing: Vec<i64>,
     /// Desktop notifications for the main loop to write to the terminal.
     pub notify: Vec<String>,
+    /// Goal checks in flight, so stop or pause can kill them.
+    checks: std::collections::HashMap<ThreadId, tokio::task::AbortHandle>,
     next_id: ThreadId,
     agents: HashMap<String, Vec<String>>,
     history: Vec<String>,
@@ -608,6 +610,7 @@ impl App {
             proj: HashMap::new(),
             ringing: Vec::new(),
             notify: Vec::new(),
+            checks: std::collections::HashMap::new(),
         };
         app.ensure_loaded(app.focus);
         app.reload_todos();
@@ -905,6 +908,12 @@ impl App {
     /// Pause, resume or stop the focused room's loop or goal.
     fn drive_cmd(&mut self, what: &str) {
         let i = self.root_of(self.focus);
+        // A check still running belongs to the old state: kill it (its child dies with the task).
+        if !matches!(what.trim(), "resume") {
+            if let Some(h) = self.checks.remove(&self.threads[i].meta.id) {
+                h.abort();
+            }
+        }
         let Some(d) = self.threads[i].meta.drive.as_mut() else { return self.say("no loop or goal here") };
         match what.trim() {
             "pause" => d.set_paused(true),
@@ -983,10 +992,11 @@ impl App {
             Drive::Goal { check: Some(cmd), status, .. } => {
                 *status = "checking".into();
                 let (id, dir, cmd, out) = (t.meta.id, t.meta.cwd.clone(), cmd.clone(), self.out.clone());
-                tokio::spawn(async move {
+                let h = tokio::spawn(async move {
                     let (ok, tail) = crate::drive::run_check(dir, cmd).await;
                     let _ = out.send(Msg::Check(id, ok, tail));
                 });
+                self.checks.insert(id, h.abort_handle());
                 self.dirty = true;
             }
             Drive::Goal { check: None, turns, budget, status, .. } => {
@@ -1181,6 +1191,7 @@ impl App {
                 }
             }
             Msg::Check(id, ok, out) => {
+                self.checks.remove(&id);
                 if let Some(i) = self.idx(id) {
                     self.goal_checked(i, ok, out);
                 }
@@ -1341,6 +1352,11 @@ impl App {
                 if why != "stopped" {
                     t.failed = true;
                     t.push(Block::Error(format!("{} {why}", t.meta.kind.name())));
+                    // A crashed agent should not be woken again and again by its loop or goal.
+                    if let Some(d) = t.meta.drive.as_mut().filter(|d| !d.paused()) {
+                        d.set_paused(true);
+                        t.push(Block::Notice("agent exited — loop/goal paused".into()));
+                    }
                 }
                 self.save(i);
                 for j in self.lanes(id) {
@@ -2856,6 +2872,9 @@ impl App {
             return;
         }
         let images = std::mem::take(&mut self.attach);
+        if let Some(h) = self.checks.remove(&self.threads[i].meta.id) {
+            h.abort();
+        }
         if let Some(d) = self.threads[i].meta.drive.as_mut().filter(|d| !d.paused()) {
             d.set_paused(true);
             self.say("paused the loop/goal while you talk — resume it from Details");

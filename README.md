@@ -168,11 +168,14 @@ Two ways to keep an agent working without you typing. Both are buttons
 
 The room's sidebar row shows `↻ 2/6` or `◎ 3/8`; Details shows the next run,
 the last check, and Pause / Resume / Stop. Loops and goals are saved with the
-room and a room with one is never put to sleep.
+room. A running one keeps its room awake; a paused one lets it sleep. A loop
+or goal pauses when the agent's turn fails or its process exits, and never
+fires while the room is busy or waiting on an approval. Loops default to 10 runs.
 
 **Big tasks go to subagents.** On by default (toggle in Details or
 `/delegate`). kiln asks the agent to split multi-step or multi-file work into
-parallel subagents and summarize; each one appears as a lane. Claude gets it as
+parallel subagents and summarize; each one appears as a lane. The agent still
+decides what counts as big, so small jobs it does itself. Claude gets it as
 a system-prompt addition, codex as developer instructions; agy and opencode get it before the first message.
 Codex only spawns subagents when its `multi_agent` feature is enabled, which
 it isn't by default. Subagents use more of your plan's usage.
