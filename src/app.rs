@@ -1692,12 +1692,9 @@ impl App {
             }
             return false;
         };
-        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-            return false;
-        }
-        // Letters are shortcuts only on an empty composer and only for known keys;
-        // anything else is typing, which goes to the composer and leaves the panel open.
-        if !self.input.is_empty() || !"skcuhrt".contains(c) {
+        // Plain letters are always typing. Shortcuts need alt (the panel's buttons
+        // send alt+letter when clicked), so a message never turns into an action.
+        if k.modifiers != KeyModifiers::ALT || !"skcuhrt".contains(c) {
             return false;
         }
         self.launcher = false;

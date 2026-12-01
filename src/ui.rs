@@ -772,7 +772,7 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
     buf.set_string(x, y, fit(&sub, wu), dim);
     y += 2;
 
-    // Buttons, wrapped, each with its launcher key.
+    // Buttons, wrapped; a click sends alt+its letter.
     let items: [(&str, &str, char); 7] = [
         ("◇", "Side chat", 's'),
         ("⑂", "Fork", 'k'),
@@ -795,7 +795,7 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
         }
         buf.set_string(bx, y, &s, btn);
         buf.set_string(bx + 1, y, g, btn.fg(pal.beacon));
-        hits.push((Rect::new(bx, y, bw, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))));
+        hits.push((Rect::new(bx, y, bw, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT))));
         bx += bw + 1;
     }
     y += 2;
