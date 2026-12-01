@@ -1196,8 +1196,11 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     if t.busy && t.meta.lane.is_none() {
         lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
     }
+    // The room's permission mode, always visible; a click flips it.
     if app_auto {
         lead.push((" ⚡ full access ".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
+    } else if t.meta.lane.is_none() {
+        lead.push((" asks first ".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
     }
     if open > 0 || ringing {
         let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };

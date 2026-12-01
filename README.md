@@ -124,7 +124,7 @@ images.
 
 By default agents ask before they run commands or edit files. To stop the
 questions in one room, press `f` ("allow everything in this room") on any
-approval, or click the header chip. The room then shows `⚡ full access`, and
+approval, or click `asks first` in the room's header. The room then shows `⚡ full access`, and
 kiln answers each permission itself with "allow once". Every action it lets
 through is written in the room as an `auto-allowed · …` line.
 
