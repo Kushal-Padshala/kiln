@@ -309,6 +309,8 @@ fn handle(
                     Choice { key: 'a', label: format!("always allow {tool} here"), value: json!("always") },
                     Choice { key: 'n', label: "deny".into(), value: json!("deny") },
                 ],
+                // A question or a plan to approve wants the user's answer, not a permission.
+                allow: (!matches!(tool.as_str(), "AskUserQuestion" | "ExitPlanMode")).then(|| json!("allow")),
             }));
         }
         _ => {}

@@ -102,6 +102,8 @@ pub struct ThreadMeta {
     pub done: Option<bool>,
     /// Ask the agent to hand big tasks to subagents.
     pub delegate: bool,
+    /// Full access: kiln allows this room's permission requests itself (lanes and helpers follow the room).
+    pub auto: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
 }
@@ -195,6 +197,8 @@ pub struct Thread {
     pub pace: Option<String>,
     /// The agent can pick this session up again after its process is stopped.
     resumable: bool,
+    /// The process was started with full access (codex takes its sandbox at start).
+    full_proc: bool,
     /// Process stopped after sitting idle; the next message wakes it with resume.
     pub asleep: bool,
     sent_at: Option<Instant>,
@@ -298,6 +302,7 @@ impl Thread {
             usage: None,
             pace: None,
             resumable: false,
+            full_proc: false,
             asleep: false,
             sent_at: None,
             first_at: None,
@@ -1443,6 +1448,7 @@ impl App {
         self.ensure_loaded(i);
         let bucket = self.bucket();
         let focused = i == self.focus;
+        let auto_now = self.auto_of(i);
         let t = &mut self.threads[i];
         match ev {
             AgentEvent::Ready { session, resumable } => {
@@ -1492,7 +1498,15 @@ impl App {
                 // An agent may have used kiln's todo tools; the table is tiny.
                 self.reload_todos();
             }
-            AgentEvent::Approval(req) => {
+            AgentEvent::Approval(mut req) => {
+                if req.allow.is_some() && self.auto_of(i) {
+                    self.auto_answer(i, req);
+                    return;
+                }
+                if req.allow.is_some() {
+                    req.choices.push(Choice { key: 'f', label: "allow everything in this room".into(), value: serde_json::json!("kiln_full") });
+                }
+                let t = &mut self.threads[i];
                 t.trail.add(bucket, 80.0);
                 t.approvals.push_back(req);
                 if focused {
@@ -1511,6 +1525,11 @@ impl App {
             }
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
+                // Full access changed mid-turn: codex restarts (resuming) with the new sandbox next time.
+                if matches!(t.meta.kind, Kind::Codex) && t.resumable && t.full_proc != auto_now {
+                    t.tx = None;
+                    t.asleep = true;
+                }
                 let stopped = std::mem::take(&mut t.interrupting);
                 if stopped {
                     t.push(Block::Notice("interrupted".into()));
@@ -1630,6 +1649,7 @@ impl App {
                     lane: Some(key),
                     done: None,
                     delegate: true,
+                    auto: false,
                     drive: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
@@ -1686,6 +1706,64 @@ impl App {
         }
     }
 
+    /// Whether thread `i` (or the room it belongs to) has full access.
+    pub fn auto_of(&self, i: usize) -> bool {
+        self.threads.get(self.root_of(i)).is_some_and(|t| t.meta.auto)
+    }
+
+    /// Allow one request for a full-access room, with its allow-once answer only, so
+    /// switching full access off later leaves no standing trust behind in the agent.
+    fn auto_answer(&mut self, i: usize, req: ApprovalReq) {
+        let Some(value) = req.allow.clone() else { return };
+        let first = req.detail.lines().next().unwrap_or("").to_string();
+        let note = if first.is_empty() { format!("auto-allowed · {}", req.title) } else { format!("auto-allowed · {} · {}", req.title, provider::one_line(&first, 120)) };
+        self.threads[i].push(Block::Notice(note));
+        if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
+            self.delegate_answer(n, true);
+            return;
+        }
+        if let Some(tx) = &self.threads[i].tx {
+            let _ = tx.send(Cmd::Answer { token: req.token, value });
+        }
+    }
+
+    /// Turn full access on or off for the room thread `i` belongs to.
+    fn set_auto(&mut self, i: usize, on: bool) {
+        let root = self.root_of(i);
+        if self.threads[root].meta.auto == on {
+            return;
+        }
+        self.threads[root].meta.auto = on;
+        self.save(root);
+        let id = self.threads[root].meta.id;
+        let mut family = self.lanes(id);
+        family.push(root);
+        for &j in &family {
+            if on {
+                // Whatever is already waiting in the room and its lanes goes through now.
+                let pending: Vec<ApprovalReq> = std::mem::take(&mut self.threads[j].approvals).into_iter().collect();
+                for req in pending {
+                    if req.allow.is_some() {
+                        self.auto_answer(j, req);
+                    } else {
+                        self.threads[j].approvals.push_back(req);
+                    }
+                }
+            }
+            // Codex takes its sandbox at start: an idle process restarts (and resumes) on the next message.
+            let t = &mut self.threads[j];
+            if matches!(t.meta.kind, Kind::Codex) && t.tx.is_some() && !t.busy && !t.starting && t.resumable {
+                t.tx = None;
+                t.asleep = true;
+            }
+        }
+        self.say(if on {
+            "full access on for this room: agents ask for nothing, questions still come to you"
+        } else {
+            "full access off: agents ask before acting again"
+        });
+    }
+
     /// Lanes (side chats and subagents) of room `id`, by index.
     pub fn lanes(&self, id: ThreadId) -> Vec<usize> {
         let mut v: Vec<usize> = (0..self.threads.len()).filter(|&j| self.threads[j].meta.parent == Some(id)).collect();
@@ -1738,11 +1816,14 @@ impl App {
             fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
             instructions: (!instructions.is_empty()).then_some(instructions),
             link: Vec::new(),
+            full: false,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
         let room = t.meta.id;
         let mut spec = spec;
+        spec.full = self.auto_of(i);
+        self.threads[i].full_proc = spec.full;
         if !delegated {
             if let Some(sock) = self.socket() {
                 spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
@@ -1860,6 +1941,7 @@ impl App {
             lane: None,
             done: None,
             delegate: true,
+            auto: false,
             drive: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
@@ -2096,6 +2178,7 @@ impl App {
                 lane: None,
                 done: None,
                 delegate: true,
+                auto: false,
                 drive: None,
             },
             Vec::new(),
@@ -2216,7 +2299,13 @@ impl App {
                         Choice { key: 'a', label: format!("always let {} help here", kind.name()), value: json!("always") },
                         Choice { key: 'n', label: "deny".into(), value: json!(false) },
                     ],
+                    allow: Some(json!(true)),
                 });
+                if self.auto_of(i) {
+                    let req = self.threads[i].approvals.pop_back().unwrap();
+                    self.auto_answer(i, req);
+                    return json!({"text": format!("Request {n}: {} is starting (this room has full access). Call agent_wait with id {n} until it returns a result.", kind.name())});
+                }
                 if self.on_screen(i) {
                     self.deferred = false;
                 } else {
@@ -2304,6 +2393,7 @@ impl App {
                 lane: None,
                 done: None,
                 delegate: false,
+                auto: false,
                 drive: None,
             },
             Vec::new(),
@@ -2370,6 +2460,13 @@ impl App {
         let Some(req) = t.approvals.front() else { return false };
         let Some(choice) = req.choices.iter().find(|c| c.key == key).cloned() else { return false };
         let req = t.approvals.pop_front().unwrap();
+        if choice.value.as_str() == Some("kiln_full") {
+            let i = self.focus;
+            self.set_auto(i, true);
+            self.auto_answer(i, req);
+            return true;
+        }
+        let t = &mut self.threads[self.focus];
         // kiln's own question (another agent asked to help): answered here, not by the agent.
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             let always = choice.value.as_str() == Some("always");
@@ -2492,6 +2589,7 @@ impl App {
             lane: None,
             done: None,
             delegate: true,
+            auto: false,
             drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
@@ -2927,7 +3025,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new() };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -3964,6 +4062,10 @@ impl App {
             "goal" => self.start_drive(&rest, false),
             "drive" => self.drive_cmd(&rest),
             "delegate" => self.toggle_delegate(),
+            "auto" => {
+                let on = !self.auto_of(self.focus);
+                self.set_auto(self.focus, on);
+            }
             "import" => self.find_imports(),
             "export" => {
                 let json = args.first().is_some_and(|a| *a == "json");

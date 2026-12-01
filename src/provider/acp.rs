@@ -297,7 +297,9 @@ fn permission(id: &Value, params: &Value, client: &str) -> ApprovalReq {
             value: o["optionId"].clone(),
         });
     }
+    let allow = params["options"].as_array().into_iter().flatten().find(|o| o["kind"] == "allow_once").map(|o| o["optionId"].clone());
     ApprovalReq {
+        allow,
         token: id.clone(),
         title: format!("{client} wants to {}", tc["title"].as_str().unwrap_or("use a tool").to_lowercase()),
         detail: preview(&tc["rawInput"]),

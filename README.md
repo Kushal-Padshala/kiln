@@ -101,7 +101,7 @@ enter            send (queues if the agent is mid-turn)
 ctrl-k           command palette     ctrl-p  model picker     /  commands
 alt-enter/ctrl-j newline
 tab / shift-tab  next / previous room   (mouse: click a room)
-y a n (or 1-9)   answer an approval;  esc defers it, ctrl-g brings it back
+y a n f (or 1-9) answer an approval (f = full access in this room);  esc defers it, ctrl-g brings it back
 ctrl-c           stop the focused agent (queued messages return to the composer);
                  on an idle screen, quit
 ctrl-\           open beside: side chat (s), fork (k), changes (c), usage (u),
@@ -119,6 +119,28 @@ the composer to place the cursor, and a click on any code block to copy it.
 Drag an image file onto the window (or `/image <path>`) to attach it; it is
 sent with the next message to claude, codex or any ACP agent that accepts
 images.
+
+## Full access
+
+By default agents ask before they run commands or edit files. To stop the
+questions in one room, press `f` ("allow everything in this room") on any
+approval, or click the header chip. The room then shows `⚡ full access`, and
+kiln answers each permission itself with "allow once". Every action it lets
+through is written in the room as an `auto-allowed · …` line.
+
+- It applies per room, including that room's side chats, forks and helpers. It
+  is off for new rooms, and it survives a restart.
+- Questions still come to you, such as claude's AskUserQuestion or a plan to
+  approve.
+- Codex in a full-access room runs with `approvalPolicy: never` and no sandbox,
+  so it can reach the network and write outside the project. If you turn full
+  access on mid-turn, codex restarts with the new sandbox after that turn.
+- To turn it off, click `⚡ full access` (or `/auto`). Agents ask again from the
+  next request, because kiln never sends a provider's "always" answer for you.
+
+With full access on, an agent can delete files, push code, and spend your
+other providers' quota through hand-offs without asking. Use it in projects you
+can afford to lose, or where everything is committed.
 
 ## Lanes and live diffs
 

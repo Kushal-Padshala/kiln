@@ -14,6 +14,8 @@ const MODELS: i64 = 3;
 const LIMITS: i64 = 4;
 
 pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+    // Full access: codex asks nothing and is not sandboxed; otherwise it asks before leaving the workspace.
+    let (policy, sandbox) = if spec.full { ("never", "danger-full-access") } else { ("on-request", "workspace-write") };
     let mut args = vec!["app-server".to_string()];
     // kiln's todo/reminder tools as an extra MCP server (TOML values via -c).
     if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
@@ -89,8 +91,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         // A thread with no turns has nothing saved to resume; start a fresh one.
                         if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
                             p.send(&json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
-                                "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
-                                    "sandbox":"workspace-write","developerInstructions":spec.instructions}})).await?;
+                                "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":policy,
+                                    "sandbox":sandbox,"developerInstructions":spec.instructions}})).await?;
                             spec.resume = None;
                             continue;
                         }
@@ -103,13 +105,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                             let req = match &spec.resume {
                                 Some(r) if spec.fork => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/fork",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":"on-request","sandbox":"workspace-write","developerInstructions":spec.instructions}}),
+                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions}}),
                                 Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":"on-request","sandbox":"workspace-write","developerInstructions":spec.instructions}}),
+                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions}}),
                                 None => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
-                                    "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":"on-request",
-                                        "sandbox":"workspace-write","developerInstructions":spec.instructions}}),
+                                    "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":policy,
+                                        "sandbox":sandbox,"developerInstructions":spec.instructions}}),
                             };
                             p.send(&req).await?;
                             p.send(&json!({"jsonrpc":"2.0","id":MODELS,"method":"model/list","params":{}})).await?;
@@ -165,6 +167,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                                 Choice { key: 'a', label: "accept for this session".into(), value: json!("acceptForSession") },
                                 Choice { key: 'n', label: "decline".into(), value: json!("decline") },
                             ],
+                            allow: Some(json!("accept")),
                         })),
                         None => {
                             p.send(&json!({"jsonrpc":"2.0","id":id,

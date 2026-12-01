@@ -20,6 +20,9 @@ pub struct ApprovalReq {
     pub title: String,
     pub detail: String,
     pub choices: Vec<Choice>,
+    /// The answer that allows this one request and nothing more, when it is a
+    /// permission; `None` when it needs the user (a question, a choice of plan).
+    pub allow: Option<Value>,
 }
 
 /// A model an agent offers, for the picker.

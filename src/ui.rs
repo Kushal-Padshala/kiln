@@ -1190,10 +1190,14 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let project = app.project_for(&cwd);
     let open = app.todo_open(&project);
     let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
+    let app_auto = app.auto_of(i);
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
     if t.busy && t.meta.lane.is_none() {
         lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
+    }
+    if app_auto {
+        lead.push((" ⚡ full access ".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
     }
     if open > 0 || ringing {
         let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
@@ -1215,6 +1219,8 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         }
     }
     let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
+    // Leave room for the lead chips (stop, todos, full access): they act, the meta only describes.
+    let room = room.saturating_sub(lead_w).max(room.min(12));
     let meta = fit(&meta.join(" · "), room);
     buf.set_string(x, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
     // Model opens the picker; the spend chip opens the spend view.

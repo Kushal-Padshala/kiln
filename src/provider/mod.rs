@@ -110,6 +110,8 @@ pub struct Spec {
     pub instructions: Option<String>,
     /// Env for kiln's agent tools (socket and room); empty hides them.
     pub link: Vec<(String, String)>,
+    /// Full access: the user chose to be asked nothing (codex then starts unsandboxed).
+    pub full: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.

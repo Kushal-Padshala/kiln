@@ -29,6 +29,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),
     ("goal", "", "[x8] <goal> [check: cmd]", "keep going until a goal is met"),
     ("delegate", "", "", "toggle handing big tasks to subagents"),
+    ("auto", "", "", "full access: agents in this room ask for nothing"),
     ("todo", "", "[add text @10m]", "your todo list and reminders"),
     ("remind", "", "10m|15:30 text", "ring a reminder at a time"),
     ("commit", "c", "<message>", "commit the changes"),
