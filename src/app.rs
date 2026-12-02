@@ -24,8 +24,6 @@ pub const STEP_MS: u64 = 125;
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
 pub enum Hit {
-    WelcomeReplay,
-    WelcomeMotion,
     ConnectPage(usize),
     Connect(usize),
     ConnectBack,
@@ -559,7 +557,6 @@ pub struct App {
     pending_connection: Option<String>,
     auth_serial: u64,
     pub welcome_at: Instant,
-    pub intro_motion: bool,
     /// Images waiting to go with the next message.
     pub attach: Vec<String>,
     /// The side panel's thread (a lane, or another room), shown right of `left`.
@@ -620,6 +617,7 @@ impl App {
         }
         let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0) + 1;
         let focus = threads.iter().rposition(|t| t.meta.parent.is_none()).unwrap_or(0);
+        let no_rooms = !threads.iter().any(|t| t.meta.parent.is_none());
         let mut installed: Vec<(String, bool)> =
             Kind::all().iter().map(|k| (k.name().to_string(), provider::which(k.name()))).collect();
         installed.extend(provider::installed_presets().into_iter().map(|n| (n.to_string(), true)));
@@ -664,9 +662,8 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: next_id == 1, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
-            intro_motion: read_json("intro-motion.json").unwrap_or(true) && !std::env::var("KILN_MOTION").is_ok_and(|v| v == "off"),
             attach: Vec::new(),
             split: None,
             left: None,
@@ -754,29 +751,24 @@ impl App {
         self.threads.iter().position(|t| t.meta.id == id)
     }
 
-    pub fn entrance_moving(&self) -> bool {
-        self.welcome && self.intro_motion && self.welcome_at.elapsed() < Duration::from_millis(crate::entrance::DURATION_MS)
-    }
 
     /// Anything changing on screen with time? Only then does the main loop tick.
     pub fn animating(&self) -> bool {
         let b = self.bucket();
-        self.entrance_moving()
-            || self.flash.is_some()
+        self.flash.is_some()
             || self.motion()
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
-            // Running-process clocks tick only while the Details panel shows them.
-            || (self.launcher && self.threads.iter().any(|t| !t.procs.is_empty()))
+            // Running-process clocks tick only while the focused room shows them.
+            || self.threads.get(self.root_of(self.focus)).is_some_and(|t| !t.procs.is_empty())
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
     pub fn motion(&self) -> bool {
-        self.entrance_moving() || (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+        (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
     }
 
     pub fn on_tick(&mut self) {
-        self.dirty |= self.entrance_moving()
-            || (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200));
+        self.dirty |= self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200);
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
         // when a frame comes late under load. Snaps when under a line away.
         let now = Instant::now();
@@ -932,7 +924,7 @@ impl App {
             Some((b, w)) => match crate::todo::parse_when(w, now, off) {
                 Some(d) => (b.trim().to_string(), Some(d)),
                 None => {
-                    self.say(format!("can't read the time {:?} — try 10m, 2h, 15:30, 3pm, tomorrow 9:00", w.trim()));
+                    self.say(format!("can't read the time {:?}; try 10m, 2h, 15:30, 3pm, tomorrow 9:00", w.trim()));
                     return;
                 }
             },
@@ -1059,7 +1051,7 @@ impl App {
             "" => {
                 let s = match &self.threads[i].meta.drive {
                     Some(d) => d.chip(now),
-                    None if is_loop => "usage: /loop [10m] [x5] <prompt> — no interval: again right after each turn".into(),
+                    None if is_loop => "usage: /loop [10m] [x5] <prompt>; no interval: again right after each turn".into(),
                     None => "usage: /goal [x8] <objective> [check: <command that passes when it is done>]".into(),
                 };
                 return self.say(s);
@@ -1165,7 +1157,7 @@ impl App {
             if let Drive::Goal { status, .. } = d {
                 *status = if stopped { "stopped".into() } else { "turn failed".into() };
             }
-            t.push(Block::Notice(format!("{} — paused", if stopped { "interrupted" } else { "turn failed" })));
+            t.push(Block::Notice(format!("{}; paused", if stopped { "interrupted" } else { "turn failed" })));
             self.save(i);
             return;
         }
@@ -1202,7 +1194,7 @@ impl App {
                 });
                 if reply.is_some_and(crate::drive::says_met) {
                     t.meta.drive = None;
-                    t.push(Block::Notice("◎ goal met — the agent says so (no check command to confirm)".into()));
+                    t.push(Block::Notice("◎ goal met; the agent says so (no check command to confirm)".into()));
                     self.notify.push(format!("goal met · {}", t.meta.title));
                     self.save(i);
                 } else if *turns >= *budget {
@@ -1223,7 +1215,7 @@ impl App {
         if ok {
             let c = check.clone().unwrap_or_default();
             t.meta.drive = None;
-            t.push(Block::Notice(format!("◎ goal met — `{c}` passes")));
+            t.push(Block::Notice(format!("◎ goal met; `{c}` passes")));
             self.notify.push(format!("goal met · {}", t.meta.title));
             self.save(i);
             return;
@@ -1235,7 +1227,7 @@ impl App {
         if *turns >= *budget {
             *status = format!("check failing after {turns} turns");
             *paused = true;
-            let msg = format!("goal not met after {turns} turns — `{}` still fails", check.clone().unwrap_or_default());
+            let msg = format!("goal not met after {turns} turns; `{}` still fails", check.clone().unwrap_or_default());
             t.push(Block::Error(msg));
             self.save(i);
             return;
@@ -1281,7 +1273,7 @@ impl App {
             t.asleep = true;
         }
         self.save(i);
-        self.say(if on { "delegation on — big tasks go to subagents (from the next message)" } else { "delegation off" });
+        self.say(if on { "delegation on; big tasks go to subagents (from the next message)" } else { "delegation off" });
     }
 
     fn say(&mut self, s: impl Into<String>) {
@@ -1605,7 +1597,7 @@ impl App {
                     // A crashed agent should not be woken again and again by its loop or goal.
                     if let Some(d) = t.meta.drive.as_mut().filter(|d| !d.paused()) {
                         d.set_paused(true);
-                        t.push(Block::Notice("agent exited — loop/goal paused".into()));
+                        t.push(Block::Notice("agent exited; loop/goal paused".into()));
                     }
                 }
                 if was.is_some() {
@@ -1921,7 +1913,7 @@ impl App {
                     }
                     Err(e) => self.say(format!("worktree failed: {e}")),
                 },
-                None => self.say("not a git repo — worktree skipped"),
+                None => self.say("not a git repo; worktree skipped"),
             }
         }
         let meta = ThreadMeta {
@@ -1946,7 +1938,7 @@ impl App {
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
-            t.push(Block::Error("bili not found — install with: npm install -g billion-context --prefix=~/.local".into()));
+            t.push(Block::Error("bili not found; install with: npm install -g billion-context --prefix=~/.local".into()));
         } else if bili && t.meta.kind == Kind::Claude {
             t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
         }
@@ -2030,7 +2022,7 @@ impl App {
             return;
         }
         if self.threads.is_empty() {
-            self.say("start a room first — type anything");
+            self.say("start a room first; type anything");
             return;
         }
         let root = self.root_of(self.focus);
@@ -2121,12 +2113,12 @@ impl App {
         let src = if t.meta.lane.is_some() { root } else { at };
         let s = &self.threads[src];
         if fork && s.blocks.is_empty() {
-            return Err("nothing to fork yet — send a message first".into());
+            return Err("nothing to fork yet; send a message first".into());
         }
         // Mid-turn the session can't be forked natively; the conversation so far goes over as a file.
         let midturn = s.busy;
         if fork && !midturn && s.meta.session.is_none() {
-            return Err("nothing to fork yet — send a message first".into());
+            return Err("nothing to fork yet; send a message first".into());
         }
         let (kind, model, effort, bili, cwd, parent, session) = (
             s.meta.kind.clone(),
@@ -2193,7 +2185,7 @@ impl App {
                 // rather than resuming the parent's session itself.
                 t.meta.session = session.map(|s| if s.starts_with("fork:") { s } else { format!("fork:{s}") });
             }
-            t.push(Block::Notice("forked here — the room above is untouched".into()));
+            t.push(Block::Notice("forked here; the room above is untouched".into()));
         }
         t.push(Block::Notice("shares the room's folder: edits here land in the same files".into()));
         self.threads.push(t);
@@ -2471,7 +2463,7 @@ impl App {
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             let always = choice.value.as_str() == Some("always");
             let yes = always || choice.value.as_bool() == Some(true);
-            t.push(Block::Notice(format!("{} — {}", req.title, choice.label)));
+            t.push(Block::Notice(format!("{}; {}", req.title, choice.label)));
             if always {
                 if let Some(d) = self.delegs.get(&n) {
                     self.trusted.insert((d.room, d.kind.name().to_string()));
@@ -2483,7 +2475,7 @@ impl App {
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Answer { token: req.token, value: choice.value });
         }
-        t.push(Block::Notice(format!("{} — {}", req.title, choice.label)));
+        t.push(Block::Notice(format!("{}; {}", req.title, choice.label)));
         true
     }
 
@@ -2593,7 +2585,7 @@ impl App {
             drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
-        t.push(Block::Notice(format!("resumed {} session {} — the agent keeps its own context", f.kind.name(), short_id(&f.id))));
+        t.push(Block::Notice(format!("resumed {} session {}; the agent keeps its own context", f.kind.name(), short_id(&f.id))));
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
@@ -2680,7 +2672,7 @@ impl App {
                 if !paths.is_empty() {
                     let n = paths.len();
                     self.attach.extend(paths);
-                    self.say(format!("{n} image{} attached — backspace on an empty line removes", if n > 1 { "s" } else { "" }));
+                    self.say(format!("{n} image{} attached; backspace on an empty line removes", if n > 1 { "s" } else { "" }));
                 } else {
                     self.input.insert_str(self.cursor, &s);
                     self.cursor += s.len();
@@ -2829,6 +2821,11 @@ impl App {
                 KeyCode::Down | KeyCode::Tab => {
                     if self.connection.is_some() { self.connection_action = (self.connection_action + 1) % 4; }
                     else { self.connection_cursor = (self.connection_cursor + 1) % self.installed.len().max(1); }
+                }
+                // Typing on the list starts the highlighted agent with that letter.
+                KeyCode::Char(_) if !ctrl && !alt && self.connection.is_none() => {
+                    self.click(Hit::Connect(self.connection_cursor), 0, 0);
+                    if !self.welcome { self.plain_key(k); }
                 }
                 KeyCode::Enter => {
                     let hit = if self.connection.is_none() { Hit::Connect(self.connection_cursor) }
@@ -3618,7 +3615,7 @@ impl App {
                     self.input = all;
                     self.cursor = self.input.len();
                     self.attach.extend(imgs.into_iter().flatten());
-                    self.say("stopping — your queued message is back in the composer");
+                    self.say("stopping; your queued message is back in the composer");
                 } else {
                     self.say("interrupt sent");
                 }
@@ -3634,7 +3631,7 @@ impl App {
         let armed = self.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if working > 0 && !armed {
             self.quit_armed = Some(Instant::now());
-            self.say(format!("ctrl-c again to quit — {working} still working"));
+            self.say(format!("ctrl-c again to quit; {working} still working"));
         } else {
             self.quit = true;
         }
@@ -3670,7 +3667,7 @@ impl App {
         }
         let i = self.focus;
         if self.threads[i].meta.lane.is_some() {
-            self.say("a subagent is read-only — ctrl-l back to its room");
+            self.say("a subagent is read-only; ctrl-l back to its room");
             self.input = text;
             self.cursor = self.input.len();
             return;
@@ -3681,7 +3678,7 @@ impl App {
         }
         if let Some(d) = self.threads[i].meta.drive.as_mut().filter(|d| !d.paused()) {
             d.set_paused(true);
-            self.say("paused the loop/goal while you talk — resume it from Details");
+            self.say("paused the loop/goal while you talk; resume it from Details");
         }
         let text = match self.threads[i].pending_note.take() {
             Some(p) => format!("Earlier conversation (read this file for context): {p}\n\n{text}"),
@@ -3690,7 +3687,7 @@ impl App {
         if self.threads[i].busy {
             self.threads[i].queue.push((text, images));
             let n = self.threads[i].queue.len();
-            self.say(format!("queued ({n}) — sends when this turn ends"));
+            self.say(format!("queued ({n}); sends when this turn ends"));
         } else {
             self.send_prompt(i, text, images);
         }
@@ -3700,14 +3697,14 @@ impl App {
     fn pair_room(&mut self) {
         let n = self.threads.len();
         if n < 2 {
-            self.say("split needs two threads — /new another agent first");
+            self.say("split needs two threads; /new another agent first");
             return;
         }
         // Pair with whichever other room most wants attention, else the previous one.
         let here = self.root_of(self.focus);
         let tops = self.top();
         if tops.len() < 2 {
-            self.say("needs two rooms — /new another agent first");
+            self.say("needs two rooms; /new another agent first");
             return;
         }
         let other = (0..n)
@@ -3727,12 +3724,6 @@ impl App {
     /// mouse capture stops plain terminal selection.
     fn click(&mut self, h: Hit, col: u16, row: u16) {
         match h {
-            Hit::WelcomeReplay => { if self.intro_motion { self.welcome_at = Instant::now(); } }
-            Hit::WelcomeMotion => {
-                self.intro_motion = !self.intro_motion;
-                write_json("intro-motion.json", &self.intro_motion);
-                self.welcome_at = Instant::now();
-            }
             Hit::ConnectPage(i) => { self.connection_cursor = i.min(self.installed.len().saturating_sub(1)); }
             Hit::Connect(i) => {
                 if i < self.installed.len() {
@@ -3870,7 +3861,7 @@ impl App {
                     self.input.push_str(&text);
                     self.cursor = self.input.len();
                     self.attach.extend(images);
-                    self.say("unqueued — edit it, enter sends");
+                    self.say("unqueued; edit it, enter sends");
                 }
             }
             Hit::TodoSel(k) => {
@@ -3951,7 +3942,7 @@ impl App {
             return;
         };
         osc52(&text);
-        self.say(format!("copied reply ({} chars) — shift-drag also selects text", text.chars().count()));
+        self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
     }
 
     pub fn default_kind(&self) -> Kind {
@@ -3994,7 +3985,7 @@ impl App {
                 let effort = args.get(1).map(|e| e.to_string());
                 match self.focused().map(|t| t.meta.kind.name().to_string()) {
                     Some(agent) => self.use_model(&agent, m, effort),
-                    None => self.say("no room yet — /new an agent first, or ctrl-p to pick one"),
+                    None => self.say("no room yet; /new an agent first, or ctrl-p to pick one"),
                 }
             }
             "bili" => {
@@ -4004,9 +3995,9 @@ impl App {
                     t.tx = None; // restart lazily on next prompt, resuming the session
                     t.busy = false;
                     let msg = if on {
-                        "billion-context on — the agent restarts through bili on your next message"
+                        "billion-context on; the agent restarts through bili on your next message"
                     } else {
-                        "billion-context off — next message talks to the provider directly"
+                        "billion-context off; next message talks to the provider directly"
                     };
                     t.push(Block::Notice(msg.into()));
                     self.save(self.focus);
@@ -4042,7 +4033,7 @@ impl App {
                 let file = self.export(false);
                 let i = self.new_thread(k, None, false, false, Some(cwd));
                 self.threads[i].meta.title = format!("← {from}: {}", if note.is_empty() { "continue" } else { &note });
-                let full = file.map(|p| format!("The full transcript is in {} — read it first.\n\n", p.display())).unwrap_or_default();
+                let full = file.map(|p| format!("The full transcript is in {}; read it first.\n\n", p.display())).unwrap_or_default();
                 let prompt = format!(
                     "You are taking over a coding session from another agent ({from}). {full}Most recent part:\n\n{tail}\n\n{}",
                     if note.is_empty() { "Continue from where it left off.".to_string() } else { note }
@@ -4051,6 +4042,7 @@ impl App {
             }
             "diff" => self.open_diff(),
             "cost" => self.open_usage(),
+            "welcome" => self.click(Hit::NewMenu, 0, 0),
             "todo" => match rest.strip_prefix("add ") {
                 Some(t) => self.add_todo(t),
                 None if rest.is_empty() => self.open_todo(),
@@ -4077,7 +4069,7 @@ impl App {
             "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
-                    self.say("usage: /image <path.png|jpg|gif|webp> — or drag the file into the terminal");
+                    self.say("usage: /image <path.png|jpg|gif|webp>; or drag the file into the terminal");
                 } else {
                     self.attach.extend(paths);
                 }
@@ -4133,7 +4125,7 @@ impl App {
             _ => {
                 let mut help: Vec<String> = menu::COMMANDS
                     .iter()
-                    .map(|(n, _, a, d)| format!("/{n}{}{a} — {d}", if a.is_empty() { "" } else { " " }))
+                    .map(|(n, _, a, d)| format!("/{n}{}{a}; {d}", if a.is_empty() { "" } else { " " }))
                     .collect();
                 help.push("ctrl-k everything · ctrl-p models · tab next room · enter send · alt-enter newline · \
                     ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \

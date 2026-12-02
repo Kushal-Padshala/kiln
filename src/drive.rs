@@ -104,7 +104,7 @@ pub fn parse_loop(args: &str, now: i64) -> Result<Drive, String> {
     }
     let prompt = words.collect::<Vec<_>>().join(" ");
     if prompt.is_empty() {
-        return Err("usage: /loop [10m] [x5] <prompt> — no interval: again right after each turn".into());
+        return Err("usage: /loop [10m] [x5] <prompt>; no interval: again right after each turn".into());
     }
     Ok(Drive::Loop { prompt, every: ev, runs: 0, max, next: now + ev.unwrap_or(0) as i64, paused: false })
 }

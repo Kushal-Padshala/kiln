@@ -26,6 +26,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("copy", "", "", "copy the last reply"),
     ("diff", "d", "", "review this room's changes"),
     ("cost", "usage", "", "spend by project, agent and model"),
+    ("welcome", "start", "", "pick an agent and start fresh"),
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),
     ("goal", "", "[x8] <goal> [check: cmd]", "keep going until a goal is met"),
     ("delegate", "", "", "toggle handing big tasks to subagents"),

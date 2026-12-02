@@ -7,7 +7,6 @@
 mod app;
 mod connect;
 mod drive;
-mod entrance;
 mod event;
 mod git;
 mod harness;
