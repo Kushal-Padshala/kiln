@@ -265,6 +265,11 @@ def new_thread_and_ttft():
 def typing(load_threads=0):
     d = fresh_dir()
     h = Kiln(d)
+    if not load_threads:
+        # A fresh data dir opens on the welcome list; type into a room, not into it.
+        keys("/new fake")
+        key("Enter")
+        time.sleep(0.6)
     for i in range(load_threads):
         keys("/new fake")
         key("Enter")

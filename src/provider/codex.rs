@@ -222,7 +222,7 @@ fn approval(method: &str, p: &Value) -> Option<(String, String)> {
             };
             let mut detail = super::unwrap_shell(&cmd);
             if let Some(r) = p["reason"].as_str() {
-                detail.push_str(&format!("\n— {r}"));
+                detail.push_str(&format!("\nreason: {r}"));
             }
             Some(("codex wants to run a command".into(), detail))
         }

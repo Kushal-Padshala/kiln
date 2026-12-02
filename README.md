@@ -1,10 +1,6 @@
 # kiln
 
-A courtyard for your coding agents, in the terminal. Rust + ratatui.
-
-*Kiln* is the shared courtyard of an old Cairo housing block. You look down
-from the roof at night: every thread is a room, and you can tell what each
-agent is doing by how much light its window throws.
+Every coding agent you are signed in to, in one terminal. Rust + ratatui.
 
 Kiln drives each provider's own CLI and reuses its login. Eligible Claude and
 ChatGPT subscriptions work through Claude Code and Codex respectively.
@@ -22,23 +18,29 @@ not prove subscription access.
 
 ## The screen
 
-The entrance shows a clay brick sliding into a pixel kiln and warming in its
-chamber. The 1.8-second sequence settles completely; the provider roster stays
-clickable throughout. **Replay firing** plays it again. **Intro off** saves your
-motion preference, and `KILN_MOTION=off` disables it from launch.
+**Welcome.** With no rooms, kiln opens on one list: who works with you, whether
+their login is already connected, and **start**. Type to start the highlighted
+agent with that message, or click a row. **+ new** (top left) and `/welcome`
+bring the list back at any time. Existing CLI logins are detected and reused.
 
-Existing CLI connections are detected automatically. Click a provider's **Start**
-row to open a conversation immediately, even while the entrance is moving.
-The controls below the conversation open a side chat, fork the room, or show
-its changes and todos. Click **Details** to inspect subagents and running processes. **More**
-opens the searchable action menu on smaller screens as well.
+**A room** is one conversation, laid out as a centred reading column. The
+margin on its left names each part of the turn: **you**, the agent's name,
+the tool verb with its state (`read ✓`, `bash ◌`, `edit ✕`), **thinks**, and
+**error**. Your prompts sit on a raised slab; each tool call is one line.
+
+**The composer** is one block under the column: the coloured line on top
+glows while the agent works and turns bright when it needs you. Inside the
+block are the model picker (`claude ▾`), **Side chat**, **Fork**, **Changes**,
+**Loop**, **Goal**, **Todo**, **Details**, **+ image** and **send** (which
+becomes **■ stop** during a turn). What does not fit goes behind **⋯**.
+
+**The side column** appears on wide screens only while something is going on
+beside the conversation: running subagents, background processes, side chats,
+a loop or goal, or an unfinished plan. Rows are clickable.
 
 The left sidebar groups rooms by **Needs you**, **Working**, **Done** and
-**Rooms**. Click a room to switch to it. Narrow terminals use a one-row
-room switcher so the conversation keeps its width.
-
-**The transcript** labels your messages and keeps short conversations near the top. Code blocks and diffs are syntax-highlighted. A header band
-shows agent, model, branch, context fill and usage.
+**Conversations**. Click a room to switch to it. Narrow terminals use a
+one-row room switcher so the conversation keeps its width.
 
 Light and dark are carried by brightness, not hue, so states stay readable
 in 256-colour terminals (Terminal.app) as well as truecolor.
@@ -145,7 +147,7 @@ can afford to lose, or where everything is committed.
 ## Lanes and live diffs
 
 A room can grow lanes, shown as tabs under its header (`◆ main  ⡿ Explore…
-✓ Fix tests  ◇ side 2`) and as `⑃ 1/3` on the room in the courtyard.
+✓ Fix tests  ◇ side 2`) and as `⑃ 1/3` on the room in the sidebar.
 
 On a window 110 columns or wider a lane opens in a panel beside its room, the
 way Zeron does it: the room stays on the left, the panel has its own tabs, a
@@ -380,7 +382,7 @@ Known: the frame that ends a long reply re-renders it whole (17–40 ms once
 for a 50 KB answer).
 
 
-The entrance can be checked without provider accounts with
-`python3 bench/entrance.py`; `python3 bench/onboarding.py` covers connection
-reuse, native login handoff, and cancellation. Both use isolated data and fake
+Onboarding can be checked without provider accounts with
+`python3 bench/onboarding.py`, which covers connection
+reuse, native login handoff, and cancellation. It uses isolated data and fake
 providers. Set `KILN_QA_PREVIEW_DIR` to export terminal captures.

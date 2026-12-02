@@ -1,4 +1,4 @@
-//! kiln — a courtyard for your coding agents, in the terminal.
+//! kiln: every coding agent you are signed in to, in one terminal.
 //!
 //! Event-driven: the screen redraws only when something changed, at most
 //! once per frame (~120 fps cap), and ticks only while something animates.
@@ -90,7 +90,7 @@ async fn run() -> anyhow::Result<()> {
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("kiln [dir] [--night|--day] [--ephemeral]\n\nA courtyard for the coding-agent CLIs you are signed in to: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Every thread is a room; its window shows its state.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
             "mcp" => {

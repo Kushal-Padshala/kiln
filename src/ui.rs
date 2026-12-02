@@ -89,6 +89,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // A dedicated run sheet makes live state visible alongside the conversation.
     // A user-opened split always has priority over this summary.
+    app.sheet_clock = app.launcher && app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
     if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
         && !app.launcher && panel.is_none() && app.focused().is_some() && sheet_has_work(app) {
         let width = (work.width / 4).clamp(26, 34);
@@ -740,8 +741,9 @@ fn sheet_has_work(app: &App) -> bool {
     if !r.procs.is_empty() || r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
         return true;
     }
+    // Side chats stay listed; a subagent keeps the column only while it runs.
     let id = r.meta.id;
-    app.threads.iter().any(|t| t.meta.parent == Some(id))
+    app.threads.iter().any(|t| t.meta.parent == Some(id) && (t.meta.lane.is_none() || t.busy))
 }
 
 fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -816,6 +818,7 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         line("+ another side chat", base.fg(pal.dim), Some(Hit::Run("side".into())));
     }
+    app.sheet_clock = !app.threads[root].procs.is_empty();
     app.hits.extend(hits);
 }
 

@@ -549,6 +549,8 @@ pub struct App {
     pub body_h: u16,
     pub installed: Vec<(String, bool)>,
     pub welcome: bool,
+    /// The run sheet is on screen with a running-process clock: tick once a second.
+    pub sheet_clock: bool,
     pub connection: Option<usize>,
     pub connection_cursor: usize,
     pub connection_action: usize,
@@ -662,7 +664,7 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: no_rooms, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, sheet_clock: false, connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
             attach: Vec::new(),
             split: None,
@@ -759,7 +761,7 @@ impl App {
             || self.motion()
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
             // Running-process clocks tick only while the focused room shows them.
-            || self.threads.get(self.root_of(self.focus)).is_some_and(|t| !t.procs.is_empty())
+            || self.sheet_clock
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
@@ -791,7 +793,14 @@ impl App {
         let s = self.step();
         if s != self.last_step {
             self.last_step = s;
-            self.dirty = true;
+            // A process clock alone only needs a frame when its seconds change.
+            let only_clock = self.sheet_clock && {
+                let b = self.bucket();
+                self.flash.is_none() && !self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
+            };
+            if !only_clock || s % (1000 / STEP_MS) == 0 {
+                self.dirty = true;
+            }
         }
         if let Some((_, at)) = &self.flash {
             if at.elapsed() > Duration::from_secs(4) {

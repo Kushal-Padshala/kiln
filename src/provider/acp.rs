@@ -177,7 +177,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                         p.send(&req).await?;
                                         continue;
                                     }
-                                    _ => return Err(anyhow!("session failed: {e} — run `{program}` once in a terminal to sign in")),
+                                    _ => return Err(anyhow!("session failed: {e}; run `{program}` once in a terminal to sign in")),
                                 }
                             }
                             if let Some(s) = v["result"]["sessionId"].as_str() {
@@ -202,7 +202,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         }
                         Purpose::Auth => {
                             if let Some(e) = err {
-                                return Err(anyhow!("sign-in failed: {e} — run `{program}` once in a terminal to sign in"));
+                                return Err(anyhow!("sign-in failed: {e}; run `{program}` once in a terminal to sign in"));
                             }
                             session = None;
                             let req = send_req(&mut pending, "session/new",
