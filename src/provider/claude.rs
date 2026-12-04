@@ -151,7 +151,8 @@ fn handle(
             let task = v["task_id"].as_str().unwrap_or("").to_string();
             let tool = v["tool_use_id"].as_str().unwrap_or("");
             let command = tasks.remove(&format!("cmd:{tool}")).or_else(|| v["description"].as_str().map(String::from)).unwrap_or_else(|| "command".into());
-            tasks.insert(format!("bash:{task}"), String::new());
+            // A subagent's own background command: the subagent is not done until it ends.
+            tasks.insert(format!("bash:{task}"), v["parent_task_id"].as_str().unwrap_or("").to_string());
             emit.send(AgentEvent::ProcStart { key: task, command });
         }
         "system" if v["subtype"] == "task_started" && (v["task_type"] == "local_agent" || v["subagent_type"].is_string()) => {
@@ -172,8 +173,18 @@ fn handle(
             let st = v["patch"]["status"].as_str().or(v["status"].as_str()).unwrap_or("");
             if v["subtype"] == "task_notification" || !matches!(st, "running" | "pending" | "") {
                 let task = v["task_id"].as_str().unwrap_or("").to_string();
-                tasks.remove(&format!("bash:{task}"));
+                let owner = tasks.remove(&format!("bash:{task}")).unwrap_or_default();
                 emit.send(AgentEvent::ProcDone { key: task });
+                // The owning subagent said it finished while this ran: close its lane now.
+                let still = tasks.iter().any(|(k, v)| k.starts_with("bash:") && *v == owner);
+                if !owner.is_empty() && !still {
+                    if let Some(held) = tasks.remove(&format!("held:{owner}")) {
+                        let (ok, summary) = held.split_once('|').unwrap_or(("1", ""));
+                        if let Some(key) = tasks.get(&owner).cloned() {
+                            emit.send(AgentEvent::LaneDone { key, ok: ok == "1", summary: summary.into() });
+                        }
+                    }
+                }
             }
         }
         "system" if v["subtype"] == "task_updated" => {
@@ -197,7 +208,14 @@ fn handle(
                 let toks = u["total_tokens"].as_u64().unwrap_or(0);
                 summary.push_str(&format!(" · {n} tool{} · {}k tokens · {secs:.0}s", if n == 1 { "" } else { "s" }, toks / 1000));
             }
-            emit.send(AgentEvent::LaneDone { key, ok: v["status"].as_str().is_none_or(|s| s == "completed"), summary });
+            let task = v["task_id"].as_str().unwrap_or("");
+            if !task.is_empty() && tasks.iter().any(|(k, o)| k.starts_with("bash:") && o == task) {
+                // Still has its own background command running; it will report again.
+                tasks.insert(format!("held:{task}"), format!("{}|{summary}", if ok { "1" } else { "0" }));
+                return None;
+            }
+            tasks.remove(&format!("held:{task}"));
+            emit.send(AgentEvent::LaneDone { key, ok, summary });
         }
         "system" if v["subtype"] == "init" => {
             emit.send(AgentEvent::Ready { session: v["session_id"].as_str().unwrap_or("").into(), resumable: true });
@@ -440,5 +458,33 @@ mod tests {
         let start = evs.iter().position(|e| matches!(e, AgentEvent::LaneStart { key, .. } if key == "toolu_A")).unwrap();
         let early = evs.iter().position(|e| matches!(e, AgentEvent::Lane { key, .. } if key == "toolu_A")).unwrap();
         assert!(start < early, "lane must exist before its first line");
+    }
+
+    #[test]
+    fn subagent_with_background_command_stays_open_until_it_ends() {
+        let evs = run(&[
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"s","subagent_type":"general-purpose","prompt":"sleep"}}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_A","subagent_type":"general-purpose","task_type":"local_agent","description":"s","prompt":"sleep"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_B","task_type":"local_bash","parent_task_id":"a1","description":"sleep 25"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_A","status":"completed","summary":"waiting"}"#,
+        ]);
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::LaneDone { .. })), "lane closed while its command runs");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let (mut cost, mut tasks) = (0.0, HashMap::new());
+        for l in [
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"s","prompt":"sleep"}}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_A","task_type":"local_agent"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_B","task_type":"local_bash","parent_task_id":"a1"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_A","status":"completed"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}"#,
+        ] {
+            handle(&serde_json::from_str(l).unwrap(), &emit, &HashSet::new(), &mut cost, &mut tasks);
+        }
+        let mut done = 0;
+        while let Ok(crate::event::Msg::Agent(_, ev)) = rx.try_recv() {
+            if matches!(ev, AgentEvent::LaneDone { ref key, ok: true, .. } if key == "toolu_A") { done += 1; }
+        }
+        assert_eq!(done, 1, "lane closes once the command ends");
     }
 }

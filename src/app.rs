@@ -1709,14 +1709,6 @@ impl App {
                 self.threads[i].trail.add(bucket, 20.0);
                 let Some(j) = self.lane(id, &key) else { return };
                 let refresh = matches!(*ev, AgentEvent::ToolEnd { .. } | AgentEvent::TurnDiff);
-                // A subagent that waited on its own background command reports "finished",
-                // then wakes when the command ends: new output means it is running again.
-                if matches!(*ev, AgentEvent::TextDelta(_) | AgentEvent::ToolStart { .. }) && !self.threads[j].busy && !self.threads[j].stopped {
-                    let l = &mut self.threads[j];
-                    l.busy = true;
-                    l.meta.done = None;
-                    l.since = Instant::now();
-                }
                 match *ev {
                     ev @ (AgentEvent::TextDelta(_)
                     | AgentEvent::ThinkingDelta(_)
