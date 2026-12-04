@@ -223,12 +223,12 @@ pub fn allowed() -> impl Iterator<Item = &'static str> {
 
 fn agent_tools() -> Value {
     json!([
-        {"name":"agent_start","description":"Hand a task to another coding agent the user is signed in to (for example codex, claude, agy, opencode), running beside you in kiln as a side chat the user can watch. Use when the user asks you to have, ask or use another agent, or when a second opinion or parallel work from a different model helps. The user approves each hand-off in kiln. Returns an id at once; then call agent_wait with it until the status is done.",
+        {"name":"agent_start","description":"Hand a task to another coding agent the user is signed in to (for example codex, claude, agy, opencode), running beside you in kiln as a side chat the user can watch. Use when the user asks you to have, ask or use another agent, or when a second opinion or parallel work from a different model helps. The user approves each hand-off in kiln. Returns an id at once. When the other agent finishes, kiln sends you its reply as a new message, so you can end your turn and carry on then; call agent_wait only if you need the answer before going on.",
          "inputSchema":{"type":"object","properties":{
             "agent":{"type":"string","description":"Which agent: codex, claude, agy, opencode, cursor, copilot, grok, or another the user set up."},
             "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."}},
           "required":["agent","task"]}},
-        {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again.",
+        {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again, or end your turn: kiln sends the reply when it's ready. Optional.",
          "inputSchema":{"type":"object","properties":{
             "id":{"type":"integer"},
             "seconds":{"type":"integer","description":"How long to wait, at most 45 (default 40)."}},

@@ -759,11 +759,15 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let width = r.width.saturating_sub(5);
     let mut y = r.y + 1;
     let mut hits = Vec::new();
-    let mut line = |label: &str, style: Style, action: Option<Hit>| {
-        if y >= r.bottom() { return; }
+    // Small buttons at a row's right end; pushed after the row hits so they win.
+    let mut extra: Vec<(Rect, Hit)> = Vec::new();
+    let stop_at = |y: u16| Rect::new(x + width.saturating_sub(1), y, 1, 1);
+    let mut line = |label: &str, style: Style, action: Option<Hit>| -> u16 {
+        if y >= r.bottom() { return u16::MAX; }
         buf.set_string(x, y, fit(label, width as usize), style);
         if let Some(action) = action { hits.push((Rect::new(x,y,width,1), action)); }
         y += 1;
+        y - 1
     };
     let head = base.fg(pal.dim);
     let t = &app.threads[root];
@@ -796,16 +800,25 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         line(&format!("subagents · {running} running"), head, None);
         for &j in subs.iter().rev().take(6) {
             let s = &app.threads[j];
-            let mark = if s.busy { "◌" } else if s.failed { "✕" } else { "✓" };
-            line(&format!("{mark} {}", s.meta.title), base.fg(if s.busy { pal.ink } else { pal.dim }), Some(Hit::Focus(j)));
+            let mark = if s.busy { "◌" } else if s.stopped { "■" } else if s.failed || s.meta.done == Some(false) { "✕" } else { "✓" };
+            let row = line(&format!("{mark} {}", s.meta.title), base.fg(if s.busy { pal.ink } else { pal.dim }), Some(Hit::Focus(j)));
+            if s.busy && row != u16::MAX && matches!(t.meta.kind, crate::provider::Kind::Claude) {
+                extra.push((stop_at(row), Hit::StopProc(root, s.meta.lane.clone().unwrap_or_default())));
+            }
         }
         line("", base, None);
     }
     let procs = &app.threads[root].procs;
     if !procs.is_empty() {
         line("processes", head, None);
-        for (_, cmd, since) in procs.iter().take(6) {
-            line(&format!("◌ {}  {}", clock(since.elapsed().as_secs()), cmd), base, Some(Hit::Run("open".into())));
+        for (key, cmd, since) in procs.iter().take(6) {
+            let row = line(&format!("◌ {}  {}", clock(since.elapsed().as_secs()), cmd), base, Some(Hit::Run("open".into())));
+            if row != u16::MAX {
+                extra.push((stop_at(row), Hit::StopProc(root, key.clone())));
+            }
+            if let Some((_, last)) = app.threads[root].proc_tail.get(key).filter(|l| !l.1.is_empty()) {
+                line(&format!("  › {last}"), base.fg(pal.dim), None);
+            }
         }
         line("", base, None);
     }
@@ -819,7 +832,11 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         line("+ another side chat", base.fg(pal.dim), Some(Hit::Run("side".into())));
     }
     app.sheet_clock = !app.threads[root].procs.is_empty();
+    for (r, _) in &extra {
+        buf.set_string(r.x, r.y, "■", base.fg(pal.dim));
+    }
     app.hits.extend(hits);
+    app.hits.extend(extra);
 }
 
 /// The empty panel: what can open beside this room, and the lanes it has.
@@ -967,6 +984,13 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             row(buf, y, SPIN[(step % 8) as usize], dim.fg(pal.beacon), cmd, &right);
             hits.push((Rect::new(x + w - 6, y, 6, 1), Hit::StopProc(root, key.clone())));
             y += 1;
+            // Its newest output line, read once a second while this sheet is up.
+            if let Some((_, last)) = t.proc_tail.get(key).filter(|l| !l.1.is_empty()) {
+                if y + 1 < bottom {
+                    buf.set_string(x + 2, y, fit(&format!("› {last}"), wu.saturating_sub(2)), dim);
+                    y += 1;
+                }
+            }
         }
         y += 1;
     }
@@ -1017,14 +1041,22 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             let l = &app.threads[j];
             let (m, ms) = if l.busy || l.starting {
                 (SPIN[((step + j as u64) % 8) as usize], dim.fg(pal.beacon))
+            } else if l.stopped {
+                ("■", dim)
             } else if l.meta.done == Some(false) || l.failed {
                 ("✗", dim.fg(pal.ember))
             } else {
                 ("✓", dim.fg(pal.ok))
             };
-            let right = format!("{}  {}", l.meta.model.clone().unwrap_or_default(), clock(l.since.elapsed().as_secs()));
+            // Claude stops one subagent by its task; codex lanes have no per-child stop here.
+            let stoppable = (l.busy || l.starting) && matches!(t.meta.kind, crate::provider::Kind::Claude);
+            let stop = if stoppable { "  ■ stop" } else { "" };
+            let right = format!("{}  {}{stop}", l.meta.model.clone().unwrap_or_default(), clock(l.since.elapsed().as_secs()));
             row(buf, y, m, ms, &l.meta.title, right.trim());
             hits.push((Rect::new(x, y, w, 1), Hit::Focus(j)));
+            if stoppable {
+                hits.push((Rect::new(x + w - 6, y, 6, 1), Hit::StopProc(root, l.meta.lane.clone().unwrap_or_default())));
+            }
             y += 1;
         }
         if subs.len() > show && y < bottom {

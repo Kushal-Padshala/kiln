@@ -86,7 +86,9 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"interrupt"}})).await?;
                     }
-                    Cmd::StopProc(task) => {
+                    Cmd::StopProc(key) => {
+                        // A subagent lane is keyed by its tool call; stop_task wants the task id.
+                        let task = tasks.iter().find(|(_, v)| **v == key).map(|(k, _)| k.clone()).unwrap_or(key);
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-stop-{seq}"),
                             "request":{"subtype":"stop_task","task_id":task}})).await?;
                     }
@@ -248,6 +250,16 @@ fn handle(
                         if let Some(c) = input["command"].as_str() {
                             tasks.insert(format!("cmd:{}", b["id"].as_str().unwrap_or("")), one_line(c, 200));
                         }
+                    }
+                    // A subagent's lane starts from the parent's own call, which always comes
+                    // before any of the subagent's lines; task_started only fills in its task id.
+                    if matches!(b["name"].as_str(), Some("Task" | "Agent")) && input["prompt"].is_string() {
+                        emit.send(AgentEvent::LaneStart {
+                            key: b["id"].as_str().unwrap_or("").into(),
+                            title: input["description"].as_str().unwrap_or("subagent").into(),
+                            agent: input["subagent_type"].as_str().unwrap_or("agent").into(),
+                            prompt: input["prompt"].as_str().unwrap_or("").into(),
+                        });
                     }
                     if b["name"] == "TodoWrite" {
                         let steps = input["todos"].as_array().into_iter().flatten().map(|t| {
@@ -416,5 +428,17 @@ mod tests {
         assert!(matches!(lane[1].1, AgentEvent::ToolStart { id, .. } if id == "toolu_B"));
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneStart { key, agent, .. } if key == "toolu_A" && agent == "Explore")));
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneDone { ok: true, summary, .. } if summary.starts_with("finished · 1 tool"))));
+    }
+
+    #[test]
+    fn subagent_lines_before_task_started_still_reach_the_lane() {
+        let evs = run(&[
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"look","subagent_type":"Explore","prompt":"find x"}}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"text","text":"early"}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_A","description":"look","subagent_type":"Explore","prompt":"find x"}"#,
+        ]);
+        let start = evs.iter().position(|e| matches!(e, AgentEvent::LaneStart { key, .. } if key == "toolu_A")).unwrap();
+        let early = evs.iter().position(|e| matches!(e, AgentEvent::Lane { key, .. } if key == "toolu_A")).unwrap();
+        assert!(start < early, "lane must exist before its first line");
     }
 }

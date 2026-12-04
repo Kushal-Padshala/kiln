@@ -222,6 +222,8 @@ pub struct Thread {
     pub renamed: bool,
     /// An interrupt was sent; the error that ends this turn is expected.
     interrupting: bool,
+    /// A subagent lane the person stopped (shown as stopped, not failed).
+    pub stopped: bool,
     /// The tree at the start of the current turn: the baseline its diff is taken from.
     pub base: Option<String>,
     /// This turn's changes so far: files, lines added, lines removed.
@@ -240,6 +242,8 @@ pub struct Thread {
     pub plan: Vec<(String, u8)>,
     /// Commands the agent left running: (key to stop it, command, since).
     pub procs: Vec<(String, String, Instant)>,
+    /// Last line each background command printed, and where its output file lives.
+    pub proc_tail: HashMap<String, (Option<PathBuf>, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +320,8 @@ impl Thread {
             since: Instant::now(),
             renamed: false,
             interrupting: false,
+            stopped: false,
+            proc_tail: HashMap::new(),
             base: None,
             live: None,
             diffing: false,
@@ -769,6 +775,39 @@ impl App {
         (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
     }
 
+    /// Once a second while the run sheet shows them: the newest line each of the focused
+    /// room's background commands printed. Claude writes their output to
+    /// `<tmp>/claude-<uid>/<project>/<session>/tasks/<task>.output`; only the last 4 KB is read.
+    fn tail_procs(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let root = self.root_of(self.focus);
+        let Some(t) = self.threads.get_mut(root) else { return };
+        if !matches!(t.meta.kind, Kind::Claude) || t.procs.is_empty() {
+            return;
+        }
+        let Some(session) = t.meta.session.clone() else { return };
+        let keys: Vec<String> = t.procs.iter().map(|p| p.0.clone()).collect();
+        t.proc_tail.retain(|k, _| keys.contains(k));
+        for key in keys {
+            let e = t.proc_tail.entry(key.clone()).or_insert((None, String::new()));
+            if e.0.is_none() {
+                e.0 = claude_task_file(&session, &key);
+            }
+            let Some(path) = &e.0 else { continue };
+            let Ok(mut f) = std::fs::File::open(path) else { continue };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = f.seek(SeekFrom::Start(len.saturating_sub(4096)));
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            let text = String::from_utf8_lossy(&buf);
+            let last = text.lines().rev().map(|l| strip_ansi(l)).find(|l| !l.trim().is_empty()).unwrap_or_default();
+            if last != e.1 {
+                e.1 = last;
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn on_tick(&mut self) {
         self.dirty |= self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200);
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
@@ -798,6 +837,9 @@ impl App {
                 let b = self.bucket();
                 self.flash.is_none() && !self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
             };
+            if self.sheet_clock && s % (1000 / STEP_MS) == 0 {
+                self.tail_procs();
+            }
             if !only_clock || s % (1000 / STEP_MS) == 0 {
                 self.dirty = true;
             }
@@ -1562,7 +1604,7 @@ impl App {
                 self.delegate_done(i, if stopped { "stopped" } else { "done" });
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
-                } else {
+                } else if stopped || !self.wake(id) {
                     self.drive_after_turn(i, stopped);
                 }
             }
@@ -1667,6 +1709,14 @@ impl App {
                 self.threads[i].trail.add(bucket, 20.0);
                 let Some(j) = self.lane(id, &key) else { return };
                 let refresh = matches!(*ev, AgentEvent::ToolEnd { .. } | AgentEvent::TurnDiff);
+                // A subagent that waited on its own background command reports "finished",
+                // then wakes when the command ends: new output means it is running again.
+                if matches!(*ev, AgentEvent::TextDelta(_) | AgentEvent::ToolStart { .. }) && !self.threads[j].busy && !self.threads[j].stopped {
+                    let l = &mut self.threads[j];
+                    l.busy = true;
+                    l.meta.done = None;
+                    l.since = Instant::now();
+                }
                 match *ev {
                     ev @ (AgentEvent::TextDelta(_)
                     | AgentEvent::ThinkingDelta(_)
@@ -1693,7 +1743,9 @@ impl App {
                         l.touch(b);
                     }
                 }
-                if !summary.is_empty() {
+                if l.stopped {
+                    l.push(Block::Notice("stopped".into()));
+                } else if !summary.is_empty() {
                     l.push(Block::Notice(summary));
                 }
                 l.meta.done = Some(ok);
@@ -1852,6 +1904,16 @@ impl App {
     }
 
     fn send_prompt(&mut self, i: usize, text: String, images: Vec<String>) {
+        self.send_as(i, text, images, None);
+    }
+
+    /// A turn kiln starts on the agent's behalf (a helper's result coming back): the room
+    /// shows `notice`, not a message from the person, and the title stays.
+    fn send_kiln(&mut self, i: usize, notice: String, text: String) {
+        self.send_as(i, text, Vec::new(), Some(notice));
+    }
+
+    fn send_as(&mut self, i: usize, text: String, images: Vec<String>, notice: Option<String>) {
         self.ensure_running(i);
         let bucket = self.bucket();
         let t = &mut self.threads[i];
@@ -1859,8 +1921,8 @@ impl App {
         // is young, a longer message renames it.
         let users = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
         let weak = t.meta.title.split_whitespace().count() < 4 && users < 3 && !t.renamed;
-        if t.meta.title.starts_with("new ")
-            || (weak && text.split_whitespace().count() > t.meta.title.split_whitespace().count() && !text.trim_start().starts_with('/'))
+        if notice.is_none() && t.meta.title.starts_with("new ")
+            || notice.is_none() && (weak && text.split_whitespace().count() > t.meta.title.split_whitespace().count() && !text.trim_start().starts_with('/'))
         {
             t.meta.title = provider::one_line(&text, 40);
         }
@@ -1874,7 +1936,10 @@ impl App {
         t.scroll = 0;
         t.heard = Instant::now();
         t.trail.add(bucket, 20.0);
-        t.push(Block::User(text.clone()));
+        match &notice {
+            Some(n) => t.push(Block::Notice(n.clone())),
+            None => t.push(Block::User(text.clone())),
+        }
         for p in &images {
             t.push(Block::Image(p.clone()));
         }
@@ -2284,11 +2349,11 @@ impl App {
                 let n = self.next_deleg;
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new() });
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
                 if self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {}: {}", kind.name(), provider::one_line(&task, 80))));
                     self.delegate_answer(n, true);
-                    return json!({"text": format!("Request {n} started ({} is allowed in this room). Call agent_wait with id {n} until it returns a result.", kind.name())});
+                    return json!({"text": format!("Request {n} started ({} is allowed in this room). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())});
                 }
                 let t = &mut self.threads[i];
                 t.approvals.push_back(ApprovalReq {
@@ -2305,14 +2370,14 @@ impl App {
                 if self.auto_of(i) {
                     let req = self.threads[i].approvals.pop_back().unwrap();
                     self.auto_answer(i, req);
-                    return json!({"text": format!("Request {n}: {} is starting (this room has full access). Call agent_wait with id {n} until it returns a result.", kind.name())});
+                    return json!({"text": format!("Request {n}: {} is starting (this room has full access). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())});
                 }
                 if self.on_screen(i) {
                     self.deferred = false;
                 } else {
                     self.threads[i].unread = true;
                 }
-                json!({"text": format!("Request {n} sent: kiln is asking the user to let {} do this. Call agent_wait with id {n} until it returns a result.", kind.name())})
+                json!({"text": format!("Request {n} sent: kiln is asking the user to let {} do this. kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())})
             }
             "side_chat" => {
                 if self.threads[i].delegated.is_some() {
@@ -2344,10 +2409,21 @@ impl App {
                 let Some(d) = self.delegs.get(&n).filter(|d| d.room == room) else {
                     return json!({"error": format!("no request {n} from this room")});
                 };
-                let name = d.kind.name();
+                let name = d.kind.name().to_string();
+                // A helper stuck on a question or approval is waiting on the person, not hung.
+                let asking = d.thread.and_then(|h| self.threads.iter().find(|t| t.meta.id == h)).and_then(|t| t.approvals.front()).map(|q| q.title.clone());
+                if matches!(d.state, DState::Declined | DState::Done | DState::Failed) {
+                    if let Some(d) = self.delegs.get_mut(&n) {
+                        d.delivered = true;
+                    }
+                }
+                let Some(d) = self.delegs.get(&n) else { return json!({"error": "gone"}) };
                 let text = match d.state {
                     DState::Asking => format!("waiting for the user to approve {name}"),
-                    DState::Running => format!("{name} is still working"),
+                    DState::Running => match asking {
+                        Some(q) => format!("{name} is waiting on the user: {}", provider::one_line(&q, 120)),
+                        None => format!("{name} is still working"),
+                    },
                     DState::Declined => return json!({"done": true, "text": format!("The user declined: {name} was not started.")}),
                     DState::Done | DState::Failed => {
                         let how = if d.state == DState::Done { "finished" } else { "stopped before finishing" };
@@ -2367,6 +2443,8 @@ impl App {
         }
         if !yes {
             d.state = DState::Declined;
+            let room = d.room;
+            self.wake(room);
             return;
         }
         let (room, kind, task) = (d.room, d.kind.clone(), d.task.clone());
@@ -2453,7 +2531,49 @@ impl App {
         }
         d.text = text;
         d.state = if how == "done" { DState::Done } else { DState::Failed };
+        let room = d.room;
         self.threads[i].meta.done = None;
+        self.wake(room);
+    }
+
+    /// Results the asking agent hasn't seen go back to it as one new turn, once its room
+    /// is free. While it's busy they wait for its TurnDone, so several arrive together.
+    fn wake(&mut self, room: ThreadId) -> bool {
+        let Some(i) = self.threads.iter().position(|t| t.meta.id == room) else { return false };
+        let t = &self.threads[i];
+        if t.busy || t.starting || !t.approvals.is_empty() || !t.queue.is_empty() {
+            return false;
+        }
+        let mut ready: Vec<u64> = self
+            .delegs
+            .iter()
+            .filter(|(_, d)| d.room == room && !d.delivered && matches!(d.state, DState::Declined | DState::Done | DState::Failed))
+            .map(|(n, _)| *n)
+            .collect();
+        if ready.is_empty() {
+            return false;
+        }
+        ready.sort();
+        let mut text = String::from("(kiln) Results from the agents you handed work to:\n");
+        let mut names = Vec::new();
+        for n in &ready {
+            let d = self.delegs.get_mut(n).unwrap();
+            d.delivered = true;
+            let name = d.kind.name();
+            names.push(name.to_string());
+            let body = match d.state {
+                DState::Declined => format!("The user declined; {name} was not started."),
+                DState::Done => format!("{name} finished. Its reply:\n\n{}", d.text),
+                _ => format!("{name} stopped before finishing. What it said:\n\n{}", d.text),
+            };
+            text.push_str(&format!("\n## Request {n} ({name})\n{body}\n"));
+        }
+        text.push_str("\nCarry on with the user's task using these.");
+        let asker = self.threads[i].meta.kind.name().to_string();
+        names.dedup();
+        let notice = format!("{} replied · sent to {asker}", names.join(", "));
+        self.send_kiln(i, notice, text);
+        true
     }
 
     fn answer(&mut self, key: char) -> bool {
@@ -3812,6 +3932,9 @@ impl App {
                 self.welcome_at = Instant::now(); self.refresh_connections();
             },
             Hit::StopProc(i, key) => {
+                if let Some(j) = self.threads.get(i).and_then(|t| self.lane(t.meta.id, &key)) {
+                    self.threads[j].stopped = true;
+                }
                 if let Some(tx) = self.threads.get(i).and_then(|t| t.tx.as_ref()) {
                     let _ = tx.send(Cmd::StopProc(key));
                     self.say("stopping it…");
@@ -4291,6 +4414,37 @@ mod tests {
     }
 }
 
+/// Claude's output file for a background task, found by its session and task id.
+fn claude_task_file(session: &str, task: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(std::env::var_os("HOME")?).ok()?.uid();
+    let base = std::env::var_os("CLAUDE_CODE_TMPDIR").map(PathBuf::from).unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() }
+    });
+    let dir = base.join(format!("claude-{uid}"));
+    std::fs::read_dir(dir).ok()?.flatten().map(|p| p.path().join(session).join("tasks").join(format!("{task}.output"))).find(|f| f.is_file())
+}
+
+/// Terminal colour codes out of a line of command output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while let Some(&n) = it.peek() {
+                    it.next();
+                    if n.is_ascii_alphabetic() { break; }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     let s = std::fs::read_to_string(crate::store::data_dir().join(name)).ok()?;
     serde_json::from_str(&s).ok()
@@ -4368,6 +4522,8 @@ struct Deleg {
     state: DState,
     thread: Option<ThreadId>,
     text: String,
+    /// The asking agent has the result (agent_wait got it, or kiln sent it on).
+    delivered: bool,
 }
 
 /// One connection from `kiln mcp`: a JSON line in, a JSON line out. agent_wait polls

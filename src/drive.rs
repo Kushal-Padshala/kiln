@@ -156,7 +156,7 @@ pub fn says_met(reply: &str) -> bool {
 /// so "ask codex to…" or "open an agy side chat" works without naming a tool.
 pub const KILN_HINT: &str = "You are running inside kiln, which lets the user work with several coding agents \
 they are signed in to (claude, codex, agy and others). Through the kiln tools you can hand a task to another agent \
-and get its answer back (agent_start, then agent_wait), and open a side chat or fork of this conversation on any \
+and get its answer back (agent_start; kiln sends you the reply when it finishes), and open a side chat or fork of this conversation on any \
 agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
 chat with another agent, use these tools; don't do that agent's part yourself.";
 

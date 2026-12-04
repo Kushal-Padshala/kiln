@@ -179,11 +179,19 @@ tabs.
   the task over through kiln's `agent_start`/`agent_wait` tools. kiln asks you
   first ("claude wants codex to help": **y** yes, **a** always in this room,
   **n** no). The helper runs as a side chat you can watch and stop, and its
-  final reply goes back to the asking agent. It works between claude, codex
-  and agy in any direction (tested live). A helper cannot hand off again, a room
-  has at most three at once, and each one uses the other provider's quota.
-  Very long helper runs are untested: `agent_wait` returns every 45 seconds
-  and the agent calls it again.
+  final reply goes back to the asking agent. The asking agent does not have to
+  wait: when a helper finishes, kiln wakes the asking room and sends it every
+  reply that came in, batched into one message ("codex replied · sent to
+  claude"). `agent_wait` is still there for agents that want to block. If a
+  helper stops to ask you something, the question stays with you; the asking
+  agent only hears that its helper is waiting on you. It works between claude,
+  codex and agy in any direction (tested live). A helper cannot hand off again,
+  a room has at most three at once, and each one uses the other provider's quota.
+- **Subagents and background commands.** Claude subagents get their own lane as
+  soon as claude calls them. Each running one has a **■** in the side column to
+  stop just that subagent. Background commands show their latest output line
+  under the row (read once a second, only while the column is on screen) and
+  a **■** to stop them. Codex subagents have no per-child stop yet.
 - Buttons and keys do the same: **◇ Side chat** / **⑂ Fork** in the toolbar,
   "◇ New with <agent>" in Details, or `/side [agent]`, `/fork [agent]`.
 
