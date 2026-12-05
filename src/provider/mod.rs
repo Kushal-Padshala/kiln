@@ -116,6 +116,8 @@ pub struct Spec {
     pub orchestrate: bool,
     /// One-tool mode: built-in tools off, kiln's python tool on.
     pub python: bool,
+    /// Use the CLI's built-in tools and system prompt instead of kiln's own.
+    pub native: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.

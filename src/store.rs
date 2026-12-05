@@ -102,6 +102,10 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN python INTEGER DEFAULT 0", []);
             db.execute_batch("PRAGMA user_version = 7")?;
         }
+        if v < 8 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN native INTEGER DEFAULT 0", []);
+            db.execute_batch("PRAGMA user_version = 8")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
         Ok(Store { db })
@@ -140,8 +144,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![
                 m.id as i64,
                 m.title,
@@ -164,7 +168,8 @@ impl Store {
                 m.prior,
                 m.auto as i64,
                 m.orchestrate as i64,
-                m.python as i64
+                m.python as i64,
+                m.native as i64
             ],
         )?;
         if let Some(from) = from {
@@ -205,7 +210,7 @@ impl Store {
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
             "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native
              FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
@@ -238,6 +243,7 @@ impl Store {
                     auto: r.get::<_, Option<i64>>(19)?.is_some_and(|a| a != 0),
                     orchestrate: r.get::<_, Option<i64>>(20)?.is_some_and(|a| a != 0),
                     python: r.get::<_, Option<i64>>(21)?.is_some_and(|a| a != 0),
+                    native: r.get::<_, Option<i64>>(22)?.is_some_and(|a| a != 0),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -319,6 +325,7 @@ mod tests {
             auto: true,
             orchestrate: true,
             python: true,
+            native: false,
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![

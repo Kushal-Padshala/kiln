@@ -32,6 +32,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("delegate", "", "", "toggle handing big tasks to subagents"),
     ("orchestrate", "", "", "main agent only plans and delegates; workers do the work"),
     ("python", "", "", "one tool: the agent works in a persistent Python kernel"),
+    ("native", "", "", "use the CLI's own tools and prompt instead of kiln's"),
     ("auto", "", "", "full access: agents in this room ask for nothing"),
     ("todo", "", "[add text @10m]", "your todo list and reminders"),
     ("remind", "", "10m|15:30 text", "ring a reminder at a time"),

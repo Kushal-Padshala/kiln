@@ -35,6 +35,15 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
             args.push(kv);
         }
     }
+    // kiln is the harness: codex's shell tools are switched off and kiln's own tools (MCP) do the work.
+    let own_tools = !spec.native && !spec.python && !spec.orchestrate && !spec.link.is_empty();
+    if own_tools {
+        for kv in ["features.shell_tool=false", "features.unified_exec=false"] {
+            args.push("-c".into());
+            args.push(kv.into());
+        }
+    }
+    let base: Option<String> = (!spec.native).then(|| crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools));
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
         "params":{"clientInfo":{"name":"kiln","version":env!("CARGO_PKG_VERSION")}}}))
@@ -100,7 +109,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
                             p.send(&json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                 "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":policy,
-                                    "sandbox":sandbox,"developerInstructions":spec.instructions}})).await?;
+                                    "sandbox":sandbox,"developerInstructions":spec.instructions,"baseInstructions":base}})).await?;
                             spec.resume = None;
                             continue;
                         }
@@ -113,13 +122,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                             let req = match &spec.resume {
                                 Some(r) if spec.fork => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/fork",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions}}),
+                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions,"baseInstructions":base}}),
                                 Some(r) => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/resume",
                                     "params":{"threadId":r,"cwd":spec.cwd,"model":model,
-                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions}}),
+                                        "approvalPolicy":policy,"sandbox":sandbox,"developerInstructions":spec.instructions,"baseInstructions":base}}),
                                 None => json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                     "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":policy,
-                                        "sandbox":sandbox,"developerInstructions":spec.instructions}}),
+                                        "sandbox":sandbox,"developerInstructions":spec.instructions,"baseInstructions":base}}),
                             };
                             p.send(&req).await?;
                             p.send(&json!({"jsonrpc":"2.0","id":MODELS,"method":"model/list","params":{}})).await?;

@@ -41,9 +41,25 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             args.push("--fork-session".into());
         }
     }
-    if let Some(x) = &spec.instructions {
-        args.push("--append-system-prompt".into());
-        args.push(x.clone());
+    // kiln is the harness: its own system prompt replaces claude's, and its own tools replace the built-ins.
+    let own_tools = !spec.native && !spec.python && !spec.orchestrate;
+    if spec.native {
+        if let Some(x) = &spec.instructions {
+            args.push("--append-system-prompt".into());
+            args.push(x.clone());
+        }
+    } else {
+        let mut sys = crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("claude"), own_tools);
+        if let Some(x) = &spec.instructions {
+            sys.push_str("\n\n");
+            sys.push_str(x);
+        }
+        args.push("--system-prompt".into());
+        args.push(sys);
+    }
+    if own_tools && !spec.link.is_empty() {
+        args.push("--tools".into());
+        args.push(String::new());
     }
     // kiln's todo/reminder tools, added beside the user's own MCP servers and pre-allowed.
     if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {

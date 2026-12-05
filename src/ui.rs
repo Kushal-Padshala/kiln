@@ -1003,6 +1003,15 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             hits.push((Rect::new(x, y, w, 1), Hit::Run("python".into())));
             y += 1;
         }
+        if y < bottom {
+            let own = !t.meta.native;
+            buf.set_string(x, y, "⚒", if own { dim.fg(pal.ok) } else { dim });
+            buf.set_string(x + 2, y, fit("kiln tools and prompt (off: the CLI's own)", wu.saturating_sub(8)), ink);
+            let sw = if own { " on " } else { " off " };
+            buf.set_string(x + w - sw.width() as u16, y, sw, btn);
+            hits.push((Rect::new(x, y, w, 1), Hit::Run("native".into())));
+            y += 1;
+        }
         y += 1;
     }
 

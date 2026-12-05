@@ -223,6 +223,20 @@ earliest reminder, so nothing ticks while you wait. kiln can't ring while it
 isn't running; reminders that came due while it was closed are flagged on the
 next launch.
 
+## kiln is the harness
+
+The CLIs only carry the model calls. kiln supplies the system prompt and the tools:
+read, write, edit, bash, grep, glob, ls. They run inside kiln, so every agent behaves the
+same way, approvals look the same, and output is cut the same way (long output keeps its
+head and tail). Reading never asks. Writing, editing and commands ask first unless the room
+has full access, or you pressed `a` (always) for that tool in that room.
+
+- **claude**: `--system-prompt` replaces Claude Code's prompt, and `--tools ""` removes its built-in tools. Enforced.
+- **codex**: `baseInstructions` replaces codex's prompt, and `features.shell_tool` / `unified_exec` are off. Enforced for the shell; codex still has its own patch tool.
+- **agy / ACP**: ACP can't replace the prompt or remove tools. kiln's prompt goes in front of the first message and tells the agent to use kiln's tools. Not enforced, but followed in testing.
+
+`/native` (or the ⚒ row in Details) switches a room back to the CLI's own tools and prompt.
+
 ## Python mode (one tool)
 
 `/python`, or the λ row in Details, gives a room a single tool: `python`. It runs code in a persistent Python kernel that kiln keeps for that room, much like a Jupyter cell. This idea comes from [Unharnessed](https://unharnessed.dev).

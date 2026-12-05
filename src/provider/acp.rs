@@ -68,7 +68,22 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut auth_methods: Vec<String> = Vec::new();
     let mut resumable = false;
     let mut tried_auth = false;
-    let mut extra = spec.instructions.clone();
+    // kiln is the harness: ACP can't swap the agent's system prompt or switch off its built-in tools,
+    // so kiln's prompt rides on the first message and asks it to work through kiln's tools.
+    let own_tools = !spec.native && !spec.python && !spec.orchestrate && !spec.link.is_empty();
+    let mut extra = if spec.native {
+        spec.instructions.clone()
+    } else {
+        let mut sys = crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("agent"), own_tools);
+        if own_tools {
+            sys.push_str("\nUse the kiln tools (read, write, edit, bash, grep, glob, ls) for all file and shell work, not your built-in ones.");
+        }
+        if let Some(x) = &spec.instructions {
+            sys.push_str("\n\n");
+            sys.push_str(x);
+        }
+        Some(sys)
+    };
 
     loop {
         tokio::select! {

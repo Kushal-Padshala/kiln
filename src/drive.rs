@@ -160,6 +160,21 @@ and get its answer back (agent_start; kiln sends you the reply when it finishes)
 agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
 chat with another agent, use these tools; don't do that agent's part yourself.";
 
+/// kiln's own system prompt: kiln is the harness, the CLI only carries the model calls.
+pub fn system(cwd: &std::path::Path, model: &str, own_tools: bool) -> String {
+    let date = std::process::Command::new("date").arg("+%Y-%m-%d").output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let git = cwd.join(".git").exists() || std::process::Command::new("git").args(["rev-parse", "--git-dir"]).current_dir(cwd)
+        .output().is_ok_and(|o| o.status.success());
+    let tools = if own_tools {
+        "Your tools are kiln's (mcp server `kiln`): read, grep, glob and ls look around; edit and write change files; bash runs a command in the project folder and returns its exit code and output. Read a file before editing it and copy the old text exactly. Prefer grep/glob over bash for searching. Several independent read-only calls can go in one step. kiln asks the person before edit, write and bash unless they gave this room full access; if they decline, ask what they want instead."
+    } else {
+        "Use the tools you are given."
+    };
+    format!("You are a coding agent working in kiln, a terminal workspace where a person works with several agents. kiln is your harness: it runs your tools, asks the person for approval, shows your work, and tracks changes.\n\n# Environment\n- Working folder: {}\n- Git repository: {}\n- Platform: {}\n- Date: {date}\n- Model: {model}\n\n# Tools\n{tools}\n\n# How to work\n- Do what was asked: no more, no less. Ask only when a choice is genuinely the person's.\n- Look before you change: read the relevant code and follow its conventions, libraries and style.\n- Make the change, then check it (build, tests, or running it). Say plainly if you couldn't check.\n- Never commit, push, delete data or touch files outside the project unless asked.\n- Keep replies short and concrete: what changed, where (path:line), and the evidence. Use Markdown; code in fenced blocks.",
+        cwd.display(), if git { "yes" } else { "no" }, std::env::consts::OS)
+}
+
 /// Orchestrator rooms: the main agent plans and coordinates; workers do every tool call.
 pub fn orchestrate(kind: &str, native: bool) -> String {
     let how = if native {

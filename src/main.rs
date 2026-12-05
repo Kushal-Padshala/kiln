@@ -20,6 +20,7 @@ mod store;
 mod theme;
 mod todo;
 mod kernel;
+mod tools;
 mod ui;
 mod usage;
 
@@ -324,7 +325,7 @@ fn gate_verdict(v: &serde_json::Value) -> Option<String> {
     }
     let tool = v["tool_name"].as_str().unwrap_or("");
     // The orchestrator plans; even kiln's Python kernel belongs to its workers.
-    if ORCHESTRATOR_TOOLS.contains(&tool) || (tool.starts_with("mcp__kiln__") && tool != "mcp__kiln__python") {
+    if ORCHESTRATOR_TOOLS.contains(&tool) || (tool.starts_with("mcp__kiln__") && tool != "mcp__kiln__python" && !crate::tools::NAMES.iter().any(|n| tool == format!("mcp__kiln__{n}"))) {
         return None;
     }
     Some(format!(
@@ -348,6 +349,8 @@ mod gate_tests {
         assert!(gate_verdict(&json!({"tool_name":"mcp__other__write"})).is_some());
         assert!(gate_verdict(&json!({"tool_name":"Bash","agent_id":"a1"})).is_none());
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__python"})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__bash"})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__read"})).is_some());
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__python","agent_id":"a1"})).is_none());
     }
 }

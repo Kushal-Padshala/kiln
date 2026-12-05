@@ -108,6 +108,8 @@ pub struct ThreadMeta {
     pub orchestrate: bool,
     /// One-tool mode: the agent works through a persistent Python kernel kiln keeps for the room.
     pub python: bool,
+    /// Use the CLI's own built-in tools and prompt instead of kiln's (kiln is the harness by default).
+    pub native: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
 }
@@ -206,6 +208,8 @@ pub struct Thread {
     /// Orchestrator mode the running process was started with.
     orch_proc: bool,
     py_proc: bool,
+    /// kiln tools the person allowed for the rest of this room's life (y/a/n "a").
+    allow_tools: std::collections::HashSet<String>,
     /// Process stopped after sitting idle; the next message wakes it with resume.
     pub asleep: bool,
     sent_at: Option<Instant>,
@@ -316,6 +320,7 @@ impl Thread {
             full_proc: false,
             orch_proc: false,
             py_proc: false,
+            allow_tools: Default::default(),
             asleep: false,
             sent_at: None,
             first_at: None,
@@ -553,6 +558,8 @@ pub struct App {
     /// Python cells waiting for the person's yes.
     py_wait: HashMap<u64, (ThreadId, String, crate::kernel::Reply)>,
     next_py: u64,
+    /// kiln's own tool calls waiting on the person: (room, tool, args, reply).
+    tool_wait: HashMap<u64, (ThreadId, String, serde_json::Value, crate::kernel::Reply)>,
     /// (room, agent) pairs the user said may always help without asking. Not saved.
     trusted: std::collections::HashSet<(ThreadId, String)>,
     store: Option<Store>,
@@ -689,6 +696,7 @@ impl App {
             kernels: HashMap::new(),
             py_wait: HashMap::new(),
             next_py: 1,
+            tool_wait: HashMap::new(),
             trusted: Default::default(),
             store,
             cwd,
@@ -1384,6 +1392,24 @@ impl App {
         self.threads.get(r).is_some_and(|t| t.meta.python)
     }
 
+    fn toggle_native(&mut self) {
+        let i = self.root_of(self.focus);
+        let t = &mut self.threads[i];
+        t.meta.native = !t.meta.native;
+        let on = t.meta.native;
+        if t.tx.is_some() && !t.busy {
+            t.tx = None;
+            t.starting = false;
+            t.asleep = t.resumable;
+        }
+        self.save(i);
+        self.say(if on {
+            "native: the agent uses its CLI's own tools and system prompt (from the next message)"
+        } else {
+            "kiln harness: kiln's system prompt and tools drive the agent (from the next message)"
+        });
+    }
+
     fn toggle_python(&mut self) {
         if !crate::kernel::available() {
             return self.say("python mode needs python3 on your PATH");
@@ -1440,6 +1466,80 @@ impl App {
                 Choice { key: 'n', label: "deny".into(), value: json!(false) },
             ],
             allow: Some(json!(true)),
+        });
+    }
+
+    /// The agent called one of kiln's own tools (read, edit, bash, ...): run it, or ask first.
+    /// Read-only tools, full-access rooms and tools allowed with "a" run straight away.
+    fn tool_call(&mut self, req: &serde_json::Value, reply: crate::kernel::Reply) {
+        use serde_json::json;
+        let room: ThreadId = req["room"].as_str().and_then(|s| s.parse().ok()).or_else(|| req["room"].as_u64()).unwrap_or(0);
+        let Some(i) = self.idx(room) else {
+            let _ = reply.send(json!({"error": "this room is gone"}));
+            return;
+        };
+        let name = req["op"].as_str().unwrap_or("").to_string();
+        let mut args = req.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.remove("op");
+            o.remove("room");
+        }
+        let root = self.root_of(i);
+        if crate::tools::read_only(&name) || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
+            return self.run_tool(room, name, args, reply);
+        }
+        let n = self.next_py;
+        self.next_py += 1;
+        let who = self.threads[i].meta.kind.name().to_string();
+        let what = match name.as_str() {
+            "bash" => "run a command",
+            "write" => "write a file",
+            "edit" => "edit a file",
+            _ => "use a tool",
+        };
+        let detail = crate::tools::preview(&name, &args);
+        self.tool_wait.insert(n, (room, name.clone(), args, reply));
+        self.threads[i].approvals.push_back(ApprovalReq {
+            token: json!({"kiln_tool": n}),
+            title: format!("{who} wants to {what}"),
+            detail,
+            choices: vec![
+                Choice { key: 'y', label: "allow".into(), value: json!(true) },
+                Choice { key: 'a', label: format!("always {name} here"), value: json!("always") },
+                Choice { key: 'n', label: "deny".into(), value: json!(false) },
+            ],
+            allow: Some(json!(true)),
+        });
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x07");
+    }
+
+    fn tool_answer(&mut self, n: u64, value: &serde_json::Value) {
+        let Some((room, name, args, reply)) = self.tool_wait.remove(&n) else { return };
+        if value.as_str() == Some("always") {
+            if let Some(i) = self.idx(room) {
+                let r = self.root_of(i);
+                self.threads[r].allow_tools.insert(name.clone());
+            }
+        }
+        if value.as_bool() == Some(true) || value.as_str() == Some("always") {
+            self.run_tool(room, name, args, reply);
+        } else {
+            let _ = reply.send(serde_json::json!({"error": "The person declined this. Ask them what they want, or try another way."}));
+        }
+    }
+
+    fn run_tool(&mut self, room: ThreadId, name: String, args: serde_json::Value, reply: crate::kernel::Reply) {
+        let Some(i) = self.idx(room) else {
+            let _ = reply.send(serde_json::json!({"error": "this room is gone"}));
+            return;
+        };
+        let cwd = self.threads[i].meta.cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            let r = match crate::tools::run(&name, &args, &cwd) {
+                Ok(text) => serde_json::json!({"text": text}),
+                Err(e) => serde_json::json!({"error": e}),
+            };
+            let _ = reply.send(r);
         });
     }
 
@@ -1624,6 +1724,10 @@ impl App {
                 if again {
                     self.refresh_live(id);
                 }
+            }
+            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::tools::NAMES.contains(&o)) => {
+                self.tool_call(&req, reply);
+                self.dirty = true;
             }
             Msg::Delegate(req, reply) if req["op"] == "python" => {
                 self.python_cell(&req, reply);
@@ -1884,6 +1988,7 @@ impl App {
                     auto: false,
                     orchestrate: false,
                     python: false,
+                    native: false,
                     drive: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
@@ -1962,6 +2067,10 @@ impl App {
         }
         if let Some(n) = req.token.get("kiln_python").and_then(|v| v.as_u64()) {
             self.python_answer(n, true);
+            return;
+        }
+        if let Some(n) = req.token.get("kiln_tool").and_then(|v| v.as_u64()) {
+            self.tool_answer(n, &serde_json::json!(true));
             return;
         }
         if let Some(tx) = &self.threads[i].tx {
@@ -2078,6 +2187,7 @@ impl App {
             full: false,
             orchestrate,
             python: py,
+            native: t.meta.native,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
@@ -2087,11 +2197,16 @@ impl App {
         self.threads[i].full_proc = spec.full;
         self.threads[i].orch_proc = spec.orchestrate;
         self.threads[i].py_proc = py;
-        if !delegated || py_here {
+        // kiln is the harness: its own tools replace the CLI's (python mode has just the kernel).
+        let own_tools = !spec.native && !py && !orchestrate;
+        if !delegated || py_here || own_tools {
             if let Some(sock) = self.socket() {
                 spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
                 if py_here {
                     spec.link.push(("KILN_PY".into(), "1".into()));
+                }
+                if own_tools {
+                    spec.link.push(("KILN_TOOLS".into(), "1".into()));
                 }
                 if !delegated {
                     spec.link.push(("KILN_AGENTS".into(), "1".into()));
@@ -2238,6 +2353,7 @@ impl App {
             auto: false,
             orchestrate: false, // new rooms are a plain single session; the person switches modes
             python: false,
+            native: false,
             drive: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
@@ -2478,6 +2594,7 @@ impl App {
                 auto: false,
                 orchestrate: false,
                 python: false,
+                native: false,
                 drive: None,
             },
             Vec::new(),
@@ -2712,6 +2829,7 @@ impl App {
                 auto: false,
                 orchestrate: false,
                 python: false,
+                native: false,
                 drive: None,
             },
             Vec::new(),
@@ -2828,6 +2946,10 @@ impl App {
         }
         if let Some(n) = req.token.get("kiln_python").and_then(|v| v.as_u64()) {
             self.python_answer(n, choice.value.as_bool() == Some(true));
+            return true;
+        }
+        if let Some(n) = req.token.get("kiln_tool").and_then(|v| v.as_u64()) {
+            self.tool_answer(n, &choice.value);
             return true;
         }
         let t = &mut self.threads[self.focus];
@@ -2957,6 +3079,7 @@ impl App {
             auto: false,
             orchestrate: false,
             python: false,
+            native: false,
             drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
@@ -3397,7 +3520,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false, python: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -4437,6 +4560,7 @@ impl App {
             "delegate" => self.toggle_delegate(),
             "orchestrate" | "orch" => self.toggle_orchestrate(),
             "python" | "py" => self.toggle_python(),
+            "native" => self.toggle_native(),
             "auto" => {
                 let on = !self.auto_of(self.focus);
                 self.set_auto(self.focus, on);
@@ -4819,7 +4943,7 @@ async fn serve_link(stream: tokio::net::UnixStream, out: UnboundedSender<Msg>) {
 
 /// kiln's own MCP tools under a person's words instead of `mcp__kiln__agent_start`.
 fn kiln_tool_label(title: String, detail: String) -> (String, String) {
-    let bare = title.trim_start_matches("mcp__kiln__").trim_start_matches("mcp_kiln_").trim_start_matches("kiln.");
+    let bare = title.trim_start_matches("run mcp kiln ").trim_start_matches("mcp__kiln__").trim_start_matches("mcp_kiln_").trim_start_matches("kiln.");
     if bare.len() == title.len() {
         return (title, detail);
     }
@@ -4832,6 +4956,13 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "todo_done" => "tick todo",
         "remind" => "set reminder",
         "python" => "python",
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "bash" => "Bash",
+        "grep" => "Grep",
+        "glob" => "Glob",
+        "ls" => "LS",
         _ => return (title, detail),
     };
     let detail = if bare == "agent_wait" { String::new() } else { detail };

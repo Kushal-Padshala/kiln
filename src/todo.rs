@@ -221,7 +221,7 @@ pub const PY_TOOLS: [&str; 1] = ["python"];
 
 /// Every tool the agents may call without their own prompt.
 pub fn allowed() -> impl Iterator<Item = &'static str> {
-    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).copied()
+    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).chain(crate::tools::NAMES.iter()).copied()
 }
 
 fn agent_tools() -> Value {
@@ -268,6 +268,11 @@ fn tools() -> Value {
             a.extend(b.iter().cloned());
         }
     }
+    if sock && std::env::var_os("KILN_TOOLS").is_some() {
+        if let Some(a) = t.as_array_mut() {
+            a.extend(crate::tools::schemas());
+        }
+    }
     if sock && std::env::var_os("KILN_PY").is_some() {
         if let Some(a) = t.as_array_mut() {
             a.push(python_tool());
@@ -301,7 +306,7 @@ fn base_tools() -> Value {
 }
 
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
-    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) {
+    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) || crate::tools::NAMES.contains(&name) {
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
         let mut req = a.clone();
         req["op"] = json!(name);
