@@ -90,6 +90,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // A dedicated run sheet makes live state visible alongside the conversation.
     // A user-opened split always has priority over this summary.
     app.sheet_clock = app.launcher && app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
+    app.rail_on = false;
+    if app.focused().is_some() {
+        // First look at a room this session: ask git once what it has changed.
+        let r = app.root_of(app.focus);
+        if !app.threads[r].rail_seen {
+            app.threads[r].rail_seen = true;
+            app.scan_touched(r);
+            let id = app.threads[r].meta.id;
+            app.refresh_live(id);
+        }
+    }
     if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
         && !app.launcher && panel.is_none() && app.focused().is_some() && sheet_has_work(app) {
         let width = (work.width / 4).clamp(26, 34);
@@ -99,6 +110,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let rail = Rect::new(rail.x, rail.y, rail.width, rail.height + toolbar_rows);
         hint.width -= width;
         draw_run_sheet(f.buffer_mut(), rail, app, &pal);
+        app.rail_on = !app.threads[app.root_of(app.focus)].files.is_empty();
     }
     let mut cursor = None;
     if panel.is_some() || side_view {
@@ -410,6 +422,10 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             Some(crate::drive::Drive::Loop { runs, max, .. }) => badge = format!("↻{runs}/{max} {badge}"),
             Some(crate::drive::Drive::Goal { turns, budget, .. }) => badge = format!("◎{turns}/{budget} {badge}"),
             None => {}
+        }
+        if badge.trim().is_empty() && !t.files.is_empty() {
+            let (a, d) = t.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+            badge = format!("+{a} −{d}");
         }
         let badge = badge.trim().to_string();
         let sw = inner.saturating_sub(badge.width() + 4);
@@ -751,7 +767,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 fn sheet_has_work(app: &App) -> bool {
     let root = app.root_of(app.focus);
     let r = &app.threads[root];
-    if !r.procs.is_empty() || r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
+    if !r.files.is_empty() || !r.procs.is_empty() || r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
         return true;
     }
     // Side chats stay listed; a subagent keeps the column only while it runs.
@@ -775,6 +791,97 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     // Small buttons at a row's right end; pushed after the row hits so they win.
     let mut extra: Vec<(Rect, Hit)> = Vec::new();
     let stop_at = |y: u16| Rect::new(x + width.saturating_sub(1), y, 1, 1);
+    let head = base.fg(pal.dim);
+    let t = &app.threads[root];
+    // Changes first: git says what changed, kiln says who changed it.
+    if !t.files.is_empty() {
+        let turn = t.base.is_some() && !app.rail_all;
+        let (fa, fd) = t.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+        let mode = if turn { "this turn ▾" } else if t.base.is_some() { "uncommitted ▾" } else { "uncommitted" };
+        let hy = y;
+        buf.set_string(x, hy, "changes", head);
+        let stat = format!("+{fa}");
+        let sx = x + 8;
+        buf.set_string(sx, hy, &stat, base.fg(pal.ok));
+        let dx = sx + stat.width() as u16 + 1;
+        let del = format!("−{fd}");
+        buf.set_string(dx, hy, &del, base.fg(pal.ember));
+        let after = dx + del.width() as u16 + 1;
+        let mode = if after + mode.width() as u16 <= x + width { mode } else if turn { "turn ▾" } else if t.base.is_some() { "all ▾" } else { "all" };
+        let mx = x + width.saturating_sub(mode.width() as u16);
+        // Without a turn baseline (after a relaunch) there is only one view: no toggle.
+        if mx >= after && t.base.is_some() {
+            buf.set_string(mx, hy, mode, base.fg(pal.dim));
+            hits.push((Rect::new(mx, hy, mode.width() as u16, 1), Hit::Run("rail".into())));
+        }
+        y += 1;
+        let room_kind = t.meta.kind.clone();
+        let mut legend: Vec<(String, Color, String)> = Vec::new();
+        let cap = 12usize;
+        for (path, a, d) in t.files.iter().take(cap) {
+            if y >= r.bottom() { break; }
+            let who = crate::app::touched_by(t, path);
+            let mut marks: Vec<Span> = Vec::new();
+            for (k, role) in who.iter().take(2) {
+                let g = match role { 1 => "⤷", 2 => "⑂", 3 => "⇢", _ => agent_mark(k, false, 0) };
+                let c = pal.hue(k);
+                let what = match role { 1 => "subagent", 2 => "side chat", 3 => "helper", _ => k.name() }.to_string();
+                if !legend.iter().any(|l| l.0 == g && l.1 == c) {
+                    legend.push((g.to_string(), c, what));
+                }
+                marks.push(Span::styled(g.to_string(), base.fg(c)));
+            }
+            let _ = &room_kind;
+            let gw: usize = marks.iter().map(|m| m.content.width()).sum();
+            let mut gx = x;
+            for m in &marks {
+                buf.set_string(gx, y, m.content.as_ref(), m.style);
+                gx += m.content.width() as u16;
+            }
+            if marks.is_empty() {
+                buf.set_string(x, y, "·", base.fg(pal.haze));
+            }
+            let nums = format!("+{a} −{d}");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let dir = path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
+            let room = (width as usize).saturating_sub(3 + nums.width() + 1);
+            let nx = x + 3.max(gw as u16 + 1);
+            let nm = fit(name, room);
+            buf.set_string(nx, y, &nm, base.fg(pal.ink));
+            if !dir.is_empty() && nm.width() + 2 < room {
+                buf.set_string(nx + nm.width() as u16 + 1, y, fit(dir, room - nm.width() - 1), base.fg(pal.haze));
+            }
+            let ax = x + width.saturating_sub(nums.width() as u16);
+            let pa = format!("+{a}");
+            buf.set_string(ax, y, &pa, base.fg(mix(pal.ok, pal.dim, 0.3)));
+            buf.set_string(ax + pa.width() as u16 + 1, y, format!("−{d}"), base.fg(mix(pal.ember, pal.dim, 0.3)));
+            hits.push((Rect::new(x, y, width, 1), Hit::Run(format!("file {path}"))));
+            y += 1;
+        }
+        if t.files.len() > cap {
+            if y < r.bottom() {
+                buf.set_string(x, y, format!("{} more · open all", t.files.len() - cap), base.fg(pal.dim));
+                hits.push((Rect::new(x, y, width, 1), Hit::Run("diff".into())));
+                y += 1;
+            }
+        }
+        if !legend.is_empty() && y < r.bottom() {
+            let mut lx = x;
+            for (g, c, what) in &legend {
+                let piece = format!("{g} {what}  ");
+                if lx > x && lx + piece.width() as u16 > x + width {
+                    y += 1;
+                    lx = x;
+                    if y >= r.bottom() { break; }
+                }
+                buf.set_string(lx, y, g, base.fg(*c));
+                buf.set_string(lx + g.width() as u16 + 1, y, what.as_str(), base.fg(pal.haze));
+                lx += piece.width() as u16;
+            }
+            y += 1;
+        }
+        y += 1;
+    }
     let mut line = |label: &str, style: Style, action: Option<Hit>| -> u16 {
         if y >= r.bottom() { return u16::MAX; }
         buf.set_string(x, y, fit(label, width as usize), style);
@@ -782,8 +889,6 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         y += 1;
         y - 1
     };
-    let head = base.fg(pal.dim);
-    let t = &app.threads[root];
     if let Some(run) = app.comparisons.get(&t.meta.id) {
         line("comparing", head, None);
         for (k, name) in crate::harness::STAGES.iter().enumerate() {
@@ -1861,7 +1966,7 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     let hs = Style::new().bg(pal.wall).fg(pal.ink);
     buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
-    let files = text.lines().filter(|l| l.starts_with("diff --git")).count();
+    let files = crate::app::file_stats(text).len();
     let adds = text.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count();
     let dels = text.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count();
     buf.set_string(r.x + 2, r.y, "changes", hs.add_modifier(Modifier::BOLD));
@@ -1920,6 +2025,14 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         *cache = Some((w, lines));
     }
     let lines = &cache.as_ref().unwrap().1;
+    // Jump once the real diff is in (it arrives after the first draw).
+    if app.diff_jump.is_some() && text.starts_with("diff ") {
+        let p = app.diff_jump.take().unwrap_or_default();
+        let tail = format!(" b/{p}");
+        if let Some(k) = text.lines().position(|l| l.starts_with("diff ") && l.ends_with(&tail)) {
+            *scroll = k;
+        }
+    }
     *scroll = (*scroll).min(lines.len().saturating_sub(body.height as usize));
     for (k, l) in lines.iter().skip(*scroll).take(body.height as usize).enumerate() {
         buf.set_line(body.x + 2, body.y + k as u16, l, w);
@@ -2384,7 +2497,9 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                 left.push(("◇", "Side chat", run("side")));
                 left.push(("⑂", "Fork", run("fork")));
             }
-            left.push(("Δ", "Changes", run("diff")));
+            if !app.rail_on {
+                left.push(("Δ", "Changes", run("diff")));
+            }
             if !lane {
                 if app.threads[app.root_of(app.focus)].meta.drive.is_none() {
                     left.push(("↻", "Loop", Hit::Type("/loop ".into())));

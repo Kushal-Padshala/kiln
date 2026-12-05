@@ -241,6 +241,13 @@ pub struct Thread {
     pub base: Option<String>,
     /// This turn's changes so far: files, lines added, lines removed.
     pub live: Option<(usize, usize, usize)>,
+    /// Files changed in this room, per file: path, lines added, lines removed.
+    pub files: Vec<(String, usize, usize)>,
+    /// Edits kiln saw land, room-wide: the tool's path text, who made it, and how
+    /// (0 the room itself, 1 a subagent, 2 a side chat or helper). Only what kiln saw.
+    pub touched: Vec<(String, Kind, u8)>,
+    /// The rail asked git for this room's files once.
+    pub rail_seen: bool,
     diffing: bool,
     diff_again: bool,
     /// A file the first message should point at (an ACP fork's earlier conversation).
@@ -340,6 +347,9 @@ impl Thread {
             proc_tail: HashMap::new(),
             base: None,
             live: None,
+            files: Vec::new(),
+            touched: Vec::new(),
+            rail_seen: false,
             diffing: false,
             diff_again: false,
             pending_note: None,
@@ -593,6 +603,12 @@ pub struct App {
     pub welcome: bool,
     /// The run sheet is on screen with a running-process clock: tick once a second.
     pub sheet_clock: bool,
+    /// The changes rail shows everything uncommitted rather than this turn.
+    pub rail_all: bool,
+    /// The rail was drawn this frame (the toolbar then drops its Changes button).
+    pub rail_on: bool,
+    /// The diff view should scroll to this file once its text is in.
+    pub diff_jump: Option<String>,
     pub connection: Option<usize>,
     pub connection_cursor: usize,
     pub connection_action: usize,
@@ -714,7 +730,7 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: no_rooms, sheet_clock: false, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, sheet_clock: false, rail_all: false, rail_on: false, diff_jump: None, connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
             attach: Vec::new(),
             split: None,
@@ -1635,6 +1651,32 @@ impl App {
     }
 
     /// Read a thread's transcript the first time it is needed.
+    /// Who touched what, rebuilt from saved tool rows: the room and everything under it.
+    pub fn scan_touched(&mut self, root: usize) {
+        let id = self.threads[root].meta.id;
+        let mut kin: Vec<usize> = vec![root];
+        kin.extend((0..self.threads.len()).filter(|&j| self.threads[j].meta.parent == Some(id)));
+        let mut found = Vec::new();
+        for j in kin {
+            self.ensure_loaded(j);
+            let t = &self.threads[j];
+            let role = if j == root { 0 } else if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() { 3 } else { 2 };
+            for b in &t.blocks {
+                if let Block::Tool { title, detail, .. } = b {
+                    if is_edit(title) && !detail.is_empty() {
+                        found.push((detail.clone(), t.meta.kind.clone(), role));
+                    }
+                }
+            }
+        }
+        let r = &mut self.threads[root];
+        for f in found {
+            if !r.touched.contains(&f) {
+                r.touched.push(f);
+            }
+        }
+    }
+
     pub fn ensure_loaded(&mut self, i: usize) {
         let Some(t) = self.threads.get_mut(i) else { return };
         if t.loaded {
@@ -1713,6 +1755,9 @@ impl App {
                 if turn {
                     let stat = diff_stat(&text);
                     t.live = (stat.0 > 0).then_some(stat);
+                }
+                if turn == (t.base.is_some() && !self.rail_all) {
+                    t.files = file_stats(&text);
                 }
                 let again = std::mem::take(&mut t.diff_again);
                 if let View::Diff { tid, text: shown, cache, turn: mode, .. } = &mut self.view {
@@ -1796,7 +1841,17 @@ impl App {
                 t.first_at.get_or_insert(t.heard);
                 t.trail.add(bucket, 60.0);
                 let (title, detail) = kiln_tool_label(title, detail);
+                let edits = is_edit(&title);
+                let who = (t.meta.kind.clone(), if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() { 3 } else if t.meta.parent.is_some() { 2 } else { 0 });
+                let path = detail.clone();
                 t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
+                if edits && !path.is_empty() {
+                    let root = self.root_of(i);
+                    let r = &mut self.threads[root];
+                    if !r.touched.iter().any(|(p, k, w)| *p == path && *k == who.0 && *w == who.1) {
+                        r.touched.push((path, who.0, who.1));
+                    }
+                }
             }
             AgentEvent::ToolEnd { id, ok, output } => {
                 t.trail.add(bucket, 30.0);
@@ -3002,7 +3057,7 @@ impl App {
         let r = self.root_of(i);
         let turn = match &self.view {
             View::Diff { tid, turn, .. } if *tid == self.threads[r].meta.id => *turn,
-            _ => true,
+            _ => self.threads[r].base.is_some() && !self.rail_all,
         };
         let t = &mut self.threads[r];
         if crate::git::root(&t.meta.cwd).is_none() {
@@ -4545,6 +4600,18 @@ impl App {
                 self.send_prompt(i, prompt, Vec::new());
             }
             "diff" => self.open_diff(),
+            "rail" => {
+                self.rail_all = !self.rail_all;
+                let r = self.root_of(self.focus);
+                let id = self.threads[r].meta.id;
+                self.refresh_live(id);
+            }
+            "file" if !rest.is_empty() => {
+                let r = self.root_of(self.focus);
+                let turn = self.threads[r].base.is_some() && !self.rail_all;
+                self.diff_jump = Some(rest.to_string());
+                self.show_diff(Some(turn));
+            }
             "cost" => self.open_usage(),
             "welcome" => self.click(Hit::NewMenu, 0, 0),
             "todo" => match rest.strip_prefix("add ") {
@@ -4867,6 +4934,48 @@ fn short_id(id: &str) -> &str {
 }
 
 /// Files, added and removed lines in a unified diff.
+/// Per-file line counts from a unified diff, in the order git printed them.
+/// A tool row that writes files: kiln's own, claude's native, codex's patches.
+fn is_edit(title: &str) -> bool {
+    let low = title.to_lowercase();
+    low.starts_with("edit") || low.starts_with("write") || low.starts_with("multiedit") || low.contains("patch") || low == "notebookedit"
+}
+
+pub fn file_stats(text: &str) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+            out.push((path, 0, 0));
+        } else if l.starts_with("Binary files") {
+            // Caches and build output say nothing in a review list.
+            out.pop();
+        } else if let Some(f) = out.last_mut() {
+            if l.starts_with('+') && !l.starts_with("+++") {
+                f.1 += 1;
+            } else if l.starts_with('-') && !l.starts_with("---") {
+                f.2 += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Who kiln saw edit this file: (agent, how) pairs, the room's own edits first.
+pub fn touched_by(t: &Thread, path: &str) -> Vec<(Kind, u8)> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut out: Vec<(Kind, u8)> = Vec::new();
+    for (p, k, w) in &t.touched {
+        // Paths arrive absolute (claude), relative (kiln tools) or bare names (codex).
+        let hit = p.ends_with(path) || p == name || p.split(", ").any(|q| q == name || q.ends_with(&format!("/{path}")));
+        if hit && !out.iter().any(|(a, b)| a == k && b == w) {
+            out.push((k.clone(), *w));
+        }
+    }
+    out.sort_by_key(|o| o.1);
+    out
+}
+
 pub fn diff_stat(text: &str) -> (usize, usize, usize) {
     let (mut f, mut a, mut d) = (0, 0, 0);
     for l in text.lines() {
