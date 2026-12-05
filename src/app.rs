@@ -2236,7 +2236,7 @@ impl App {
             stopped: false,
             delegate: true,
             auto: false,
-            orchestrate: true, // new rooms plan and delegate; the toggle turns it off
+            orchestrate: false, // new rooms are a plain single session; the person switches modes
             python: false,
             drive: None,
         };

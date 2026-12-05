@@ -241,10 +241,10 @@ next launch.
 
 ## Orchestrator mode
 
-New rooms start as orchestrators: the main agent plans, briefs workers, reviews
-what comes back and reports; workers do every read, edit and command. The
-header shows **◈ orchestrator**; click it (or the row in Details, or
-`/orchestrate`) to switch a room back to working directly. Changing it restarts
+New rooms start as a plain single session. Turn a room into an orchestrator
+with `/orchestrate` (or the row in Details): the main agent plans, briefs
+workers, reviews what comes back and reports; workers do every read, edit and
+command. The header then shows **◈ orchestrator**; click it to switch back. Changing it restarts
 the agent between turns, resuming its session.
 
 - **claude** is held to it: kiln installs a `PreToolUse` hook (`kiln gate`) that
