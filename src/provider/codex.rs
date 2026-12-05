@@ -329,6 +329,9 @@ fn notification(method: &str, p: &Value, emit: &dyn Sink, turn_id: &mut Option<S
         }
         "item/started" => {
             let it = &p["item"];
+            if it["type"] == "agentMessage" {
+                emit.send(AgentEvent::Break);
+            }
             let id = it["id"].as_str().unwrap_or("").to_string();
             let (title, detail) = match it["type"].as_str().unwrap_or("") {
                 "commandExecution" => ("run".to_string(), preview(&it["command"])),

@@ -244,6 +244,9 @@ fn handle(
         }
         "stream_event" => {
             let e = &v["event"];
+            if e["type"] == "content_block_start" && e["content_block"]["type"] == "text" {
+                emit.send(AgentEvent::Break);
+            }
             if e["type"] == "content_block_delta" {
                 let d = &e["delta"];
                 match d["type"].as_str() {
@@ -359,6 +362,7 @@ fn sub_line(v: &Value, lane: &str, emit: &Emitter) {
                     Some("text") => {
                         let t = b["text"].as_str().unwrap_or("");
                         if !t.trim().is_empty() {
+                            to_lane(AgentEvent::Break);
                             to_lane(AgentEvent::TextDelta(t.into()));
                         }
                     }
@@ -440,7 +444,7 @@ mod tests {
         assert_eq!(room.len(), 2);
         assert!(matches!(room[0], AgentEvent::ToolStart { id, .. } if id == "toolu_A"));
         assert!(matches!(room[1], AgentEvent::ToolEnd { id, .. } if id == "toolu_A"));
-        let lane: Vec<_> = evs.iter().filter_map(|e| match e { AgentEvent::Lane { key, ev } => Some((key.as_str(), ev.as_ref())), _ => None }).collect();
+        let lane: Vec<_> = evs.iter().filter_map(|e| match e { AgentEvent::Lane { key, ev } if !matches!(**ev, AgentEvent::Break) => Some((key.as_str(), ev.as_ref())), _ => None }).collect();
         assert_eq!(lane.len(), 3);
         assert!(lane.iter().all(|(k, _)| *k == "toolu_A"));
         assert!(matches!(lane[1].1, AgentEvent::ToolStart { id, .. } if id == "toolu_B"));
@@ -487,4 +491,14 @@ mod tests {
         }
         assert_eq!(done, 1, "lane closes once the command ends");
     }
+
+    #[test]
+    fn a_new_text_block_breaks_the_paragraph() {
+        let evs = run(&[
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Not yet."}}}"#,
+        ]);
+        assert!(matches!(evs[0], AgentEvent::Break));
+    }
+
 }

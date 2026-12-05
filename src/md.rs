@@ -191,10 +191,8 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                     c.flush_para();
                     c.gap();
                     c.heading = Some(level);
-                    c.push_style(|s| s.add_modifier(Modifier::BOLD));
-                    if level == HeadingLevel::H1 || level == HeadingLevel::H2 {
-                        c.push_style(|s| s.add_modifier(Modifier::UNDERLINED));
-                    }
+                    // Weight and brightness carry hierarchy; underlines read as links.
+                    c.push_style(|s| s.add_modifier(Modifier::BOLD).fg(pal.ink));
                 }
                 Tag::BlockQuote(_) => {
                     c.flush_para();
@@ -246,7 +244,7 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                     c.flush_para();
                     c.styles.pop();
                     if level == HeadingLevel::H1 || level == HeadingLevel::H2 {
-                        c.styles.pop();
+                        c.out.push(Line::default());
                     }
                     c.heading = None;
                 }
@@ -365,11 +363,18 @@ mod tests {
 pub fn code_lines(code: &str, lang: &str, ind: &str, width: usize, pal: &Pal, label: bool) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let bg = Style::default().bg(pal.code_bg).fg(pal.ink);
-    let inner = width.saturating_sub(ind.width() + 2).max(8);
+    // Two cells of inner padding each side; half-cell caps round the card's top and bottom.
+    let inner = width.saturating_sub(ind.width() + 4).max(8);
+    let full = inner + 4;
+    let cap = |ch: &str| Line::from(vec![Span::raw(ind.to_string()), Span::styled(ch.repeat(full), Style::default().fg(pal.code_bg))]);
+    out.push(cap("▄"));
     if label && !lang.is_empty() {
+        let tag = fit_str(lang, inner);
         out.push(Line::from(vec![
             Span::raw(ind.to_string()),
-            Span::styled(format!(" {lang} "), Style::default().fg(pal.code_bg).bg(pal.dim)),
+            Span::styled("  ", bg),
+            Span::styled(tag.clone(), bg.fg(pal.dim)),
+            Span::styled(" ".repeat(full - 2 - tag.width()), bg),
         ]));
     }
     for raw in code.trim_end_matches('\n').split('\n') {
@@ -388,9 +393,9 @@ pub fn code_lines(code: &str, lang: &str, ind: &str, width: usize, pal: &Pal, la
             }
             let (head, tail) = rest.split_at(cut);
             let pad = inner.saturating_sub(head.width());
-            let mut spans = vec![Span::raw(ind.to_string()), Span::styled(" ", bg)];
+            let mut spans = vec![Span::raw(ind.to_string()), Span::styled("  ", bg)];
             spans.extend(crate::hl::line(head, lang, &pal.syn, bg));
-            spans.push(Span::styled(" ".repeat(pad + 1), bg));
+            spans.push(Span::styled(" ".repeat(pad + 2), bg));
             out.push(Line::from(spans));
             if tail.is_empty() {
                 break;
@@ -398,5 +403,10 @@ pub fn code_lines(code: &str, lang: &str, ind: &str, width: usize, pal: &Pal, la
             rest = tail;
         }
     }
+    out.push(cap("▀"));
     out
+}
+
+fn fit_str(s: &str, w: usize) -> String {
+    if s.width() <= w { s.to_string() } else { s.chars().take(w.saturating_sub(1)).collect::<String>() + "…" }
 }

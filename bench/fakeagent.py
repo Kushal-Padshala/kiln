@@ -79,6 +79,15 @@ for line in sys.stdin:
             chunk(sid, f"goal turn {n}" + ("\n\nGOAL MET" if "saymet" in full and n >= 2 else ""))
         elif cmd == "code":
             chunk(sid, "First:\n\n```sh\necho one\n```\n\nSecond:\n\n```python\nprint('two')\nprint('three')\n```\n\ndone")
+        elif cmd == "rich":
+            md = ("## What changed\n\nThe loader now **retries** once, then gives up with a clear error. "
+                  "Three files moved:\n\n- `src/load.rs` keeps the retry\n- `src/error.rs` gains `LoadFailed`\n"
+                  "- `tests/load.rs` covers both paths\n\n### Try it\n\n```rust\nfn load(p: &Path) -> Result<Doc> {\n"
+                  "    retry(1, || read(p)).map_err(LoadFailed::from)\n}\n```\n\n"
+                  "> Note: the retry waits 200 ms, which only matters on network drives.\n\n"
+                  "1. Run `cargo test load`\n2. Open a missing file and read the message\n\nThat's it.")
+            for i in range(0, len(md), 40):
+                chunk(sid, md[i:i + 40])
         elif cmd == "ask":
             send({"jsonrpc": "2.0", "id": "perm1", "method": "session/request_permission", "params": {
                 "sessionId": sid, "toolCall": {"toolCallId": "p1", "title": "Run rm -rf build", "rawInput": {"command": "rm -rf build"}},

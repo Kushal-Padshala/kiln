@@ -98,6 +98,8 @@ pub struct ThreadMeta {
     pub lane: Option<String>,
     /// Subagent outcome: `None` while running.
     pub done: Option<bool>,
+    /// The person stopped this subagent (saved as done = 2).
+    pub stopped: bool,
     /// Ask the agent to hand big tasks to subagents.
     pub delegate: bool,
     /// Full access: kiln allows this room's permission requests itself (lanes and helpers follow the room).
@@ -378,6 +380,19 @@ impl Thread {
         }
     }
 
+    /// Separate a new assistant message from the one before it in the same block.
+    fn break_text(&mut self) {
+        if let Some(Block::Assistant(s)) = self.blocks.last_mut() {
+            if !s.trim_end().is_empty() && !s.ends_with("\n\n") {
+                let trimmed = s.trim_end_matches([' ', '\n']).len();
+                s.truncate(trimmed);
+                s.push_str("\n\n");
+                let i = self.blocks.len() - 1;
+                self.touch(i);
+            }
+        }
+    }
+
     fn append_thinking(&mut self, t: &str) {
         if let Some(Block::Thinking(s)) = self.blocks.last_mut() {
             s.push_str(t);
@@ -615,7 +630,9 @@ impl App {
                     if m.lane.is_some() && m.done.is_none() {
                         m.done = Some(false); // was running when kiln last quit
                     }
+                    let stopped = m.stopped;
                     let mut t = Thread::new(m, Vec::new(), false);
+                    t.stopped = stopped;
                     // Room clocks continue from when the thread last changed, not from launch.
                     let ago = Duration::from_secs(now.saturating_sub(updated));
                     t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
@@ -1512,6 +1529,7 @@ impl App {
                 t.trail.add(bucket, s.len() as f32);
                 t.append_text(&s);
             }
+            AgentEvent::Break => t.break_text(),
             AgentEvent::ThinkingDelta(s) => {
                 t.first_at.get_or_insert_with(Instant::now);
                 t.out_bytes += s.len();
@@ -1691,6 +1709,7 @@ impl App {
                     parent: Some(id),
                     lane: Some(key),
                     done: None,
+            stopped: false,
                     delegate: true,
                     auto: false,
                     drive: None,
@@ -1711,6 +1730,7 @@ impl App {
                 let refresh = matches!(*ev, AgentEvent::ToolEnd { .. } | AgentEvent::TurnDiff);
                 match *ev {
                     ev @ (AgentEvent::TextDelta(_)
+                    | AgentEvent::Break
                     | AgentEvent::ThinkingDelta(_)
                     | AgentEvent::ToolStart { .. }
                     | AgentEvent::ToolEnd { .. }
@@ -1736,6 +1756,7 @@ impl App {
                     }
                 }
                 if l.stopped {
+                    l.meta.stopped = true;
                     l.push(Block::Notice("stopped".into()));
                 } else if !summary.is_empty() {
                     l.push(Block::Notice(summary));
@@ -1998,6 +2019,7 @@ impl App {
             parent: None,
             lane: None,
             done: None,
+            stopped: false,
             delegate: true,
             auto: false,
             drive: None,
@@ -2235,6 +2257,7 @@ impl App {
                 parent: Some(parent),
                 lane: None,
                 done: None,
+            stopped: false,
                 delegate: true,
                 auto: false,
                 drive: None,
@@ -2463,6 +2486,7 @@ impl App {
                 parent: Some(s.meta.id),
                 lane: None,
                 done: None,
+            stopped: false,
                 delegate: false,
                 auto: false,
                 drive: None,
@@ -2701,6 +2725,7 @@ impl App {
             parent: None,
             lane: None,
             done: None,
+            stopped: false,
             delegate: true,
             auto: false,
             drive: None,

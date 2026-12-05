@@ -52,6 +52,8 @@ pub enum AgentEvent {
     /// `resumable`: the session survives a restart, so an idle process may be reaped.
     Ready { session: String, resumable: bool },
     TextDelta(String),
+    /// A new assistant message begins: start a new paragraph if text came before.
+    Break,
     ThinkingDelta(String),
     ToolStart { id: String, title: String, detail: String },
     ToolEnd { id: String, ok: bool, output: String },

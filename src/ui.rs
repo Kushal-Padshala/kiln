@@ -400,8 +400,8 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             sub.push_str(" · ");
             sub.push_str(m);
         }
-        let n = app.threads.iter().filter(|l| l.meta.parent == Some(t.meta.id)).count();
-        let mut badge = if n > 0 { format!("⑃ {}/{n}", app.lanes_busy(t.meta.id)) } else { String::new() };
+        let busy = app.lanes_busy(t.meta.id);
+        let mut badge = if busy > 0 { format!("{busy} running") } else { String::new() };
         match &t.meta.drive {
             Some(crate::drive::Drive::Loop { runs, max, .. }) => badge = format!("↻{runs}/{max} {badge}"),
             Some(crate::drive::Drive::Goal { turns, budget, .. }) => badge = format!("◎{turns}/{budget} {badge}"),
@@ -502,7 +502,16 @@ fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 /// Returns false (draws nothing) when the room has neither.
 fn lane_tabs(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, mode: Tabs, pal: &Pal) -> bool {
     let root = app.root_of(i);
-    let lanes = app.lanes(app.threads[root].meta.id);
+    // Finished subagents live in the side column; tabs show side chats, running
+    // subagents, and whichever lane is on screen.
+    let lanes: Vec<usize> = app
+        .lanes(app.threads[root].meta.id)
+        .into_iter()
+        .filter(|&j| {
+            let t = &app.threads[j];
+            t.meta.lane.is_none() || t.busy || t.starting || j == i || app.split == Some(t.meta.id)
+        })
+        .collect();
     let panel = matches!(mode, Tabs::Panel);
     let live = app.threads[root].live.filter(|l| l.0 > 0 && !panel);
     let tabs_here = !matches!(mode, Tabs::Chip) && !lanes.is_empty();
@@ -1451,13 +1460,24 @@ fn reading(body: Rect) -> Reading {
     Reading { x, gutter: GUTTER, text: col - GUTTER }
 }
 
-/// Short verb for a tool title: `mcp__kiln__todo_add` → `todo_add`, `read file x` → `read`.
-fn verb(title: &str) -> String {
+/// Tool name for the transcript, whole: `mcp__kiln__todo_add` → `todo add`.
+fn tool_verb(title: &str) -> String {
     let last = title.rsplit("__").next().unwrap_or(title);
     let last = last.rsplit('.').next().unwrap_or(last);
-    let word = last.split(|c: char| c.is_whitespace() || c == '_').find(|w| !w.is_empty()).unwrap_or("tool");
-    fit(&word.to_lowercase(), (GUTTER - 4) as usize)
+    let v = last.replace('_', " ");
+    match v.as_str() {
+        "toolsearch" => "load tool".into(),
+        "sendmessage" => "message".into(),
+        "agent" | "task" => "subagent".into(),
+        "todowrite" => "plan".into(),
+        "webfetch" => "fetch".into(),
+        "websearch" => "search".into(),
+        "exitplanmode" => "plan ready".into(),
+        "askuserquestion" => "asks you".into(),
+        _ => v,
+    }
 }
+
 
 /// The gutter label for block `k`: text, which of the block's lines it sits on, style.
 fn spine_label(blocks: &[Block], k: usize, who: &str, hue: Color, pal: &Pal) -> Option<(String, usize, Style)> {
@@ -1466,18 +1486,20 @@ fn spine_label(blocks: &[Block], k: usize, who: &str, hue: Color, pal: &Pal) -> 
         Block::User(_) => Some(("you".into(), 1, Style::new().fg(pal.dim))),
         Block::Image(_) => None,
         Block::Assistant(_) => {
-            let lead = !matches!(prev, Some(Block::Assistant(_)) | Some(Block::Tool { .. }) | Some(Block::Thinking(_)));
-            let st = Style::new().fg(hue).add_modifier(Modifier::BOLD);
-            Some((if lead { fit(who, (GUTTER - 2) as usize) } else { "↳".into() }, 0, if lead { st } else { Style::new().fg(pal.haze) }))
+            // The speaker's name heads each reply; tools in between don't change who's talking.
+            if matches!(prev, Some(Block::Assistant(_))) {
+                return None;
+            }
+            Some((fit(who, (GUTTER - 2) as usize), 0, Style::new().fg(hue).add_modifier(Modifier::BOLD)))
         }
         Block::Thinking(_) => Some(("thinks".into(), 0, Style::new().fg(pal.haze))),
-        Block::Tool { title, state, .. } => {
+        Block::Tool { state, .. } => {
             let (g, c) = match state {
                 ToolState::Running => ("◌", pal.beacon),
                 ToolState::Ok => ("✓", pal.dim),
                 ToolState::Failed => ("✕", pal.ember),
             };
-            Some((format!("{} {g}", verb(title)), 0, Style::new().fg(c)))
+            Some((g.to_string(), 0, Style::new().fg(c)))
         }
         Block::Notice(_) => Some(("·".into(), 0, Style::new().fg(pal.haze))),
         Block::Error(_) => Some(("error".into(), 0, Style::new().fg(pal.ember).add_modifier(Modifier::BOLD))),
@@ -1498,16 +1520,16 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
         return match b {
             Block::User(text) => {
                 // Your words sit on a slab, so a turn's start is found at a glance.
+                // Half-cell caps soften the slab: half a row of padding, rounded feel.
                 let slab = Style::new().bg(pal.wall).fg(pal.ink);
-                let blank = Line::from(Span::styled(" ".repeat(w), slab));
-                let mut out = vec![blank.clone()];
+                let mut out = vec![Line::from(Span::styled("▄".repeat(w), Style::new().fg(pal.wall)))];
                 for para in text.split('\n') {
                     let spans = vec![Span::styled(para.to_string(), slab)];
                     for l in md::wrap(&spans, w.saturating_sub(2), Span::styled("  ", slab), Span::styled("  ", slab)) {
                         out.push(pad_to(l, w, slab));
                     }
                 }
-                out.push(blank);
+                out.push(Line::from(Span::styled("▀".repeat(w), Style::new().fg(pal.wall))));
                 out
             }
             Block::Image(path) => {
@@ -1525,9 +1547,17 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
                 vec![Line::from(Span::styled(tail(&flat, w), Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC)))]
             }
             Block::Tool { title, detail, state, output, .. } => {
-                let what = if detail.trim().is_empty() || verb(title).ends_with('…') { format!("{title}  {detail}") } else { detail.clone() };
-                let fg = if matches!(state, ToolState::Running) { pal.ink } else { pal.dim };
-                let mut out = vec![Line::from(Span::styled(fit(what.trim(), w), Style::new().fg(fg)))];
+                // The verb leads in full ink so a column of tools scans as actions;
+                // what it touched follows, quieter.
+                let v = tool_verb(title);
+                let running = matches!(state, ToolState::Running);
+                let vst = Style::new().fg(if running { pal.ink } else { mix(pal.ink, pal.dim, 0.45) });
+                let room = w.saturating_sub(v.width() + 2);
+                let mut out = vec![Line::from(vec![
+                    Span::styled(v.clone(), vst),
+                    Span::raw("  "),
+                    Span::styled(fit(one_line(detail, 400).trim(), room), Style::new().fg(pal.dim)),
+                ])];
                 let keep = match state {
                     ToolState::Failed => 8,
                     ToolState::Ok if title == "run" || title == "bash" => 2,
@@ -2139,31 +2169,39 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool,
     // Ash while idle, a flame that breathes with the agent's output while it
     // works, white-hot when it needs you, a dull ember once it has failed.
     let step = app.step();
+    // A thin edge (▂) sits flush on the composer block, so the heat reads as the
+    // block's lit top edge rather than a separate rule.
+    let edge = |buf: &mut Buffer, dx: u16, c: Color| buf.set_string(r.x + dx, r.y, "▂", Style::new().fg(c).bg(pal.ground));
     match light(t, app) {
         Light::Lit(e) => {
-            let base = mix(pal.haze, pal.beacon, 0.45 + 0.55 * e);
+            let base = mix(pal.wall, pal.beacon, 0.55 + 0.45 * e);
             let hot = (step * 2) as u16 % r.width.max(1);
             for dx in 0..r.width {
                 let d = (dx as i32 - hot as i32).unsigned_abs() as f32;
-                let c = if d < 6.0 { mix(base, pal.signal, (1.0 - d / 6.0) * 0.7) } else { base };
-                buf.set_string(r.x + dx, r.y, "━", Style::new().fg(c));
+                let c = if d < 8.0 { mix(base, pal.signal, (1.0 - d / 8.0) * 0.75) } else { base };
+                edge(buf, dx, c);
             }
         }
         Light::Hot(on) => {
-            let c = if on { pal.signal } else { mix(pal.haze, pal.signal, 0.6) };
-            buf.set_string(r.x, r.y, "━".repeat(r.width as usize), Style::new().fg(c));
+            let c = if on { pal.signal } else { mix(pal.wall, pal.signal, 0.6) };
+            (0..r.width).for_each(|dx| edge(buf, dx, c));
         }
-        Light::Ember => buf.set_string(r.x, r.y, "━".repeat(r.width as usize), Style::new().fg(pal.ember)),
-        Light::Glow => buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(pal.glow)),
+        Light::Ember => (0..r.width).for_each(|dx| edge(buf, dx, pal.ember)),
+        Light::Glow => (0..r.width).for_each(|dx| edge(buf, dx, mix(pal.wall, pal.glow, 0.7))),
         Light::Dark => {
-            let line = if live && two { pal.dim } else { pal.haze };
-            buf.set_string(r.x, r.y, "─".repeat(r.width as usize), Style::new().fg(line));
+            let c = if live { mix(pal.wall, pal.haze, 0.5) } else { pal.wall };
+            (0..r.width).for_each(|dx| edge(buf, dx, c));
         }
     }
-    let label = format!(" to {} ", t.meta.kind.name());
+    // The placeholder already names the agent; the edge only speaks when there is
+    // something to say (a queue, a comparison), or in a split where two composers show.
     let st = Style::new().fg(pal.hue(&t.meta.kind)).bg(pal.ground);
-    buf.set_string(r.x + 2, r.y, &label, st);
-    let mut x = r.x + 2 + label.width() as u16;
+    let mut x = r.x + 2;
+    if two || !t.queue.is_empty() {
+        let label = format!(" to {} ", t.meta.kind.name());
+        buf.set_string(r.x + 2, r.y, &label, st);
+        x += label.width() as u16;
+    }
     if !t.queue.is_empty() {
         // "· 2 queued ×": click takes the last queued message back into the composer.
         let q = format!("· {} queued ", t.queue.len());
@@ -2472,10 +2510,10 @@ mod tests {
 
     #[test]
     fn verbs_come_from_the_tool_name() {
-        assert_eq!(verb("mcp__kiln__todo_add"), "todo");
-        assert_eq!(verb("Bash"), "bash");
-        assert_eq!(verb("kiln.agent_start"), "agent");
-        assert_eq!(verb("read file"), "read");
+        assert_eq!(tool_verb("mcp__kiln__todo_add"), "todo add");
+        assert_eq!(tool_verb("bash"), "bash");
+        assert_eq!(tool_verb("kiln.agent_start"), "agent start");
+        assert_eq!(tool_verb("toolsearch"), "load tool");
     }
 }
 
