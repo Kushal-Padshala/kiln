@@ -106,6 +106,8 @@ pub struct ThreadMeta {
     pub auto: bool,
     /// Orchestrator: the agent only plans and delegates; workers do every tool call.
     pub orchestrate: bool,
+    /// One-tool mode: the agent works through a persistent Python kernel kiln keeps for the room.
+    pub python: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
 }
@@ -203,6 +205,7 @@ pub struct Thread {
     full_proc: bool,
     /// Orchestrator mode the running process was started with.
     orch_proc: bool,
+    py_proc: bool,
     /// Process stopped after sitting idle; the next message wakes it with resume.
     pub asleep: bool,
     sent_at: Option<Instant>,
@@ -312,6 +315,7 @@ impl Thread {
             resumable: false,
             full_proc: false,
             orch_proc: false,
+            py_proc: false,
             asleep: false,
             sent_at: None,
             first_at: None,
@@ -544,6 +548,11 @@ pub struct App {
     sock: Option<PathBuf>,
     delegs: HashMap<u64, Deleg>,
     next_deleg: u64,
+    /// Each room's Python kernel (python mode), kept while the agent sleeps.
+    kernels: HashMap<ThreadId, crate::kernel::Kernel>,
+    /// Python cells waiting for the person's yes.
+    py_wait: HashMap<u64, (ThreadId, String, crate::kernel::Reply)>,
+    next_py: u64,
     /// (room, agent) pairs the user said may always help without asking. Not saved.
     trusted: std::collections::HashSet<(ThreadId, String)>,
     store: Option<Store>,
@@ -677,6 +686,9 @@ impl App {
             sock: None,
             delegs: HashMap::new(),
             next_deleg: 1,
+            kernels: HashMap::new(),
+            py_wait: HashMap::new(),
+            next_py: 1,
             trusted: Default::default(),
             store,
             cwd,
@@ -1358,6 +1370,107 @@ impl App {
         t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none()
     }
 
+    /// Python mode for room `i` (lanes and helpers follow the room they belong to).
+    pub fn python_of(&self, i: usize) -> bool {
+        let r = self.root_of(i);
+        if self.threads.get(i).is_some_and(|t| t.meta.python) {
+            return true;
+        }
+        if let Some(d) = self.threads.get(i).and_then(|t| t.delegated) {
+            if let Some(j) = self.delegs.get(&d).and_then(|d| self.idx(d.room)) {
+                return self.threads[j].meta.python;
+            }
+        }
+        self.threads.get(r).is_some_and(|t| t.meta.python)
+    }
+
+    fn toggle_python(&mut self) {
+        if !crate::kernel::available() {
+            return self.say("python mode needs python3 on your PATH");
+        }
+        let i = self.root_of(self.focus);
+        let t = &mut self.threads[i];
+        t.meta.python = !t.meta.python;
+        let on = t.meta.python;
+        if t.tx.is_some() && !t.busy {
+            t.tx = None;
+            t.starting = false;
+            t.asleep = t.resumable;
+        }
+        let id = t.meta.id;
+        if !on {
+            self.kernels.remove(&id);
+        }
+        self.save(i);
+        self.say(if on {
+            "python mode on: the agent works through one Python kernel that keeps its variables (from the next message)"
+        } else {
+            "python mode off: the agent uses its usual tools again"
+        });
+    }
+
+    /// The agent asked to run a Python cell: run it (full access) or ask the person first.
+    fn python_cell(&mut self, req: &serde_json::Value, reply: crate::kernel::Reply) {
+        use serde_json::json;
+        let room: ThreadId = req["room"].as_str().and_then(|s| s.parse().ok()).or_else(|| req["room"].as_u64()).unwrap_or(0);
+        let Some(i) = self.idx(room) else {
+            let _ = reply.send(json!({"error": "this room is gone"}));
+            return;
+        };
+        let code = req["code"].as_str().unwrap_or("").to_string();
+        if code.trim().is_empty() {
+            let _ = reply.send(json!({"error": "code is empty"}));
+            return;
+        }
+        if self.auto_of(i) {
+            return self.run_cell(room, code, reply);
+        }
+        let n = self.next_py;
+        self.next_py += 1;
+        let who = self.threads[i].meta.kind.name().to_string();
+        let shown: String = code.chars().take(2000).collect();
+        self.py_wait.insert(n, (room, code, reply));
+        let t = &mut self.threads[i];
+        t.approvals.push_back(ApprovalReq {
+            token: json!({"kiln_python": n}),
+            title: format!("{who} wants to run Python"),
+            detail: shown,
+            choices: vec![
+                Choice { key: 'y', label: "run it".into(), value: json!(true) },
+                Choice { key: 'n', label: "deny".into(), value: json!(false) },
+            ],
+            allow: Some(json!(true)),
+        });
+    }
+
+    fn python_answer(&mut self, n: u64, yes: bool) {
+        let Some((room, code, reply)) = self.py_wait.remove(&n) else { return };
+        if yes {
+            self.run_cell(room, code, reply);
+        } else {
+            let _ = reply.send(serde_json::json!({"error": "The person declined to run this cell. Ask them, or try something else."}));
+        }
+    }
+
+    fn run_cell(&mut self, room: ThreadId, code: String, reply: crate::kernel::Reply) {
+        let cwd = match self.idx(room) {
+            Some(i) => self.threads[i].meta.cwd.clone(),
+            None => return drop(reply.send(serde_json::json!({"error": "this room is gone"}))),
+        };
+        if !self.kernels.get(&room).is_some_and(|k| k.alive()) {
+            match crate::kernel::Kernel::start(&cwd) {
+                Some(k) => {
+                    self.kernels.insert(room, k);
+                }
+                None => return drop(reply.send(serde_json::json!({"error": "couldn't start python3"}))),
+            }
+        }
+        if let Err(reply) = self.kernels[&room].run(code, reply) {
+            self.kernels.remove(&room);
+            let _ = reply.send(serde_json::json!({"error": "the python kernel exited; call again to start a fresh one"}));
+        }
+    }
+
     fn toggle_orchestrate(&mut self) {
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
@@ -1512,6 +1625,10 @@ impl App {
                     self.refresh_live(id);
                 }
             }
+            Msg::Delegate(req, reply) if req["op"] == "python" => {
+                self.python_cell(&req, reply);
+                self.dirty = true;
+            }
             Msg::Delegate(req, reply) => {
                 let _ = reply.send(self.delegate(&req));
                 self.dirty = true;
@@ -1632,7 +1749,7 @@ impl App {
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
                 // Full access changed mid-turn: codex restarts (resuming) with the new sandbox next time.
-                if t.resumable && ((matches!(t.meta.kind, Kind::Codex) && t.full_proc != auto_now) || (t.tx.is_some() && t.orch_proc != t.meta.orchestrate)) {
+                if t.resumable && ((matches!(t.meta.kind, Kind::Codex) && t.full_proc != auto_now) || (t.tx.is_some() && (t.orch_proc != t.meta.orchestrate || t.py_proc != t.meta.python))) {
                     t.tx = None;
                     t.asleep = true;
                 }
@@ -1766,6 +1883,7 @@ impl App {
                     delegate: true,
                     auto: false,
                     orchestrate: false,
+                    python: false,
                     drive: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
@@ -1840,6 +1958,10 @@ impl App {
         self.threads[i].push(Block::Notice(note));
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             self.delegate_answer(n, true);
+            return;
+        }
+        if let Some(n) = req.token.get("kiln_python").and_then(|v| v.as_u64()) {
+            self.python_answer(n, true);
             return;
         }
         if let Some(tx) = &self.threads[i].tx {
@@ -1920,6 +2042,9 @@ impl App {
         }
         // Orchestrator rooms plan and delegate; helpers of anyone do the work themselves.
         let orchestrate = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        // Python mode follows the room (helpers follow the room that asked for them).
+        let py = self.python_of(i) && crate::kernel::available();
+        let t = &self.threads[i];
         let mut instructions = if orchestrate {
             crate::drive::orchestrate(t.meta.kind.name(), matches!(t.meta.kind, Kind::Claude))
         } else if t.delegated.is_some() {
@@ -1927,6 +2052,12 @@ impl App {
         } else {
             t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
         };
+        // The main agent of an orchestrator room never gets Python; its workers do.
+        let py_here = py && !(orchestrate && !matches!(t.meta.kind, Kind::Claude));
+        if py && !orchestrate {
+            instructions.push('\n');
+            instructions.push_str(crate::drive::PYTHON);
+        }
         if t.meta.session.is_none() {
             if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
                 instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
@@ -1946,6 +2077,7 @@ impl App {
             link: Vec::new(),
             full: false,
             orchestrate,
+            python: py,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
@@ -1954,12 +2086,19 @@ impl App {
         spec.full = self.auto_of(i);
         self.threads[i].full_proc = spec.full;
         self.threads[i].orch_proc = spec.orchestrate;
-        if !delegated {
+        self.threads[i].py_proc = py;
+        if !delegated || py_here {
             if let Some(sock) = self.socket() {
                 spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
-                let mut ins = spec.instructions.take().unwrap_or_default();
-                ins.insert_str(0, &format!("{}\n", crate::drive::KILN_HINT));
-                spec.instructions = Some(ins);
+                if py_here {
+                    spec.link.push(("KILN_PY".into(), "1".into()));
+                }
+                if !delegated {
+                    spec.link.push(("KILN_AGENTS".into(), "1".into()));
+                    let mut ins = spec.instructions.take().unwrap_or_default();
+                    ins.insert_str(0, &format!("{}\n", crate::drive::KILN_HINT));
+                    spec.instructions = Some(ins);
+                }
             }
         }
         let t = &mut self.threads[i];
@@ -1995,7 +2134,9 @@ impl App {
         // (for example before the room's first message) restarts first.
         let t = &mut self.threads[i];
         let want = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
-        if t.tx.is_some() && !t.busy && t.orch_proc != want {
+        let py_want = self.python_of(i) && crate::kernel::available();
+        let t = &mut self.threads[i];
+        if t.tx.is_some() && !t.busy && (t.orch_proc != want || t.py_proc != py_want) {
             t.tx = None;
             t.starting = false;
             t.asleep = t.resumable;
@@ -2096,6 +2237,7 @@ impl App {
             delegate: true,
             auto: false,
             orchestrate: true, // new rooms plan and delegate; the toggle turns it off
+            python: false,
             drive: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
@@ -2335,6 +2477,7 @@ impl App {
                 delegate: true,
                 auto: false,
                 orchestrate: false,
+                python: false,
                 drive: None,
             },
             Vec::new(),
@@ -2568,6 +2711,7 @@ impl App {
                 delegate: false,
                 auto: false,
                 orchestrate: false,
+                python: false,
                 drive: None,
             },
             Vec::new(),
@@ -2680,6 +2824,10 @@ impl App {
             let i = self.focus;
             self.set_auto(i, true);
             self.auto_answer(i, req);
+            return true;
+        }
+        if let Some(n) = req.token.get("kiln_python").and_then(|v| v.as_u64()) {
+            self.python_answer(n, choice.value.as_bool() == Some(true));
             return true;
         }
         let t = &mut self.threads[self.focus];
@@ -2808,6 +2956,7 @@ impl App {
             delegate: true,
             auto: false,
             orchestrate: false,
+            python: false,
             drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
@@ -3248,7 +3397,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false, python: false };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -3829,6 +3978,9 @@ impl App {
                 if let Some(tx) = &t.tx {
                     let _ = tx.send(Cmd::Interrupt);
                 }
+                if let Some(k) = self.kernels.get(&t.meta.id) {
+                    k.interrupt();
+                }
                 t.interrupting = true;
                 // Stop means stop: queued messages come back to the composer instead of sending.
                 let queued: Vec<(String, Vec<String>)> = t.queue.drain(..).collect();
@@ -4284,6 +4436,7 @@ impl App {
             "drive" => self.drive_cmd(&rest),
             "delegate" => self.toggle_delegate(),
             "orchestrate" | "orch" => self.toggle_orchestrate(),
+            "python" | "py" => self.toggle_python(),
             "auto" => {
                 let on = !self.auto_of(self.focus);
                 self.set_auto(self.focus, on);
@@ -4334,6 +4487,7 @@ impl App {
                 }
                 self.cancel_comparison(self.focus);
                 let t = self.threads.remove(self.focus);
+                self.kernels.remove(&t.meta.id);
                 if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
                 if let Some(s) = self.store.as_mut() {
                     let _ = s.delete(t.meta.id);
@@ -4677,6 +4831,7 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "todo_list" => "read todos",
         "todo_done" => "tick todo",
         "remind" => "set reminder",
+        "python" => "python",
         _ => return (title, detail),
     };
     let detail = if bare == "agent_wait" { String::new() } else { detail };

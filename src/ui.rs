@@ -993,6 +993,16 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             hits.push((Rect::new(x, y, w, 1), Hit::Run("orchestrate".into())));
             y += 1;
         }
+        if y < bottom {
+            let on = t.meta.python;
+            let (m, ms) = if on { ("λ", dim.fg(pal.ok)) } else { ("λ", dim) };
+            buf.set_string(x, y, m, ms);
+            buf.set_string(x + 2, y, fit("Python: one tool, a kernel that remembers", wu.saturating_sub(8)), ink);
+            let sw = if on { " on " } else { " off " };
+            buf.set_string(x + w - sw.width() as u16, y, sw, btn);
+            hits.push((Rect::new(x, y, w, 1), Hit::Run("python".into())));
+            y += 1;
+        }
         y += 1;
     }
 
@@ -1210,6 +1220,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     // Orchestrator rooms say so (a click turns it off); other rooms keep the header quiet.
     if t.meta.orchestrate && t.meta.parent.is_none() && t.delegated.is_none() {
         lead.push((" ◈ orchestrator ".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
+    }
+    if t.meta.python && t.meta.parent.is_none() && t.delegated.is_none() {
+        lead.push((" λ python ".into(), hs.fg(pal.ok), Hit::Run("python".into())));
     }
     if open > 0 || ringing {
         let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
@@ -2380,6 +2393,7 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
     buf.set_style(r, base);
     let y = r.y;
     let mut x = r.x + 2;
+    let mut hover_tip: Option<String> = None;
     let chat = matches!(app.view, View::Chat) && !app.launcher && !app.threads.is_empty();
     let focused = app.focused().filter(|_| chat);
     // Right end first, so it never gets pushed off.
@@ -2448,7 +2462,7 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
             }
             let rr = Rect::new(rx, y, x - rx - 1, 1);
             hits.push((rr, run("cost")));
-            if app.pointer.is_some_and(|(px, py)| py == y && px >= rr.x && px < rr.right()) && y > 0 {
+            if app.pointer.is_some_and(|(px, py)| py == y && px >= rr.x && px < rr.right()) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
                 let tip: Vec<String> = wins.iter().map(|w| {
                     let left = w.resets.map(|r| (r - now).max(0)).map(|s| {
@@ -2458,9 +2472,8 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                     }).unwrap_or_default();
                     format!("{} {:.0}% used{left}", w.label, w.used * 100.0)
                 }).collect();
-                let tip = format!(" {} ", tip.join("   "));
-                let tx = rx.min(r.right().saturating_sub(tip.width() as u16));
-                buf.set_string(tx, y - 1, &tip, Style::new().bg(pal.ink).fg(pal.ground));
+                // Shown in this row, in place of the actions: nothing ever covers the message line.
+                hover_tip = Some(tip.join("  ·  "));
             }
         }
         x += 1;
@@ -2468,6 +2481,11 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         x += 2;
     }
     edge = edge.saturating_sub(1);
+    if let Some(tip) = hover_tip {
+        buf.set_string(x, y, fit(&tip, edge.saturating_sub(x) as usize), base.fg(pal.ink));
+        let _ = right;
+        return hits;
+    }
     // Actions: full labels if they fit, icons alone if not.
     // Labelled buttons until the row is full; the rest live behind ⋯.
     for (icon, label, hit) in left {

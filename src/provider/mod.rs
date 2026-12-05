@@ -114,6 +114,8 @@ pub struct Spec {
     pub full: bool,
     /// Orchestrator: the agent only plans and delegates; kiln blocks its own tool use.
     pub orchestrate: bool,
+    /// One-tool mode: built-in tools off, kiln's python tool on.
+    pub python: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.

@@ -223,6 +223,22 @@ earliest reminder, so nothing ticks while you wait. kiln can't ring while it
 isn't running; reminders that came due while it was closed are flagged on the
 next launch.
 
+## Python mode (one tool)
+
+`/python`, or the λ row in Details, gives a room a single tool: `python`. It runs code in a persistent Python kernel that kiln keeps for that room, much like a Jupyter cell. This idea comes from [Unharnessed](https://unharnessed.dev).
+
+- **Variables stick.** Imports, helpers and big results stay in memory across calls, and also across the agent sleeping, resuming or switching model. Output over 20,000 characters is cut, so large results stay in variables instead of filling the context.
+- **Built-ins:**
+  - `bash(cmd)` starts a shell command in the background and returns a handle at once (`await h`, `h.tail()`, `h.kill()`).
+  - `sh(cmd)` runs a command to the end.
+  - `read(path, start, end)`, `write(path, text)` and `edit(path, old, new)` work with files.
+- **Approval.** Each cell shows its code and asks first, unless the room has full access.
+- **Enforcement per agent:**
+  - Claude: enforced. Its built-in tools are switched off (`--tools ""`).
+  - codex and agy: they keep their own shell, and the instructions ask them to use the kernel.
+- **With orchestrator mode on,** the main agent still only delegates, and the workers get the kernel.
+- **When the kernel ends.** It stops when you close the room or quit kiln, and ■ / ctrl-c interrupts a running cell.
+
 ## Orchestrator mode
 
 New rooms start as orchestrators: the main agent plans, briefs workers, reviews

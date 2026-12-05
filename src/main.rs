@@ -19,6 +19,7 @@ mod provider;
 mod store;
 mod theme;
 mod todo;
+mod kernel;
 mod ui;
 mod usage;
 
@@ -322,7 +323,8 @@ fn gate_verdict(v: &serde_json::Value) -> Option<String> {
         return None;
     }
     let tool = v["tool_name"].as_str().unwrap_or("");
-    if ORCHESTRATOR_TOOLS.contains(&tool) || tool.starts_with("mcp__kiln__") {
+    // The orchestrator plans; even kiln's Python kernel belongs to its workers.
+    if ORCHESTRATOR_TOOLS.contains(&tool) || (tool.starts_with("mcp__kiln__") && tool != "mcp__kiln__python") {
         return None;
     }
     Some(format!(
@@ -345,5 +347,7 @@ mod gate_tests {
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__agent_start"})).is_none());
         assert!(gate_verdict(&json!({"tool_name":"mcp__other__write"})).is_some());
         assert!(gate_verdict(&json!({"tool_name":"Bash","agent_id":"a1"})).is_none());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__python"})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__python","agent_id":"a1"})).is_none());
     }
 }

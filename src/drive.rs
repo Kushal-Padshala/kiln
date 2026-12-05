@@ -184,6 +184,15 @@ worker (a reviewer or a fixer) rather than doing it yourself.\n\
 }
 
 /// Told to workers of an orchestrator: do it, don't delegate further.
+/// Python mode (after Unharnessed): one tool, a kernel that keeps state between calls.
+pub const PYTHON: &str = "You work through ONE tool: `python` (mcp kiln), a persistent Python kernel rooted at the project. \
+Variables, imports and functions survive between calls, so build small helpers once and reuse them, and keep large output in variables \
+(print only what you need to read). Batch several steps into one cell: read files, edit, and run checks together. \
+Use bash(cmd) for programs (it returns a handle at once; `await` it for .exit_code and .output, or check .running/.tail()); \
+use sh(cmd) to run one to completion; read(path, a, b) gives numbered lines; edit(path, old, new) replaces exact text; write(path, text). \
+Don't hold the turn with long sleeps: start long commands with bash() and check the handle in a later cell. \
+Show the person what changed and the evidence (test output) in your reply.";
+
 pub const WORKER: &str = "You are a worker for an orchestrating agent. Do the task yourself with your tools; \
 start no subagents unless the task says to. End with a short report of what you did and found.";
 

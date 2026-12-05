@@ -53,6 +53,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         args.push("--allowedTools".into());
         args.push(crate::todo::allowed().map(|t| format!("mcp__kiln__{t}")).collect::<Vec<_>>().join(","));
     }
+    if spec.python {
+        // One tool: kiln's Python kernel (an MCP tool). An orchestrator keeps only what it plans with.
+        args.push("--tools".into());
+        args.push(if spec.orchestrate { "Agent,TodoWrite".into() } else { String::new() });
+    }
     if spec.orchestrate {
         // A PreToolUse hook (`kiln gate`) refuses every tool the main agent calls itself
         // except planning and delegation; subagents (which carry an agent_id) pass.
@@ -62,7 +67,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             args.push(json!({"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":cmd}]}]}}).to_string());
         }
     }
-    let mut p = Proc::start(command("claude", "claude", &args, &spec))?;
+    let mut cmd = command("claude", "claude", &args, &spec);
+    // Python cells (tests, builds) can run for minutes.
+    cmd.env("MCP_TOOL_TIMEOUT", "900000");
+    let mut p = Proc::start(cmd)?;
     p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
         .await?;
 

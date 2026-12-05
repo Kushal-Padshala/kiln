@@ -215,10 +215,13 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
 pub const AGENT_TOOLS: [&str; 3] = ["agent_start", "agent_wait", "side_chat"];
+/// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
+/// (unless the room has full access).
+pub const PY_TOOLS: [&str; 1] = ["python"];
 
 /// Every tool the agents may call without their own prompt.
 pub fn allowed() -> impl Iterator<Item = &'static str> {
-    TOOLS.iter().chain(AGENT_TOOLS.iter()).copied()
+    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).copied()
 }
 
 fn agent_tools() -> Value {
@@ -259,12 +262,23 @@ fn ask_kiln(req: Value) -> Result<String, String> {
 
 fn tools() -> Value {
     let mut t = base_tools();
-    if std::env::var_os("KILN_SOCK").is_some() {
+    let sock = std::env::var_os("KILN_SOCK").is_some();
+    if sock && std::env::var_os("KILN_AGENTS").is_some() {
         if let (Some(a), Some(b)) = (t.as_array_mut(), agent_tools().as_array()) {
             a.extend(b.iter().cloned());
         }
     }
+    if sock && std::env::var_os("KILN_PY").is_some() {
+        if let Some(a) = t.as_array_mut() {
+            a.push(python_tool());
+        }
+    }
     t
+}
+
+fn python_tool() -> Value {
+    json!({"name":"python","description":"Run Python in this room's persistent kernel (like a Jupyter cell). Variables, imports and functions you define stay for later calls, so build up helpers and keep big results in variables instead of printing them. Top-level await works. The value of the last line is shown; output over 20,000 characters is cut. Built in: bash(cmd, timeout=600) starts a shell command in the background and returns a handle at once (await it for .exit_code/.output, or use .running .tail(n) .poll() .kill()); sh(cmd) runs one to the end; read(path, start, end) gives numbered lines; write(path, text); edit(path, old, new) replaces exact text. Batch several steps into one cell. The working directory is the project.",
+      "inputSchema":{"type":"object","properties":{"code":{"type":"string","description":"Python source to run."}},"required":["code"]}})
 }
 
 fn base_tools() -> Value {
@@ -287,7 +301,7 @@ fn base_tools() -> Value {
 }
 
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
-    if AGENT_TOOLS.contains(&name) {
+    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) {
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
         let mut req = a.clone();
         req["op"] = json!(name);

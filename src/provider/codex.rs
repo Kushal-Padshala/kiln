@@ -30,7 +30,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
         let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
         let arr = a.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
         let envs = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect::<Vec<_>>().join(",");
-        for kv in [format!("mcp_servers.kiln.command={}", q(&exe)), format!("mcp_servers.kiln.args=[{arr}]"), format!("mcp_servers.kiln.env={{{envs}}}"), "mcp_servers.kiln.default_tools_approval_mode=\"approve\"".to_string()] {
+        for kv in [format!("mcp_servers.kiln.command={}", q(&exe)), format!("mcp_servers.kiln.args=[{arr}]"), format!("mcp_servers.kiln.env={{{envs}}}"), "mcp_servers.kiln.default_tools_approval_mode=\"approve\"".to_string(), "mcp_servers.kiln.tool_timeout_sec=900".to_string()] {
             args.push("-c".into());
             args.push(kv);
         }
