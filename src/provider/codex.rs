@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
-use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Window};
 
 const INIT: i64 = 1;
 const THREAD: i64 = 2;
@@ -134,9 +134,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                             }
                         }
                         Some(LIMITS) => {
-                            if let Some(pct) = v["result"]["rateLimits"]["primary"]["usedPercent"].as_f64() {
-                                emit.send(AgentEvent::Quota(format!("{pct:.0}% of plan window used")));
-                            }
+                            limits(&v["result"]["rateLimits"], &Direct(&emit));
                         }
                         Some(THREAD) => {
                             let t = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
@@ -295,12 +293,31 @@ impl Sink for Direct<'_> {
         self.0.send(ev)
     }
 }
+/// Codex reports a primary and secondary window; label each by its length.
+fn limits(r: &Value, emit: &dyn Sink) {
+    let mut out = Vec::new();
+    for k in ["primary", "secondary"] {
+        let w = &r[k];
+        let Some(pct) = w["usedPercent"].as_f64() else { continue };
+        let label = match w["windowDurationMins"].as_i64() {
+            Some(m) if m >= 1440 => format!("{}d", (m + 720) / 1440),
+            Some(m) if m >= 60 => format!("{}h", (m + 30) / 60),
+            Some(m) => format!("{m}m"),
+            None => k[..1].to_string(),
+        };
+        out.push(Window { label, used: (pct / 100.0).clamp(0.0, 1.0), resets: w["resetsAt"].as_i64() });
+    }
+    if !out.is_empty() {
+        emit.send(AgentEvent::Limits(out));
+    }
+}
+
 struct LaneSink<'a>(&'a Emitter, String);
 impl Sink for LaneSink<'_> {
     fn send(&self, ev: AgentEvent) {
         match ev {
             // Only the room's own turn has approvals to clear and a turn to end.
-            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } => {}
+            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Limits(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } => {}
             ev => self.0.send(AgentEvent::Lane { key: self.1.clone(), ev: Box::new(ev) }),
         }
     }
@@ -381,9 +398,7 @@ fn notification(method: &str, p: &Value, emit: &dyn Sink, turn_id: &mut Option<S
             }
         }
         "account/rateLimits/updated" => {
-            if let Some(pct) = p["rateLimits"]["primary"]["usedPercent"].as_f64() {
-                emit.send(AgentEvent::Quota(format!("{pct:.0}% of plan window used")));
-            }
+            limits(&p["rateLimits"], emit);
         }
         "error" => {
             if !p["willRetry"].as_bool().unwrap_or(false) {

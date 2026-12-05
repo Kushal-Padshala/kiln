@@ -615,7 +615,9 @@ pub struct App {
     /// Last model list each agent reported, kept on disk so the picker opens instantly.
     discovering: std::collections::HashSet<String>,
     pub hover_since: Instant,
-    catalog: HashMap<String, Vec<ModelInfo>>,
+    pub catalog: HashMap<String, Vec<ModelInfo>>,
+    /// Last plan-usage windows per agent, kept on disk so the rings show at launch.
+    pub limits: HashMap<String, Vec<crate::event::Window>>,
     /// Starred models, as "agent/model".
     stars: Vec<String>,
 }
@@ -709,6 +711,7 @@ impl App {
             discovering: Default::default(),
             hover_since: Instant::now(),
             catalog: read_json("models.json").unwrap_or_default(),
+            limits: read_json("limits.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
@@ -1627,6 +1630,14 @@ impl App {
                 }
             }
             AgentEvent::Quota(q) => t.quota = Some(q),
+            AgentEvent::Limits(w) => {
+                // Plan windows belong to the account, so every room of this agent shares them.
+                let name = t.meta.kind.name().to_string();
+                if self.limits.get(&name) != Some(&w) {
+                    self.limits.insert(name, w);
+                    write_json("limits.json", &self.limits);
+                }
+            }
             AgentEvent::Context { used, size } => t.ctx = Some((used, size)),
             AgentEvent::Models(m) => {
                 let name = t.meta.kind.name().to_string();

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
-use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
+use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Window};
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     let mut args: Vec<String> = [
@@ -240,6 +240,18 @@ fn handle(
             }
             if let Some(plan) = r["account"]["subscriptionType"].as_str() {
                 emit.send(AgentEvent::Quota(format!("{plan} plan")));
+            }
+        }
+        "rate_limit_event" => {
+            let w = &v["rate_limit_info"]["unifiedWindows"];
+            let mut out = Vec::new();
+            for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+                if let Some(u) = w[key]["utilization"].as_f64() {
+                    out.push(Window { label: label.into(), used: u.clamp(0.0, 1.0), resets: w[key]["resetsAt"].as_i64() });
+                }
+            }
+            if !out.is_empty() {
+                emit.send(AgentEvent::Limits(out));
             }
         }
         "stream_event" => {

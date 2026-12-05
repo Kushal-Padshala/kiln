@@ -25,8 +25,19 @@ pub struct ApprovalReq {
     pub allow: Option<Value>,
 }
 
+/// One rolling plan-usage window.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Window {
+    /// "5h", "7d"...
+    pub label: String,
+    /// 0.0..=1.0 of the window used.
+    pub used: f64,
+    /// Unix seconds when it resets.
+    pub resets: Option<i64>,
+}
+
 /// A model an agent offers, for the picker.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
@@ -66,6 +77,8 @@ pub enum AgentEvent {
     Spend { cost: f64, tokens: Option<u64> },
     /// Rate-limit / quota line for the status bar.
     Quota(String),
+    /// Plan usage windows (the subscription's rolling limits), account-wide.
+    Limits(Vec<Window>),
     /// Context window fill, when the agent reports it.
     Context { used: u64, size: u64 },
     /// Models the agent says it can switch to.

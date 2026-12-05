@@ -207,6 +207,23 @@ fn light(t: &Thread, app: &App) -> Light {
     }
 }
 
+/// A room's state as one coloured glyph on its own background: a turning
+/// spinner while it works, a pulsing ! when it needs you, ✕ failed, ● unread.
+fn state_mark(t: &crate::app::Thread, step: u64, pal: &Pal, base: Style) -> (&'static str, Style) {
+    if t.needs_you() {
+        let on = step % 8 < 5;
+        ("!", base.fg(if on { pal.signal } else { pal.beacon }).add_modifier(Modifier::BOLD))
+    } else if t.busy || t.starting {
+        (SPIN[(step % 8) as usize], base.fg(pal.beacon))
+    } else if t.failed {
+        ("✕", base.fg(pal.ember))
+    } else if t.unread {
+        ("●", base.fg(pal.glow))
+    } else {
+        ("·", base.fg(pal.haze))
+    }
+}
+
 /// Window colours: (background, text) for a light level.
 fn window(pal: &Pal, l: Light) -> (Color, Color) {
     match l {
@@ -374,22 +391,9 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
         let rr = Rect::new(r.x, y, w, 2);
         buf.set_style(rr, st);
-        let (hbg, hfg) = window(pal, light(t, app));
-        let cell = Style::new().bg(hbg).fg(hfg);
-        let (mark, mst) = if t.needs_you() {
-            ("!", cell.add_modifier(Modifier::BOLD))
-        } else if t.busy || t.starting {
-            (SPIN[(step % 8) as usize], cell)
-        } else if t.failed {
-            ("✗", cell)
-        } else if t.unread {
-            ("●", cell)
-        } else {
-            (" ", cell)
-        };
-        buf.set_string(r.x, y, " ", cell);
+        // State is a small coloured mark on the row, not a filled block.
+        let (mark, mst) = state_mark(t, step, pal, st);
         buf.set_string(r.x + 1, y, mark, mst);
-        buf.set_string(r.x, y + 1, "  ", cell);
         let when = clock(t.since.elapsed().as_secs());
         let tw = inner.saturating_sub(when.width() + 4);
         let title_st = if here || t.unread { st.add_modifier(Modifier::BOLD) } else { st };
@@ -1113,8 +1117,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let band = if in_focus || active { pal.wall } else { pal.ground };
     let hs = Style::new().bg(band).fg(pal.ink);
     buf.set_string(header.x, header.y, " ".repeat(header.width as usize), hs);
-    let (wbg, _) = window(pal, lightv);
-    buf.set_string(header.x, header.y, "  ", Style::new().bg(wbg));
+    let _ = lightv;
+    let (mark, mst) = state_mark(t, step, pal, hs);
+    buf.set_string(header.x + 1, header.y, mark, mst);
     let mut x = header.x + 3;
     let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
     let title = fit(&t.meta.title, (r.width as usize / 3).max(12));
@@ -1362,6 +1367,8 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
                 if let Some((text, at, st)) = &label {
                     if j - gap == *at {
                         let w = text.width() as u16;
+                        // A running tool's mark turns instead of sitting still.
+                        let text = if text == "◌" { SPIN[(step % 8) as usize] } else { text.as_str() };
                         buf.set_string((rx + g).saturating_sub(w + 2), y, text, *st);
                     }
                 }
@@ -1384,7 +1391,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             let sx = if spine { rx + g - 3 } else { body.x + margin };
             let tx = if spine { rx + g } else { sx + 2 };
             buf.set_string(sx, ly, SPIN[(step % 8) as usize], Style::new().fg(pal.beacon));
-            buf.set_string(tx, ly, &word, Style::new().fg(pal.dim));
+            shimmer(buf, tx, ly, &word, step, pal);
             if !t.queue.is_empty() {
                 let q = format!("· {} queued", t.queue.len());
                 buf.set_string(tx + word.width() as u16 + 2, ly, q, Style::new().fg(pal.dim));
@@ -2393,23 +2400,56 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         hits.push((Rect::new(tx, y, w, 1), hit));
         tx += w;
     }
-    // Who: agent · model ▾ opens the picker.
+    // Who: a living agent mark, the model, the effort, then the plan's usage rings.
+    // Mark and name open the picker; the rings open usage and explain themselves on hover.
     if let Some(t) = focused {
-        let mut who = t.meta.kind.name().to_string();
-        if let Some(m) = &t.meta.model {
-            who.push_str(" · ");
-            who.push_str(m);
+        let hue = pal.hue(&t.meta.kind);
+        let live = t.busy || t.starting;
+        let mark = agent_mark(&t.meta.kind, live, app.step());
+        let model = pretty_model(app, t);
+        let effort = t.meta.effort.clone()
+            .or_else(|| model_info(app, t).and_then(|m| m.default_effort.clone()))
+            .map(|e| title_case(&e)).unwrap_or_default();
+        let room = (edge.saturating_sub(x) as usize / 3).max(14);
+        let model = fit(&model, room.saturating_sub(4));
+        let x0 = x;
+        buf.set_string(x, y, mark, base.fg(if live { pal.beacon } else { hue }).add_modifier(Modifier::BOLD));
+        x += 2;
+        buf.set_string(x, y, &model, base.fg(pal.ink).add_modifier(Modifier::BOLD));
+        x += model.width() as u16;
+        if !effort.is_empty() && x + effort.width() as u16 + 2 < edge {
+            x += 1;
+            buf.set_string(x, y, &effort, base.fg(pal.dim));
+            x += effort.width() as u16;
         }
-        if let Some(e) = &t.meta.effort {
-            who.push_str(" · ");
-            who.push_str(e);
+        hits.push((Rect::new(x0, y, x - x0, 1), key(KeyCode::Char('p'), ctrl)));
+        let wins = app.limits.get(t.meta.kind.name()).filter(|w| !w.is_empty());
+        if let Some(wins) = wins.filter(|_| x + 6 < edge) {
+            x += 2;
+            let rx = x;
+            for (n, w) in wins.iter().enumerate() {
+                let c = if w.used >= 0.9 { pal.ember } else if n == 0 { pal.beacon } else { pal.dim };
+                buf.set_string(x, y, ring(w.used), base.fg(c));
+                x += 2;
+            }
+            let rr = Rect::new(rx, y, x - rx - 1, 1);
+            hits.push((rr, run("cost")));
+            if app.pointer.is_some_and(|(px, py)| py == y && px >= rr.x && px < rr.right()) && y > 0 {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                let tip: Vec<String> = wins.iter().map(|w| {
+                    let left = w.resets.map(|r| (r - now).max(0)).map(|s| {
+                        if s >= 86400 { format!(" · resets in {}d", (s + 43200) / 86400) }
+                        else if s >= 3600 { format!(" · resets in {}h {}m", s / 3600, s % 3600 / 60) }
+                        else { format!(" · resets in {}m", (s + 59) / 60) }
+                    }).unwrap_or_default();
+                    format!("{} {:.0}% used{left}", w.label, w.used * 100.0)
+                }).collect();
+                let tip = format!(" {} ", tip.join("   "));
+                let tx = rx.min(r.right().saturating_sub(tip.width() as u16));
+                buf.set_string(tx, y - 1, &tip, Style::new().bg(pal.ink).fg(pal.ground));
+            }
         }
-        let room = (edge.saturating_sub(x) as usize / 3).max(12);
-        let who = format!("{} ▾", fit(&who, room.saturating_sub(2)));
-        let w = who.width() as u16;
-        buf.set_string(x, y, &who, base.fg(pal.hue(&t.meta.kind)));
-        hits.push((Rect::new(x, y, w, 1), key(KeyCode::Char('p'), ctrl)));
-        x += w + 1;
+        x += 1;
         buf.set_string(x, y, "│", base.fg(pal.haze));
         x += 2;
     }
@@ -2429,6 +2469,86 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
     }
     let _ = right;
     hits
+}
+
+/// Dim text with a soft band of light sweeping left to right, about once a second.
+fn shimmer(buf: &mut Buffer, x: u16, y: u16, text: &str, step: u64, pal: &Pal) {
+    let n = text.chars().count() as i64;
+    let head = (step as i64 * 2) % (n + 10) - 4;
+    let mut cx = x;
+    for (k, ch) in text.chars().enumerate() {
+        let d = (k as i64 - head).abs() as f32;
+        let t = (1.0 - d / 4.0).max(0.0);
+        let c = crate::theme::mix(pal.dim, pal.ink, t);
+        let mut b = [0u8; 4];
+        buf.set_string(cx, y, ch.encode_utf8(&mut b), Style::new().fg(c));
+        cx += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+    }
+}
+
+/// The agent's mark: still when idle, a slow breathing cycle while it works.
+fn agent_mark(kind: &crate::provider::Kind, live: bool, step: u64) -> &'static str {
+    use crate::provider::Kind;
+    let frames: &[&str] = match kind {
+        Kind::Claude => &["✻", "✼", "✽", "✾", "✽", "✼"],
+        Kind::Codex => &["◇", "◈", "◆", "◈"],
+        _ => &["◦", "○", "◎", "●", "◎", "○"],
+    };
+    if live { frames[(step as usize) % frames.len()] } else { frames[0] }
+}
+
+/// A quarter-step pie: how full a usage window is, readable at a glance.
+fn ring(used: f64) -> &'static str {
+    match used {
+        u if u < 0.07 => "○",
+        u if u < 0.38 => "◔",
+        u if u < 0.63 => "◑",
+        u if u < 0.9 => "◕",
+        _ => "●",
+    }
+}
+
+/// The picker entry for the room's model (or the agent's default), without copying.
+fn model_info<'a>(app: &'a App, t: &'a crate::app::Thread) -> Option<&'a crate::event::ModelInfo> {
+    let list = if t.models.is_empty() { app.catalog.get(t.meta.kind.name())?.as_slice() } else { t.models.as_slice() };
+    let id = t.meta.model.as_deref().unwrap_or("default");
+    list.iter().find(|m| m.id == id)
+}
+
+/// "claude-opus-4-1" → the picker's display name if known, else "Opus 4.1".
+fn pretty_model(app: &App, t: &crate::app::Thread) -> String {
+    if let Some(m) = model_info(app, t) {
+        // Claude's descriptions lead with the real name ("Opus 5.5 · Best for…").
+        let head = m.desc.split(" · ").next().unwrap_or("");
+        if head.chars().any(|c| c.is_ascii_digit()) && head.len() <= 24 {
+            return head.to_string();
+        }
+        if !m.label.is_empty() {
+            return m.label.trim_end_matches(" (recommended)").to_string();
+        }
+    }
+    let Some(id) = t.meta.model.as_deref() else { return t.meta.kind.name().to_string() };
+    let core = id.trim_start_matches("claude-").trim_start_matches("models/");
+    let mut words: Vec<String> = Vec::new();
+    for part in core.split(['-', '_']) {
+        if part.chars().all(|c| c.is_ascii_digit()) && part.len() >= 6 { continue; }
+        match words.last_mut() {
+            Some(last) if part.chars().all(|c| c.is_ascii_digit()) && last.chars().last().is_some_and(|c| c.is_ascii_digit()) => {
+                last.push('.');
+                last.push_str(part);
+            }
+            _ => words.push(if part.eq_ignore_ascii_case("gpt") { "GPT".into() } else { title_case(part) }),
+        }
+    }
+    if words.is_empty() { id.to_string() } else { words.join(" ") }
+}
+
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 /// Click targets on the approval's last line, laid out as `approval_lines` draws it.
