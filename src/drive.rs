@@ -160,6 +160,33 @@ and get its answer back (agent_start; kiln sends you the reply when it finishes)
 agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
 chat with another agent, use these tools; don't do that agent's part yourself.";
 
+/// Orchestrator rooms: the main agent plans and coordinates; workers do every tool call.
+pub fn orchestrate(kind: &str, native: bool) -> String {
+    let how = if native {
+        "Hand each step to a subagent with the Agent tool (subagent_type general-purpose). Run independent steps \
+         in parallel with run_in_background, dependent ones in the foreground. For work another agent should do, \
+         use kiln's agent_start."
+            .to_string()
+    } else {
+        format!("Hand each step to a worker with kiln's agent_start tool (agent \"{kind}\" unless another agent fits better). \
+                 Workers run in parallel and kiln sends you each reply when it finishes; don't poll or wait on them.")
+    };
+    format!("You are the orchestrator of this room. You do not read, search, edit or run anything yourself; \
+kiln refuses those calls. Your job: understand the request, plan, delegate, review, and report.\n\
+- Plan first: split the work into steps a worker can finish alone.\n\
+- {how}\n\
+- Give every worker a self-contained brief: the goal, the files or area, constraints, and what to report back. \
+Workers can't see this conversation.\n\
+- When results come back, check them against the request. If something is missing or wrong, send a new focused \
+worker (a reviewer or a fixer) rather than doing it yourself.\n\
+- Finish with a short summary for the user: what changed, where, and anything they must decide.\n\
+- Simple questions you can answer from the conversation need no worker.")
+}
+
+/// Told to workers of an orchestrator: do it, don't delegate further.
+pub const WORKER: &str = "You are a worker for an orchestrating agent. Do the task yourself with your tools; \
+start no subagents unless the task says to. End with a short report of what you did and found.";
+
 pub const DELEGATE: &str = "When a task is big (several files, several independent steps, or a lot of reading), \
 split it into subagents that work in parallel, each with a clear self-contained brief, then check and combine \
 their results. Do small tasks yourself.";

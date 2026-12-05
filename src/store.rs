@@ -94,6 +94,10 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN auto INTEGER DEFAULT 0", []);
             db.execute_batch("PRAGMA user_version = 5")?;
         }
+        if v < 6 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN orchestrate INTEGER DEFAULT 0", []);
+            db.execute_batch("PRAGMA user_version = 6")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
         Ok(Store { db })
@@ -132,8 +136,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![
                 m.id as i64,
                 m.title,
@@ -154,7 +158,8 @@ impl Store {
                 m.delegate as i64,
                 m.drive.as_ref().and_then(|d| serde_json::to_string(d).ok()),
                 m.prior,
-                m.auto as i64
+                m.auto as i64,
+                m.orchestrate as i64
             ],
         )?;
         if let Some(from) = from {
@@ -195,7 +200,7 @@ impl Store {
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
             "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate
              FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
@@ -226,6 +231,7 @@ impl Store {
                     drive: r.get::<_, Option<String>>(17)?.and_then(|j| serde_json::from_str(&j).ok()),
                     prior: r.get::<_, Option<f64>>(18)?.unwrap_or(0.0),
                     auto: r.get::<_, Option<i64>>(19)?.is_some_and(|a| a != 0),
+                    orchestrate: r.get::<_, Option<i64>>(20)?.is_some_and(|a| a != 0),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -305,6 +311,7 @@ mod tests {
             stopped: false,
             delegate: false,
             auto: true,
+            orchestrate: true,
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![
@@ -316,6 +323,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0.title, "fix auth");
         assert!(got[0].0.bili);
+        assert!(got[0].0.orchestrate);
         assert!(!got[0].0.delegate);
         assert!(got[0].0.auto);
         assert_eq!(got[0].0.drive, m.drive);

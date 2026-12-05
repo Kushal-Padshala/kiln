@@ -104,6 +104,8 @@ pub struct ThreadMeta {
     pub delegate: bool,
     /// Full access: kiln allows this room's permission requests itself (lanes and helpers follow the room).
     pub auto: bool,
+    /// Orchestrator: the agent only plans and delegates; workers do every tool call.
+    pub orchestrate: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
 }
@@ -199,6 +201,8 @@ pub struct Thread {
     resumable: bool,
     /// The process was started with full access (codex takes its sandbox at start).
     full_proc: bool,
+    /// Orchestrator mode the running process was started with.
+    orch_proc: bool,
     /// Process stopped after sitting idle; the next message wakes it with resume.
     pub asleep: bool,
     sent_at: Option<Instant>,
@@ -307,6 +311,7 @@ impl Thread {
             pace: None,
             resumable: false,
             full_proc: false,
+            orch_proc: false,
             asleep: false,
             sent_at: None,
             first_at: None,
@@ -1347,6 +1352,32 @@ impl App {
         self.say(if on { "delegation on; big tasks go to subagents (from the next message)" } else { "delegation off" });
     }
 
+    /// This thread is an orchestrator room's main agent (not a helper, side chat or subagent).
+    fn orchestrating(&self, i: usize) -> bool {
+        let t = &self.threads[i];
+        t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none()
+    }
+
+    fn toggle_orchestrate(&mut self) {
+        let i = self.root_of(self.focus);
+        let t = &mut self.threads[i];
+        t.meta.orchestrate = !t.meta.orchestrate;
+        let on = t.meta.orchestrate;
+        // Tools and instructions are fixed at spawn: an idle process restarts (resuming) on the next message.
+        if t.tx.is_some() && !t.busy {
+            t.tx = None;
+            t.starting = false;
+            t.asleep = t.resumable;
+        }
+        let busy = t.busy;
+        self.save(i);
+        self.say(match (on, busy) {
+            (true, false) => "orchestrator on: the agent plans and delegates, workers do the work (from the next message)",
+            (true, true) => "orchestrator on after this turn",
+            (false, _) => "orchestrator off: the agent works directly again",
+        });
+    }
+
     fn say(&mut self, s: impl Into<String>) {
         self.flash = Some((s.into(), Instant::now()));
     }
@@ -1563,6 +1594,17 @@ impl App {
                 self.reload_todos();
             }
             AgentEvent::Approval(mut req) => {
+                // An orchestrator (codex, ACP) runs read-only: kiln refuses what it asks to do itself.
+                if req.allow.is_some() && self.orchestrating(i) && !matches!(self.threads[i].meta.kind, Kind::Claude) {
+                    if let Some(no) = req.choices.iter().find(|c| c.key == 'n').map(|c| c.value.clone()) {
+                        let t = &mut self.threads[i];
+                        t.push(Block::Notice(format!("refused · {} · orchestrator hands this to a worker", provider::one_line(&req.title, 80))));
+                        if let Some(tx) = &t.tx {
+                            let _ = tx.send(Cmd::Answer { token: req.token, value: no });
+                        }
+                        return;
+                    }
+                }
                 if req.allow.is_some() && self.auto_of(i) {
                     self.auto_answer(i, req);
                     return;
@@ -1590,7 +1632,7 @@ impl App {
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
                 // Full access changed mid-turn: codex restarts (resuming) with the new sandbox next time.
-                if matches!(t.meta.kind, Kind::Codex) && t.resumable && t.full_proc != auto_now {
+                if t.resumable && ((matches!(t.meta.kind, Kind::Codex) && t.full_proc != auto_now) || (t.tx.is_some() && t.orch_proc != t.meta.orchestrate)) {
                     t.tx = None;
                     t.asleep = true;
                 }
@@ -1723,6 +1765,7 @@ impl App {
             stopped: false,
                     delegate: true,
                     auto: false,
+                    orchestrate: false,
                     drive: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
@@ -1875,7 +1918,15 @@ impl App {
         if t.tx.is_some() {
             return;
         }
-        let mut instructions = t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default();
+        // Orchestrator rooms plan and delegate; helpers of anyone do the work themselves.
+        let orchestrate = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        let mut instructions = if orchestrate {
+            crate::drive::orchestrate(t.meta.kind.name(), matches!(t.meta.kind, Kind::Claude))
+        } else if t.delegated.is_some() {
+            crate::drive::WORKER.to_string()
+        } else {
+            t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
+        };
         if t.meta.session.is_none() {
             if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
                 instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
@@ -1894,6 +1945,7 @@ impl App {
             instructions: (!instructions.is_empty()).then_some(instructions),
             link: Vec::new(),
             full: false,
+            orchestrate,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
@@ -1901,6 +1953,7 @@ impl App {
         let mut spec = spec;
         spec.full = self.auto_of(i);
         self.threads[i].full_proc = spec.full;
+        self.threads[i].orch_proc = spec.orchestrate;
         if !delegated {
             if let Some(sock) = self.socket() {
                 spec.link = vec![("KILN_SOCK".into(), sock.display().to_string()), ("KILN_ROOM".into(), room.to_string())];
@@ -1938,6 +1991,15 @@ impl App {
     }
 
     fn send_as(&mut self, i: usize, text: String, images: Vec<String>, notice: Option<String>) {
+        // Orchestrator mode is fixed at spawn: a process started under the other mode
+        // (for example before the room's first message) restarts first.
+        let t = &mut self.threads[i];
+        let want = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        if t.tx.is_some() && !t.busy && t.orch_proc != want {
+            t.tx = None;
+            t.starting = false;
+            t.asleep = t.resumable;
+        }
         self.ensure_running(i);
         let bucket = self.bucket();
         let t = &mut self.threads[i];
@@ -2033,6 +2095,7 @@ impl App {
             stopped: false,
             delegate: true,
             auto: false,
+            orchestrate: true, // new rooms plan and delegate; the toggle turns it off
             drive: None,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
@@ -2271,6 +2334,7 @@ impl App {
             stopped: false,
                 delegate: true,
                 auto: false,
+                orchestrate: false,
                 drive: None,
             },
             Vec::new(),
@@ -2369,14 +2433,17 @@ impl App {
                     return json!({"error": format!("no agent called {name:?}; signed in here: {}", ready.join(", "))});
                 };
                 let live = self.delegs.values().filter(|d| d.room == room && matches!(d.state, DState::Asking | DState::Running)).count();
-                if live >= 3 {
-                    return json!({"error": "three helpers are already running for this room; wait for one to finish"});
+                let orch = self.threads[i].meta.orchestrate;
+                let cap = if orch { 6 } else { 3 };
+                if live >= cap {
+                    return json!({"error": format!("{cap} helpers are already running for this room; wait for one to finish")});
                 }
                 let n = self.next_deleg;
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
                 self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
-                if self.trusted.contains(&(room, kind.name().to_string())) {
+                // Choosing orchestrator mode is the person's consent to delegation.
+                if orch || self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {}: {}", kind.name(), provider::one_line(&task, 80))));
                     self.delegate_answer(n, true);
                     return json!({"text": format!("Request {n} started ({} is allowed in this room). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())});
@@ -2500,6 +2567,7 @@ impl App {
             stopped: false,
                 delegate: false,
                 auto: false,
+                orchestrate: false,
                 drive: None,
             },
             Vec::new(),
@@ -2739,6 +2807,7 @@ impl App {
             stopped: false,
             delegate: true,
             auto: false,
+            orchestrate: false,
             drive: None,
         };
         let mut t = Thread::new(meta, blocks, true);
@@ -3179,7 +3248,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -4214,6 +4283,7 @@ impl App {
             "goal" => self.start_drive(&rest, false),
             "drive" => self.drive_cmd(&rest),
             "delegate" => self.toggle_delegate(),
+            "orchestrate" | "orch" => self.toggle_orchestrate(),
             "auto" => {
                 let on = !self.auto_of(self.focus);
                 self.set_auto(self.focus, on);

@@ -93,6 +93,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("kiln [dir] [--night|--day] [--ephemeral]\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
+            "gate" => return gate(),
             "mcp" => {
                 let a: Vec<String> = std::env::args().collect();
                 let project = a.iter().position(|x| x == "--project").and_then(|i| a.get(i + 1)).cloned();
@@ -296,4 +297,53 @@ fn ring(notify: &mut Vec<String>) {
     let mut so = std::io::stdout();
     let _ = so.write_all(out.as_bytes());
     let _ = so.flush();
+}
+
+/// Claude PreToolUse hook for orchestrator rooms: the main agent may plan, ask and
+/// delegate; any other tool it calls itself is refused with a pointer to the Agent tool.
+/// Subagents' calls carry an `agent_id` and always pass.
+fn gate() -> anyhow::Result<()> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    if let Some(reason) = gate_verdict(&v) {
+        println!("{}", serde_json::json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}}));
+    }
+    Ok(())
+}
+
+const ORCHESTRATOR_TOOLS: &[&str] = &[
+    "Agent", "Task", "TodoWrite", "ToolSearch", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode",
+    "SendMessage", "TaskOutput", "TaskStop", "KillShell", "Skill",
+];
+
+fn gate_verdict(v: &serde_json::Value) -> Option<String> {
+    if v["agent_id"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    let tool = v["tool_name"].as_str().unwrap_or("");
+    if ORCHESTRATOR_TOOLS.contains(&tool) || tool.starts_with("mcp__kiln__") {
+        return None;
+    }
+    Some(format!(
+        "This room is in orchestrator mode: you plan and delegate, subagents do the work. \
+         Don't call {tool} yourself; give the step to a subagent with the Agent tool \
+         (a self-contained brief, run_in_background for parallel work) or to another agent with agent_start."
+    ))
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::gate_verdict;
+    use serde_json::json;
+
+    #[test]
+    fn orchestrator_may_only_delegate() {
+        assert!(gate_verdict(&json!({"tool_name":"Bash"})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"Edit","agent_id":""})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"Agent"})).is_none());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__agent_start"})).is_none());
+        assert!(gate_verdict(&json!({"tool_name":"mcp__other__write"})).is_some());
+        assert!(gate_verdict(&json!({"tool_name":"Bash","agent_id":"a1"})).is_none());
+    }
 }

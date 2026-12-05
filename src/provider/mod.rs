@@ -112,6 +112,8 @@ pub struct Spec {
     pub link: Vec<(String, String)>,
     /// Full access: the user chose to be asked nothing (codex then starts unsandboxed).
     pub full: bool,
+    /// Orchestrator: the agent only plans and delegates; kiln blocks its own tool use.
+    pub orchestrate: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.

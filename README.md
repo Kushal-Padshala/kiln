@@ -223,6 +223,29 @@ earliest reminder, so nothing ticks while you wait. kiln can't ring while it
 isn't running; reminders that came due while it was closed are flagged on the
 next launch.
 
+## Orchestrator mode
+
+New rooms start as orchestrators: the main agent plans, briefs workers, reviews
+what comes back and reports; workers do every read, edit and command. The
+header shows **◈ orchestrator**; click it (or the row in Details, or
+`/orchestrate`) to switch a room back to working directly. Changing it restarts
+the agent between turns, resuming its session.
+
+- **claude** is held to it: kiln installs a `PreToolUse` hook (`kiln gate`) that
+  refuses any tool call from the main agent except delegation and planning
+  tools (Agent, TodoWrite, kiln's tools, questions). Subagents run with their
+  normal tools and show up as lanes.
+- **codex** runs read-only (`read-only` sandbox) and is told to hand each step to
+  a codex worker through kiln's `agent_start`; anything it still asks to run is
+  refused.
+- **ACP agents (agy and others)** are told the same and any permission they ask
+  for is refused; a tool their agent runs without asking cannot be stopped.
+
+Workers follow the room's permission mode (asks first or full access), never
+more. Up to six run at once per room, and kiln wakes the orchestrator with each
+result, so it never polls. Briefing and reviewing every step costs more tokens
+than doing the work directly; turn it off for quick edits.
+
 ## Loops and goals
 
 Two ways to keep an agent working without you typing. Both are buttons
@@ -318,6 +341,7 @@ composer for editing). Still keyboard-only: composer editing keys and history
 /loop [10m] [x6] <prompt>        send a prompt again on a timer or after each turn
 /goal [x8] <goal> [check: <cmd>] work until the check passes (or GOAL MET)
 /loop pause|resume|stop  ·  /delegate   big tasks to subagents on/off
+/orchestrate   main agent only plans and delegates (on for new rooms)
 /split  /image <path>  /copy
 /diff  /commit <msg>  /push  /pr     review and ship from the thread's tree
 /rename <title>  /close  /day  /night  /quit

@@ -983,6 +983,16 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             hits.push((Rect::new(x, y, w, 1), Hit::Run("delegate".into())));
             y += 1;
         }
+        if y < bottom {
+            let on = t.meta.orchestrate;
+            let (m, ms) = if on { ("◈", dim.fg(pal.ok)) } else { ("◇", dim) };
+            buf.set_string(x, y, m, ms);
+            buf.set_string(x + 2, y, fit("Orchestrate: workers do all the work", wu.saturating_sub(8)), ink);
+            let sw = if on { " on " } else { " off " };
+            buf.set_string(x + w - sw.width() as u16, y, sw, btn);
+            hits.push((Rect::new(x, y, w, 1), Hit::Run("orchestrate".into())));
+            y += 1;
+        }
         y += 1;
     }
 
@@ -1196,6 +1206,10 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         lead.push((" ⚡ full access ".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
     } else if t.meta.lane.is_none() {
         lead.push((" asks first ".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
+    }
+    // Orchestrator rooms say so (a click turns it off); other rooms keep the header quiet.
+    if t.meta.orchestrate && t.meta.parent.is_none() && t.delegated.is_none() {
+        lead.push((" ◈ orchestrator ".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
     }
     if open > 0 || ringing {
         let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };

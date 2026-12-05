@@ -15,7 +15,15 @@ const LIMITS: i64 = 4;
 
 pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     // Full access: codex asks nothing and is not sandboxed; otherwise it asks before leaving the workspace.
-    let (policy, sandbox) = if spec.full { ("never", "danger-full-access") } else { ("on-request", "workspace-write") };
+    // An orchestrator reads but never writes: every command outside the trusted read-only set asks,
+    // and kiln declines those for it, so the work goes to helpers.
+    let (policy, sandbox) = if spec.orchestrate {
+        ("untrusted", "read-only")
+    } else if spec.full {
+        ("never", "danger-full-access")
+    } else {
+        ("on-request", "workspace-write")
+    };
     let mut args = vec!["app-server".to_string()];
     // kiln's todo/reminder tools as an extra MCP server (TOML values via -c).
     if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
