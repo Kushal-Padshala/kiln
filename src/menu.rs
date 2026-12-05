@@ -45,6 +45,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("rename", "", "<title>", "rename this room"),
     ("close", "x", "", "close this room"),
     ("day", "", "", "light theme"),
+    ("scene", "", "", "show or hide the landscape behind the room"),
     ("night", "", "", "dark theme"),
     ("help", "", "", "every command and key"),
     ("quit", "q", "", "leave"),

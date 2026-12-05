@@ -670,6 +670,10 @@ pub struct App {
     /// Everything else clickable in the last frame. Later entries sit on top.
     pub hits: Vec<(Rect, Hit)>,
     pub pointer: Option<(u16, u16)>,
+    /// The backdrop landscape: on unless turned off with `/scene` or KILN_SCENE=off.
+    pub scenery: bool,
+    pub look: crate::scene::Look,
+    look_at: Instant,
     pub split_percent: u16,
     resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
@@ -773,6 +777,9 @@ impl App {
             new_open: false,
             hits: Vec::new(),
             pointer: None,
+            scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
+            look: crate::scene::Look::default(),
+            look_at: Instant::now(),
             split_percent: 50, resizing: None,
             drag: None,
             glide_at: None,
@@ -852,6 +859,25 @@ impl App {
 
 
     /// Anything changing on screen with time? Only then does the main loop tick.
+    /// Move the backdrop's camera: it pans with the transcript and drifts only
+    /// while an agent works, so a still screen stays still.
+    pub fn tick_look(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.look_at).as_secs_f32().min(0.25);
+        self.look_at = now;
+        let working = self.threads.iter().any(|t| t.busy);
+        if working {
+            self.look.drift += dt;
+        }
+        let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
+        // Warmth eases in on the frames that are drawn anyway.
+        self.look.warm += (target - self.look.warm) * (1.0 - (-dt / 0.6).exp());
+        if !working && (self.look.warm - target).abs() < 0.02 {
+            self.look.warm = target;
+        }
+        self.look.pan = self.focused().map_or(0.0, |t| t.shown);
+    }
+
     pub fn animating(&self) -> bool {
         let b = self.bucket();
         self.flash.is_some()
@@ -4994,6 +5020,10 @@ impl App {
             }
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),
+            "scene" => {
+                self.scenery = !self.scenery;
+                self.say(if self.scenery { "landscape on" } else { "landscape off" });
+            }
             "quit" => self.quit = true,
             _ => {
                 let mut help: Vec<String> = menu::COMMANDS

@@ -32,6 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.buffer_mut().set_string(area.x, area.y, "kiln needs a bigger window", Style::new().fg(pal.ink));
         return;
     }
+    app.tick_look();
     app.panes.clear();
     app.rooms.clear();
     app.hits.clear();
@@ -43,6 +44,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             return;
         }
         draw_welcome(f.buffer_mut(), area, app, &pal);
+        if app.scenery {
+            paint_welcome(f.buffer_mut(), area, app.look, &pal);
+        }
         if let Some(button) = app.hovered_control() {
             let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
             for y in button.top()..button.bottom() {
@@ -818,6 +822,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let input = Rect::new(bx, y, bw, input_h);
     let ctrl_r = Rect::new(bx, y + input_h, bw, ctrl_h);
 
+    let scenic = matches!(body, Body::Room(..)) && rd.gutter > 0 && app.scenery;
     let buf = f.buffer_mut();
     match body {
         Body::Room(i, tabs) => {
@@ -878,6 +883,9 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         let ah = approval_hits(app, i, appr.x, appr.y + last as u16, appr.width);
         app.hits.extend(ah);
     }
+    if scenic {
+        paint_margins(buf, r, body_r.y + 1, rd.x, rd.x + rd.gutter + rd.text, app.look, pal);
+    }
     if !live {
         return None;
     }
@@ -902,6 +910,23 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let (cx, cy) = cur;
     let cy = cy.saturating_sub(skip as u16);
     Some(Position::new(input.x + pad + cx, input.y + cy.min(input_h - 1)))
+}
+
+/// The landscape behind the room. Slabs, code and the composer float over it;
+/// across the reading column it is a faint glass so text stays crisp, and it
+/// comes up to full strength toward the window edges.
+fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal) {
+    if r.height < 8 {
+        return;
+    }
+    let glass = 0.34f32;
+    let fade = 12.0f32;
+    crate::scene::paint(buf, r, pal, look, 0.5, Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top)), |x, y| {
+        let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
+        let v = ((y - top) as f32 / 3.0).min(1.0);
+        let t = (d / fade).clamp(0.0, 1.0);
+        (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v
+    });
 }
 
 /// Summarize the focused room; drill-down rows open the existing detail views.
@@ -2067,6 +2092,26 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     if let Some((text, _)) = &app.flash {
         put(buf, Rect::new(x, fy.saturating_sub(1), w, 1), text, base.fg(pal.signal));
     }
+}
+
+/// The welcome screen stands in front of the whole landscape; its text column
+/// stays clear from the first written row to the last.
+fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal) {
+    let w = r.width.saturating_sub(4).min(76);
+    let x0 = r.x + (r.width - w) / 2;
+    let x1 = x0 + w;
+    let foot = r.bottom() - 1;
+    let used: Vec<u16> = (r.top()..foot).filter(|&y| !crate::scene::blank_row(buf, y, x0, x1, pal.ground)).collect();
+    let (first, last) = (used.first().copied().unwrap_or(foot), used.last().copied().unwrap_or(foot));
+    crate::scene::paint(buf, r, pal, look, 0.62, Rect::new(r.x, r.y, r.width, foot - r.y), |x, y| {
+        let inside = x + 3 >= x0 && x < x1 + 3;
+        if inside && y + 1 >= first && y <= last + 1 {
+            return 0.0;
+        }
+        let dx = if x < x0 { (x0 - x) as f32 } else if x >= x1 { (x - x1 + 1) as f32 } else { 0.0 };
+        let dy = if y < first { (first - y) as f32 } else if y > last { (y - last) as f32 } else { 0.0 };
+        if inside { (dy / 3.0).min(1.0) } else { (dx / 5.0).min(1.0).max((dy / 3.0).min(1.0)) }
+    });
 }
 
 fn put(buf: &mut Buffer, r: Rect, text: &str, style: Style) {

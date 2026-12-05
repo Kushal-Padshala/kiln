@@ -466,3 +466,12 @@ Onboarding can be checked without provider accounts with
 `python3 bench/onboarding.py`, which covers connection
 reuse, native login handoff, and cancellation. It uses isolated data and fake
 providers. Set `KILN_QA_PREVIEW_DIR` to export terminal captures.
+
+## The landscape
+
+Behind every room and the welcome screen sits a dusk landscape: three ridgelines, a moon (a low sun in day mode) and stars, ordered-dithered into half-block pixels. Slabs, code and the composer float above it; across the reading column it is a faint glass so text stays crisp.
+
+- **Parallax:** scrolling the transcript pans the near ridge fastest and the far one barely.
+- **Alive while agents work:** the ridges drift and the horizon warms toward kiln orange while the focused room is working; it cools when the turn ends.
+- **Free at rest:** rendered pixels are cached and only re-rendered when the camera moves, so idle CPU stays at 0%.
+- Toggle it with `/scene`, or start with `KILN_SCENE=off`.
