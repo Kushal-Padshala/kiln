@@ -171,8 +171,18 @@ pub fn system(cwd: &std::path::Path, model: &str, own_tools: bool) -> String {
     } else {
         "Use the tools you are given."
     };
-    format!("You are a coding agent working in kiln, a terminal workspace where a person works with several agents. kiln is your harness: it runs your tools, asks the person for approval, shows your work, and tracks changes.\n\n# Environment\n- Working folder: {}\n- Git repository: {}\n- Platform: {}\n- Date: {date}\n- Model: {model}\n\n# Tools\n{tools}\n\n# How to work\n- Do what was asked: no more, no less. Ask only when a choice is genuinely the person's.\n- Look before you change: read the relevant code and follow its conventions, libraries and style.\n- Make the change, then check it (build, tests, or running it). Say plainly if you couldn't check.\n- Never commit, push, delete data or touch files outside the project unless asked.\n- Keep replies short and concrete: what changed, where (path:line), and the evidence. Use Markdown; code in fenced blocks.",
-        cwd.display(), if git { "yes" } else { "no" }, std::env::consts::OS)
+    // Project instructions are read by kiln (the same files for every agent); the CLIs' own
+    // global memory, skills and instruction files stay out of kiln-harnessed rooms.
+    let mut project = String::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        if let Ok(t) = std::fs::read_to_string(cwd.join(name)) {
+            let t: String = t.chars().take(12_000).collect();
+            project.push_str(&format!("\n\n# Project instructions ({name})\n{}", t.trim()));
+        }
+    }
+    let base = format!("You are a coding agent working in kiln, a terminal workspace where a person works with several agents. kiln is your harness: it runs your tools, asks the person for approval, shows your work, and tracks changes.\n\n# Environment\n- Working folder: {}\n- Git repository: {}\n- Platform: {}\n- Date: {date}\n- Model: {model}\n\n# Tools\n{tools}\n\n# How to work\n- Do what was asked: no more, no less. Ask only when a choice is genuinely the person's.\n- Look before you change: read the relevant code and follow its conventions, libraries and style.\n- Make the change, then check it (build, tests, or running it). Say plainly if you couldn't check.\n- Never commit, push, delete data or touch files outside the project unless asked.\n- Keep replies short and concrete: what changed, where (path:line), and the evidence. Use Markdown; code in fenced blocks.",
+        cwd.display(), if git { "yes" } else { "no" }, std::env::consts::OS);
+    base + &project
 }
 
 /// Orchestrator rooms: the main agent plans and coordinates; workers do every tool call.

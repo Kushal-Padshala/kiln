@@ -56,6 +56,9 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         }
         args.push("--system-prompt".into());
         args.push(sys);
+        // Keep the CLI's own global memory, CLAUDE.md files, skills and MCP servers out.
+        args.push("--disable-slash-commands".into());
+        args.push("--strict-mcp-config".into());
     }
     if own_tools && !spec.link.is_empty() {
         args.push("--tools".into());
@@ -86,6 +89,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut cmd = command("claude", "claude", &args, &spec);
     // Python cells (tests, builds) can run for minutes.
     cmd.env("MCP_TOOL_TIMEOUT", "900000");
+    if !spec.native {
+        cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+    }
     let mut p = Proc::start(cmd)?;
     p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
         .await?;

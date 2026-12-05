@@ -54,7 +54,10 @@ pub fn preview(name: &str, a: &Value) -> String {
     match name {
         "bash" => cut(g("command")),
         "write" => format!("{}\n{}", g("path"), cut(g("content"))),
-        "edit" => format!("{}\n- {}\n+ {}", g("path"), cut(g("old")).replace('\n', "\n- "), cut(g("new")).replace('\n', "\n+ ")),
+        "edit" => {
+            let side = |t: &str, m: &str| cut(t).trim_end_matches('\n').lines().map(|l| format!("{m} {l}")).collect::<Vec<_>>().join("\n");
+            format!("{}\n{}\n{}", g("path"), side(g("old"), "-"), side(g("new"), "+"))
+        }
         _ => summary(name, a),
     }
 }

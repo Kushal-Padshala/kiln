@@ -43,6 +43,20 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
             args.push(kv.into());
         }
     }
+    if !spec.native {
+        // Keep codex's global memories, skills and AGENTS.md files out; kiln's prompt carries the project's.
+        for kv in ["features.memories=false", "features.skill_search=false", "project_doc_max_bytes=0"] {
+            args.push("-c".into());
+            args.push(kv.into());
+        }
+        // codex has no switch for its global skills catalog; turn each skill off by path.
+        let skills = global_skills();
+        if !skills.is_empty() {
+            let list = skills.iter().map(|p| format!("{{path={},enabled=false}}", serde_json::to_string(p).unwrap_or_default())).collect::<Vec<_>>().join(",");
+            args.push("-c".into());
+            args.push(format!("skills.config=[{list}]"));
+        }
+    }
     let base: Option<String> = (!spec.native).then(|| crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools));
     let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
@@ -438,4 +452,30 @@ fn changed_paths(it: &Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default()
+}
+
+/// Every SKILL.md in the user's global skill folders (as written and resolved).
+fn global_skills() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return Vec::new() };
+    let mut out = Vec::new();
+    fn walk(d: &std::path::Path, depth: u8, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| n == "SKILL.md") {
+                out.push(p.display().to_string());
+                if let Ok(c) = std::fs::canonicalize(&p) {
+                    out.push(c.display().to_string());
+                }
+            } else if depth > 0 && p.is_dir() {
+                walk(&p, depth - 1, out);
+            }
+        }
+    }
+    for root in [".agents/skills", ".codex/skills", ".codex/plugins"] {
+        walk(&home.join(root), 7, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
