@@ -71,6 +71,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if !app.threads.is_empty() {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        // No sidebar: the newest card sits above the room, so a decision is never hidden.
+        if area.height >= 20 && matches!(app.view, View::Chat) {
+            let cw = main.width.saturating_sub(4).min(64);
+            let r = Rect::new(main.x + (main.width - cw) / 2, main.y + 1, cw, (main.height / 2).min(12));
+            let end = draw_cards(f.buffer_mut(), r, app, &pal, pal.ground);
+            if end > r.y {
+                main = Rect::new(main.x, end, main.width, main.bottom().saturating_sub(end));
+            }
+        }
     }
     // In a room the controls live inside the composer; other views keep a toolbar row.
     let inside = matches!(app.view, View::Chat) && !app.launcher && !app.threads.is_empty();
@@ -254,6 +263,120 @@ impl Pal {
     }
 }
 
+/// Words to lines of at most `w` columns (long words are cut).
+fn words(s: &str, w: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let word = fit(word, w);
+        if !cur.is_empty() && cur.width() + 1 + word.width() > w {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Open cards as a stack: who asks and when, the question, the facts, what they'd
+/// do, and the four answers as buttons. Returns the row below the stack.
+fn draw_cards(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side: Color) -> u16 {
+    let now = crate::todo::now();
+    let open: Vec<usize> = (0..app.cards.len()).filter(|&k| app.cards[k].open(now)).collect();
+    if open.is_empty() || r.height < 6 || r.width < 20 {
+        return r.y;
+    }
+    let w = r.width as usize;
+    let card_bg = pal.wall;
+    let base = Style::new().bg(card_bg).fg(pal.ink);
+    let mut y = r.y;
+    let head = Style::new().bg(side).fg(pal.dim);
+    buf.set_string(r.x, y, "FOR YOU", head);
+    let n = format!("{}", open.len());
+    buf.set_string(r.x + 8, y, n, Style::new().bg(side).fg(pal.signal).add_modifier(Modifier::BOLD));
+    y += 1;
+    let mut shown = 0;
+    for &k in &open {
+        let c = app.cards[k].clone();
+        let (who, kind) = app
+            .threads
+            .iter()
+            .find(|t| t.meta.id == c.room)
+            .map(|t| (t.meta.title.trim_start_matches("⟳ ").to_string(), Some(t.meta.kind.clone())))
+            .unwrap_or_else(|| ("agent".into(), None));
+        let q = words(&c.question, w - 2);
+        let q = &q[..q.len().min(3)];
+        let facts: Vec<String> = c.bullets.iter().take(4).map(|b| fit(&format!("· {b}"), w - 2)).collect();
+        let rec = (!c.recommend.trim().is_empty()).then(|| fit(&format!("→ {}", c.recommend.trim()), w - 2));
+        let h = 1 + q.len() + facts.len() + usize::from(rec.is_some()) + 2 + 1;
+        if y as usize + h > r.bottom() as usize {
+            break;
+        }
+        let top = y;
+        buf.set_style(Rect::new(r.x, y, r.width, h as u16 - 1), base);
+        // Who and when, clickable to open their room.
+        let age = clock((now - c.at).max(0) as u64);
+        let mark = kind.as_ref().map_or("◦", |k| agent_mark(k, false, 0));
+        let who = fit(&format!("{mark} {who}"), w.saturating_sub(age.width() + 3));
+        buf.set_string(r.x + 1, y, &who, base.fg(pal.dim));
+        buf.set_string(r.x + r.width - 1 - age.width() as u16, y, &age, base.fg(pal.haze));
+        app.hits.push((Rect::new(r.x, y, r.width, 1), Hit::Card(c.id, "open")));
+        y += 1;
+        for l in q {
+            buf.set_string(r.x + 1, y, l, base.fg(pal.ink).add_modifier(Modifier::BOLD));
+            y += 1;
+        }
+        for f in &facts {
+            buf.set_string(r.x + 1, y, f, base.fg(pal.dim));
+            y += 1;
+        }
+        if let Some(rec) = &rec {
+            buf.set_string(r.x + 1, y, rec, base.fg(pal.glow));
+            y += 1;
+        }
+        y += 1;
+        // The four answers, spread across the card: no and reply on the left, later and yes on the right.
+        let replying = app.replying == Some(c.id);
+        let btns: [(&str, &'static str); 4] = [("← no", "no"), ("↑ reply", "reply"), ("↓ later", "later"), ("yes →", "yes")];
+        let total: usize = btns.iter().map(|b| b.0.width()).sum();
+        // Tight cards lose the side padding before the buttons touch.
+        let pad = usize::from(w >= total + 3 + 2);
+        let gap = (w.saturating_sub(2 * pad + total) / 3).max(1);
+        let mut bx = r.x + pad as u16;
+        for (i, (lbl, what)) in btns.iter().enumerate() {
+            let st = match *what {
+                "yes" => base.fg(pal.ok).add_modifier(Modifier::BOLD),
+                "reply" if replying => base.fg(pal.signal).add_modifier(Modifier::BOLD),
+                "no" => base.fg(pal.ink),
+                _ => base.fg(pal.dim),
+            };
+            let bw = lbl.width() as u16;
+            let at = if i == 3 { (r.x + r.width - pad as u16 - bw).max(bx) } else { bx };
+            buf.set_string(at, y, lbl, st);
+            app.hits.push((Rect::new(at, y, bw, 1), Hit::Card(c.id, what)));
+            bx = at + bw + gap as u16;
+        }
+        y += 1;
+        let _ = top;
+        y += 1; // a breath between cards
+        shown += 1;
+        if shown == 2 {
+            break;
+        }
+    }
+    if open.len() > shown && y < r.bottom() {
+        let more = format!("+{} more", open.len() - shown);
+        buf.set_string(r.x, y, more, Style::new().bg(side).fg(pal.dim));
+        y += 1;
+    }
+    y + 1
+}
+
 fn clock(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -278,8 +401,10 @@ fn shelf(app: &App, i: usize) -> usize {
         1
     } else if t.unread || t.failed {
         2
-    } else {
+    } else if t.meta.standing.is_some() {
         3
+    } else {
+        4
     }
 }
 
@@ -343,8 +468,16 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                 y += 1;
             }
         }
+        if y + 2 < r.bottom() {
+            buf.set_string(x, y, " ⟳ a standing agent", base.fg(pal.dim));
+            app.hits.push((Rect::new(x, y, inner as u16, 1), Hit::Type("/agent every 30m ".into())));
+            y += 1;
+        }
         y += 1;
     }
+
+    // Cards: decisions agents brought you, above everything else.
+    y = draw_cards(buf, Rect::new(x, y, inner as u16, r.bottom().saturating_sub(y + 8)), app, pal, side);
 
     // Rooms by shelf.
     let tops = app.top();
@@ -352,7 +485,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].since)));
     let foot_h = 3u16;
     let avail = r.bottom().saturating_sub(y + foot_h);
-    let names = ["Needs you", "In progress", "Ready to review", "Conversations"];
+    let names = ["Needs you", "In progress", "Ready to review", "Standing agents", "Conversations"];
     let root = app.root_of(app.focus);
     // Rows the list needs: two per room, one per shelf heading, a gap between shelves.
     let mut rows: Vec<(Option<usize>, Option<usize>)> = Vec::new(); // (heading shelf, room)
@@ -423,7 +556,17 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             Some(crate::drive::Drive::Goal { turns, budget, .. }) => badge = format!("◎{turns}/{budget} {badge}"),
             None => {}
         }
-        if badge.trim().is_empty() && !t.files.is_empty() {
+        if let Some(stand) = &t.meta.standing {
+            let now = crate::todo::now();
+            badge = if stand.paused {
+                "⟳ paused".to_string()
+            } else if t.busy || t.starting {
+                "⟳ checking".to_string()
+            } else {
+                format!("⟳ next {}", crate::standing::span(stand.next - now))
+            };
+        }
+                if badge.trim().is_empty() && !t.files.is_empty() {
             let (a, d) = t.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
             badge = format!("+{a} −{d}");
         }

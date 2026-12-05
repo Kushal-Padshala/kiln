@@ -73,6 +73,8 @@ pub enum Hit {
     Send(usize),
     /// Stop a background command: room, its key.
     StopProc(usize, String),
+    /// Answer a card: "yes", "no", "later", "reply" (type the answer), "open" (its room).
+    Card(i64, &'static str),
 }
 
 
@@ -112,6 +114,10 @@ pub struct ThreadMeta {
     pub native: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
+    /// A standing job: the room wakes on a schedule and brings cards.
+    pub standing: Option<crate::standing::Standing>,
+    /// Started by another agent's hand-off (shows as a helper after relaunch).
+    pub helper: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +260,8 @@ pub struct Thread {
     pub pending_note: Option<String>,
     /// Started by another agent through agent_start: the request number.
     pub delegated: Option<u64>,
+    /// A scheduled standing run began at this block (dropped if it finds nothing).
+    pub run_from: Option<usize>,
     /// What was typed here while another pane had the keyboard.
     pub draft: String,
     pub draft_cur: usize,
@@ -354,6 +362,7 @@ impl Thread {
             diff_again: false,
             pending_note: None,
             delegated: None,
+            run_from: None,
             draft: String::new(),
             draft_cur: 0,
             draft_attach: Vec::new(),
@@ -387,6 +396,20 @@ impl Thread {
         self.vers.push(0);
         self.cache.push(None);
         self.heights.push((u64::MAX, 0, 0));
+    }
+
+    /// Drop blocks from `n` on (a standing run that found nothing).
+    fn truncate(&mut self, n: usize) {
+        if n >= self.blocks.len() {
+            return;
+        }
+        self.stream = None;
+        self.turns -= self.blocks[n..].iter().filter(|b| matches!(b, Block::User(_))).count();
+        self.blocks.truncate(n);
+        self.vers.truncate(n);
+        self.cache.truncate(n);
+        self.heights.truncate(n);
+        self.dirty_from = self.dirty_from.min(n);
     }
 
     fn touch(&mut self, i: usize) {
@@ -573,6 +596,10 @@ pub struct App {
     /// (room, agent) pairs the user said may always help without asking. Not saved.
     trusted: std::collections::HashSet<(ThreadId, String)>,
     store: Option<Store>,
+    /// Questions agents put to the person, still open or awaiting delivery.
+    pub cards: Vec<crate::standing::Card>,
+    /// The composer is answering this card in the person's own words.
+    pub replying: Option<i64>,
     pub cwd: PathBuf,
     start: Instant,
     pub dirty: bool,
@@ -761,7 +788,10 @@ impl App {
             notify: Vec::new(),
             checks: std::collections::HashMap::new(),
             check_serial: 0,
+            cards: Vec::new(),
+            replying: None,
         };
+        app.cards = app.store.as_ref().and_then(|s| s.cards().ok()).unwrap_or_default();
         app.refresh_connections();
         app.ensure_loaded(app.focus);
         app.reload_todos();
@@ -1373,6 +1403,148 @@ impl App {
         }
     }
 
+    /// When the next standing run is due, or a snoozed card comes back.
+    pub fn next_standing(&self) -> Option<i64> {
+        let runs = self.threads.iter().filter_map(|t| t.meta.standing.as_ref().filter(|s| !s.paused).map(|s| s.next));
+        let snoozed = self.cards.iter().filter(|c| c.answer.is_none()).filter_map(|c| c.snooze);
+        runs.chain(snoozed).min()
+    }
+
+    /// Start every standing run that is due and whose room is free. Runs missed
+    /// while kiln was closed collapse into one.
+    pub fn fire_standing(&mut self) {
+        let now = crate::todo::now();
+        for c in &mut self.cards {
+            if c.snooze.is_some_and(|s| s <= now) {
+                c.snooze = None;
+                self.dirty = true;
+            }
+        }
+        for i in 0..self.threads.len() {
+            let t = &self.threads[i];
+            let due = t.meta.standing.as_ref().is_some_and(|s| !s.paused && s.next <= now);
+            if !due {
+                continue;
+            }
+            if t.busy || t.starting || !t.approvals.is_empty() {
+                // Busy now: try again in a minute rather than spinning.
+                if let Some(s) = &mut self.threads[i].meta.standing {
+                    s.next = now + 60;
+                }
+                continue;
+            }
+            self.run_standing(i);
+        }
+    }
+
+    fn run_standing(&mut self, i: usize) {
+        let now = crate::todo::now();
+        let off = crate::usage::utc_offset();
+        self.ensure_loaded(i);
+        let room = self.threads[i].meta.id;
+        let waiting = self.cards.iter().rev().find(|c| c.room == room && c.answer.is_none()).map(|c| c.question.clone());
+        let t = &mut self.threads[i];
+        let Some(st) = t.meta.standing.as_mut() else { return };
+        let last = st.last;
+        if let Err(why) = st.start(now, off) {
+            let title = t.meta.title.clone();
+            self.save(i);
+            return self.say(format!("{title} {why}"));
+        }
+        let st = st.clone();
+        let changes = (last > 0 && crate::git::root(&t.meta.cwd).is_some())
+            .then(|| {
+                std::process::Command::new("git")
+                    .args(["log", "--oneline", "-n", "20", &format!("--since=@{last}")])
+                    .current_dir(&t.meta.cwd)
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            })
+            .flatten();
+        let text = crate::standing::prompt(&st, now, changes, waiting.as_deref());
+        t.run_from = Some(t.blocks.len());
+        self.save(i);
+        self.send_kiln(i, "⟳ scheduled check".into(), text);
+    }
+
+    /// The person answered a card: "yes", "no", "later", or their own words.
+    pub fn answer_card(&mut self, id: i64, answer: &str) {
+        let Some(k) = self.cards.iter().position(|c| c.id == id) else { return };
+        let c = &mut self.cards[k];
+        if answer == "later" {
+            c.snooze = Some(crate::todo::now() + 3 * 3600);
+        } else {
+            c.answer = Some(answer.to_string());
+        }
+        let room = c.room;
+        if let Some(st) = &self.store {
+            let _ = st.save_card(&self.cards[k]);
+        }
+        self.dirty = true;
+        if answer != "later" {
+            // The room is free: it hears now. Otherwise it hears when its turn ends.
+            self.wake(room);
+        }
+    }
+
+    /// `/agent every 30m <job>`: a new room on the focused agent that wakes on schedule.
+    /// `/agent run|pause|resume|stop` act on the focused standing room.
+    fn standing_cmd(&mut self, args: &[&str]) {
+        let i = self.root_of(self.focus);
+        let here = self.threads.get(i).is_some_and(|t| t.meta.standing.is_some());
+        match args.first().copied() {
+            Some("run") if here => self.run_standing(i),
+            Some(w @ ("pause" | "resume")) if here => {
+                if let Some(s) = &mut self.threads[i].meta.standing {
+                    s.paused = w == "pause";
+                    if !s.paused {
+                        s.next = s.next.max(crate::todo::now());
+                    }
+                }
+                self.save(i);
+                self.say(if w == "pause" { "paused; it won't run until you resume it" } else { "resumed" });
+            }
+            Some("stop") if here => {
+                self.threads[i].meta.standing = None;
+                self.save(i);
+                self.say("standing job stopped; the room stays as a normal chat");
+            }
+            _ => {
+                let mut rest: Vec<&str> = args.to_vec();
+                let mut every = 3600;
+                if rest.first() == Some(&"every") {
+                    rest.remove(0);
+                }
+                if let Some(e) = rest.first().and_then(|a| crate::standing::parse_every(a)) {
+                    every = e;
+                    rest.remove(0);
+                }
+                let kind = rest.first().and_then(|a| self.parse_kind(a));
+                if kind.is_some() {
+                    rest.remove(0);
+                }
+                let brief = rest.join(" ");
+                if brief.trim().is_empty() {
+                    return self.say("say what it should watch: /agent every 30m check CI on main and tell me when it breaks");
+                }
+                let kind = kind.or_else(|| self.threads.get(i).map(|t| t.meta.kind.clone())).unwrap_or_else(|| self.default_kind());
+                let cwd = self.threads.get(i).map(|t| t.meta.cwd.clone());
+                let j = self.new_thread(kind, None, false, false, cwd);
+                let t = &mut self.threads[j];
+                t.meta.title = format!("⟳ {}", provider::one_line(&brief, 34));
+                t.renamed = true;
+                t.meta.standing = Some(crate::standing::Standing::new(brief, every, crate::todo::now()));
+                t.push(Block::Notice(format!(
+                    "standing agent · checks every {} · at most 12 runs a day · asks before it acts · brings you a card only when it needs a decision",
+                    crate::standing::span(every)
+                )));
+                self.save(j);
+                self.run_standing(j);
+            }
+        }
+    }
+
     /// Ask this room's agent to hand big work to subagents, or stop asking.
     fn toggle_delegate(&mut self) {
         let i = self.root_of(self.focus);
@@ -1660,7 +1832,7 @@ impl App {
         for j in kin {
             self.ensure_loaded(j);
             let t = &self.threads[j];
-            let role = if j == root { 0 } else if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() { 3 } else { 2 };
+            let role = if j == root { 0 } else if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() || t.meta.helper { 3 } else { 2 };
             for b in &t.blocks {
                 if let Block::Tool { title, detail, .. } = b {
                     if is_edit(title) && !detail.is_empty() {
@@ -1842,7 +2014,7 @@ impl App {
                 t.trail.add(bucket, 60.0);
                 let (title, detail) = kiln_tool_label(title, detail);
                 let edits = is_edit(&title);
-                let who = (t.meta.kind.clone(), if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() { 3 } else if t.meta.parent.is_some() { 2 } else { 0 });
+                let who = (t.meta.kind.clone(), if t.meta.lane.is_some() { 1 } else if t.delegated.is_some() || t.meta.helper { 3 } else if t.meta.parent.is_some() { 2 } else { 0 });
                 let path = detail.clone();
                 t.push(Block::Tool { id, title, detail, state: ToolState::Running, output: String::new() });
                 if edits && !path.is_empty() {
@@ -1937,6 +2109,28 @@ impl App {
                     t.touch(c.block);
                 }
                 t.unread = !focused;
+                // A standing run that found nothing leaves no trace: only "checked" moves on.
+                if let Some(from) = t.run_from.take() {
+                    let reply = match t.blocks.last() {
+                        Some(Block::Assistant(a)) => a.clone(),
+                        _ => String::new(),
+                    };
+                    let posted = self.cards.iter().any(|c| c.room == id && c.at >= t.meta.standing.as_ref().map_or(0, |s| s.last));
+                    let t = &mut self.threads[i];
+                    let note = if !stopped && !posted && crate::standing::says_nothing(&reply) {
+                        t.truncate(from);
+                        t.unread = false;
+                        "nothing new"
+                    } else if posted {
+                        "brought a card"
+                    } else {
+                        "reported"
+                    };
+                    if let Some(st) = &mut t.meta.standing {
+                        st.note = note.into();
+                    }
+                }
+                let t = &mut self.threads[i];
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
                 self.refresh_live(id);
@@ -2045,6 +2239,8 @@ impl App {
                     python: false,
                     native: false,
                     drive: None,
+                    standing: None,
+                    helper: false,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
                 if !prompt.is_empty() {
@@ -2410,6 +2606,8 @@ impl App {
             python: false,
             native: false,
             drive: None,
+            standing: None,
+            helper: false,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -2651,6 +2849,8 @@ impl App {
                 python: false,
                 native: false,
                 drive: None,
+                standing: None,
+                helper: false,
             },
             Vec::new(),
             true,
@@ -2840,6 +3040,47 @@ impl App {
                 };
                 json!({"done": false, "text": text})
             }
+            "card" => {
+                if self.threads[i].delegated.is_some() || self.threads[i].meta.lane.is_some() {
+                    return json!({"error": "only a room's own agent can bring the user a card"});
+                }
+                let q = a["question"].as_str().unwrap_or("").trim().to_string();
+                if q.is_empty() {
+                    return json!({"error": "question is empty"});
+                }
+                let bullets: Vec<String> = a["facts"]
+                    .as_array()
+                    .or_else(|| a["bullets"].as_array())
+                    .map(|v| v.iter().filter_map(|x| x.as_str()).map(|x| provider::one_line(x, 160)).filter(|x| !x.is_empty()).take(4).collect())
+                    .unwrap_or_default();
+                let mut c = crate::standing::Card {
+                    id: 0,
+                    room,
+                    question: provider::one_line(&q, 240),
+                    bullets,
+                    recommend: provider::one_line(a["recommend"].as_str().unwrap_or(""), 160),
+                    at: crate::todo::now(),
+                    answer: None,
+                    snooze: None,
+                    delivered: false,
+                };
+                c.id = self.store.as_ref().and_then(|st| st.save_card(&c).ok()).unwrap_or_else(|| self.cards.iter().map(|c| c.id).max().unwrap_or(0) + 1);
+                let n = c.id;
+                // One open question per agent: a newer card replaces the one still waiting.
+                for old in self.cards.iter_mut().filter(|o| o.room == room && o.answer.is_none()) {
+                    old.answer = Some("(replaced by a newer card)".into());
+                    old.delivered = true;
+                    if let Some(st) = &self.store {
+                        let _ = st.save_card(old);
+                    }
+                }
+                self.cards.retain(|o| !o.delivered);
+                self.cards.push(c);
+                self.threads[i].unread = true;
+                self.notify.push(format!("{}: {}", self.threads[i].meta.title, provider::one_line(&q, 80)));
+                self.dirty = true;
+                json!({"text": format!("Card {n} is in front of the user. End your turn now; their answer (yes, no, or their own words) comes back to you as a message.")})
+            }
             other => json!({"error": format!("unknown request {other}")}),
         }
     }
@@ -2886,6 +3127,8 @@ impl App {
                 python: false,
                 native: false,
                 drive: None,
+                standing: None,
+                helper: true,
             },
             Vec::new(),
             true,
@@ -2962,8 +3205,29 @@ impl App {
             .filter(|(_, d)| d.room == room && !d.delivered && matches!(d.state, DState::Declined | DState::Done | DState::Failed))
             .map(|(n, _)| *n)
             .collect();
-        if ready.is_empty() {
+        let answers: Vec<usize> = (0..self.cards.len()).filter(|&k| self.cards[k].room == room && self.cards[k].answer.is_some() && !self.cards[k].delivered).collect();
+        if ready.is_empty() && answers.is_empty() {
             return false;
+        }
+        if ready.is_empty() {
+            let mut text = String::from("(kiln) The user answered your card");
+            text.push_str(if answers.len() > 1 { "s:\n" } else { ":\n" });
+            for &k in &answers {
+                let c = &mut self.cards[k];
+                c.delivered = true;
+                let a = c.answer.clone().unwrap_or_default();
+                text.push_str(&format!("\nQ: {}\nA: {}\n", c.question, a));
+            }
+            for &k in &answers {
+                if let Some(st) = &self.store {
+                    let _ = st.save_card(&self.cards[k]);
+                }
+            }
+            self.cards.retain(|c| !c.delivered);
+            text.push_str("\nAct on the answer now (yes means do what you recommended).");
+            let n = answers.len();
+            self.send_kiln(i, format!("{n} answer{} sent", if n > 1 { "s" } else { "" }), text);
+            return true;
         }
         ready.sort();
         let mut text = String::from("(kiln) Results from the agents you handed work to:\n");
@@ -3136,6 +3400,8 @@ impl App {
             python: false,
             native: false,
             drive: None,
+            standing: None,
+            helper: false,
         };
         let mut t = Thread::new(meta, blocks, true);
         t.push(Block::Notice(format!("resumed {} session {}; the agent keeps its own context", f.kind.name(), short_id(&f.id))));
@@ -3438,6 +3704,9 @@ impl App {
     }
 
     fn plain_key(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Esc && self.replying.take().is_some() {
+            return self.say("Card left open");
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -4210,6 +4479,12 @@ impl App {
         self.cursor = 0;
         self.hist = None;
         self.history.push(text.clone());
+        if let Some(id) = self.replying.take() {
+            if !text.starts_with('/') {
+                self.answer_card(id, &text);
+                return self.say("Answer sent");
+            }
+        }
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
             return;
@@ -4343,6 +4618,8 @@ impl App {
                 }
             }
             Hit::Type(s) => {
+                self.new_open = false;
+                self.welcome = false;
                 self.input = s;
                 self.cursor = self.input.len();
             }
@@ -4357,6 +4634,26 @@ impl App {
             Hit::NewMenu => {
                 self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
                 self.welcome_at = Instant::now(); self.refresh_connections();
+            },
+            Hit::Card(id, what) => match what {
+                "reply" => {
+                    self.replying = Some(id);
+                    self.say("Type your answer to the card, then enter · esc cancels");
+                }
+                "open" => {
+                    if let Some(c) = self.cards.iter().find(|c| c.id == id) {
+                        if let Some(j) = self.threads.iter().position(|t| t.meta.id == c.room) {
+                            self.view = View::Chat;
+                            self.set_focus(j);
+                        }
+                    }
+                }
+                a => {
+                    if self.replying == Some(id) {
+                        self.replying = None;
+                    }
+                    self.answer_card(id, a);
+                }
             },
             Hit::StopProc(i, key) => {
                 if let Some(j) = self.threads.get(i).and_then(|t| self.lane(t.meta.id, &key)) {
@@ -4520,6 +4817,7 @@ impl App {
         let args: Vec<&str> = parts.collect();
         let rest = line[cmd.len()..].trim().to_string();
         match menu::command(cmd).unwrap_or(cmd) {
+            "agent" => self.standing_cmd(&args),
             "new" => {
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);

@@ -37,6 +37,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {
             "loadSession": False, "promptCapabilities": {"image": True}}, "authMethods": []}})
     elif meth == "session/new":
+        # kiln's own MCP server carries the socket and room; keep them for cards.
+        for srv in m.get("params", {}).get("mcpServers", []):
+            for e in srv.get("env", []):
+                if e.get("name") in ("KILN_SOCK", "KILN_ROOM"):
+                    os.environ[e["name"]] = e["value"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-%d" % time.time_ns()}})
     elif meth == "session/prompt":
         sid = m["params"]["sessionId"]
@@ -50,7 +55,29 @@ for line in sys.stdin:
             n = int(open("goalcount").read()) + 1 if os.path.exists("goalcount") else 1
             open("goalcount", "w").write(str(n))
             cmd = "goal"
-        if cmd == "stream":
+        if "Scheduled check" in full:
+            # Standing job: `quiet` jobs find nothing; `card` jobs ask over kiln's socket.
+            if "card" in full and "still waiting" not in full and os.environ.get("KILN_SOCK"):
+                import socket
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(os.environ["KILN_SOCK"])
+                req = {"op": "card", "room": int(os.environ.get("KILN_ROOM", "0")),
+                       "question": "Merge the dependabot bump for serde?",
+                       "facts": ["tests pass on the branch", "1 file, 2 lines", "no breaking notes"],
+                       "recommend": "merge it"}
+                c.sendall((json.dumps(req) + "\n").encode())
+                reply = c.makefile().readline()
+                c.close()
+                chunk(sid, "Posted a card. " + reply.strip()[:80])
+            else:
+                chunk(sid, "NOTHING")
+            cmd = "done"
+        elif "answered your card" in full:
+            chunk(sid, "Got it: " + full.split("answered your card")[-1].strip()[:120])
+            cmd = "done"
+        if cmd == "done":
+            pass
+        elif cmd == "stream":
             n = int(text[1]) if len(text) > 1 else 500
             rate = float(text[2]) if len(text) > 2 else 0
             for i in range(n):

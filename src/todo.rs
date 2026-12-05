@@ -214,7 +214,7 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
 
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
-pub const AGENT_TOOLS: [&str; 3] = ["agent_start", "agent_wait", "side_chat"];
+pub const AGENT_TOOLS: [&str; 4] = ["agent_start", "agent_wait", "side_chat", "card"];
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
 /// (unless the room has full access).
 pub const PY_TOOLS: [&str; 1] = ["python"];
@@ -240,7 +240,13 @@ fn agent_tools() -> Value {
          "inputSchema":{"type":"object","properties":{
             "agent":{"type":"string","description":"Which agent; leave out for the same one as you."},
             "fork":{"type":"boolean","description":"Carry this conversation over (default false: a fresh chat)."},
-            "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}}
+            "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}},
+        {"name":"card","description":"Put one decision in front of the user as a card in kiln's sidebar: a short yes/no question, up to four short facts, and what you recommend. They answer yes, no, later, or in their own words, and the answer comes back to you as a new message, so end your turn after posting. Use it instead of asking in plain text when you need their decision, especially on a scheduled check. Never use it to ask for permission to run tools: kiln asks for those itself.",
+         "inputSchema":{"type":"object","properties":{
+            "question":{"type":"string","description":"One line, answerable yes or no."},
+            "facts":{"type":"array","items":{"type":"string"},"description":"Up to four short facts the user needs to decide."},
+            "recommend":{"type":"string","description":"What you'd do, in a few words."}},
+          "required":["question"]}}
     ])
 }
 

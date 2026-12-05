@@ -276,6 +276,24 @@ more. Up to six run at once per room, and kiln wakes the orchestrator with each
 result, so it never polls. Briefing and reviewing every step costs more tokens
 than doing the work directly; turn it off for quick edits.
 
+## Standing agents and cards
+
+Some agents should keep watching instead of doing one job and stopping. A standing agent is a room that wakes on a schedule, does its job, and either says nothing or brings you one decision as a card.
+
+    /agent every 30m check CI on main and tell me when it breaks
+    /agent every 2h codex review new commits for risky changes
+    /agent run | pause | resume | stop      (on the focused standing room)
+
+You can also use **+ new → ⟳ a standing agent** in the sidebar.
+
+- **Cards** sit at the top of the sidebar under *For you*, or above the room when the window is narrow. Each card shows a one-line question, up to four facts, and the agent's recommendation. Answer with **yes →**, **← no**, **↑ reply** (type your own answer, then press enter), or **↓ later** (hides the card for 3 hours without waking the agent). The answer goes back to the agent as a message, and it acts on it.
+- **Quiet runs leave no trace.** If a run finds nothing, the agent replies `NOTHING`, and kiln removes that run from the room. The room isn't marked unread, and only its "next" time moves.
+- **Cheap between runs.** The room's process is put to sleep like any idle room, so a standing agent waiting for its next run uses no memory or CPU. Each agent has a budget of 12 runs a day. When the budget runs out, it pauses and tells you.
+- **Safe by default.** A card is only a question. It never approves a command, and the agent's edits and commands still ask first unless you give the room full access. Helpers and subagents can't post cards. Each agent has at most one open card, and a newer card replaces the older one.
+- **Only while kiln is open.** When you relaunch, an agent that is overdue runs once. It doesn't run once for every slot it missed.
+
+Any agent can post a card, not only standing ones, through kiln's `card` tool.
+
 ## Loops and goals
 
 Two ways to keep an agent working without you typing. Both are buttons

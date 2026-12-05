@@ -16,6 +16,7 @@ mod md;
 mod menu;
 mod perf;
 mod provider;
+mod standing;
 mod store;
 mod theme;
 mod todo;
@@ -220,10 +221,7 @@ async fn run() -> anyhow::Result<()> {
             let reap_in = app.reap();
             let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
             // One timer for the earliest reminder; nothing ticks while none is due.
-            let remind_at = match (app.next_reminder(), app.next_loop()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing()].into_iter().flatten().min();
             let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
             tokio::select! {
                 ev = events.next() => match ev {
@@ -257,6 +255,7 @@ async fn run() -> anyhow::Result<()> {
                 _ = remind_due, if remind_at.is_some() => {
                     app.fire_reminders();
                     app.fire_loops();
+                    app.fire_standing();
                     ring(&mut app.notify);
                 }
                 _ = hup.recv() => app.quit = true,

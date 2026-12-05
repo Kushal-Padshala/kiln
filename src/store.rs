@@ -106,6 +106,12 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN native INTEGER DEFAULT 0", []);
             db.execute_batch("PRAGMA user_version = 8")?;
         }
+        if v < 9 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN standing TEXT", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN helper INTEGER DEFAULT 0", []);
+            db.execute_batch("PRAGMA user_version = 9")?;
+        }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
         Ok(Store { db })
@@ -144,8 +150,8 @@ impl Store {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
             params![
                 m.id as i64,
                 m.title,
@@ -169,7 +175,9 @@ impl Store {
                 m.auto as i64,
                 m.orchestrate as i64,
                 m.python as i64,
-                m.native as i64
+                m.native as i64,
+                m.standing.as_ref().and_then(|d| serde_json::to_string(d).ok()),
+                m.helper as i64
             ],
         )?;
         if let Some(from) = from {
@@ -210,7 +218,7 @@ impl Store {
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(
             "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper
              FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
         )?;
         let mut out: Vec<(ThreadMeta, u64)> = q
@@ -244,10 +252,49 @@ impl Store {
                     orchestrate: r.get::<_, Option<i64>>(20)?.is_some_and(|a| a != 0),
                     python: r.get::<_, Option<i64>>(21)?.is_some_and(|a| a != 0),
                     native: r.get::<_, Option<i64>>(22)?.is_some_and(|a| a != 0),
+                    standing: r.get::<_, Option<String>>(23)?.and_then(|j| serde_json::from_str(&j).ok()),
+                    helper: r.get::<_, Option<i64>>(24)?.is_some_and(|a| a != 0),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
         out.reverse();
+        Ok(out)
+    }
+
+    pub fn save_card(&self, c: &crate::standing::Card) -> anyhow::Result<i64> {
+        let bullets = serde_json::to_string(&c.bullets)?;
+        if c.id > 0 {
+            self.db.execute(
+                "UPDATE cards SET answer=?2, snooze=?3, delivered=?4 WHERE id=?1",
+                params![c.id, c.answer, c.snooze, c.delivered as i64],
+            )?;
+            return Ok(c.id);
+        }
+        self.db.execute(
+            "INSERT INTO cards(room,question,bullets,recommend,at,answer,snooze,delivered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![c.room as i64, c.question, bullets, c.recommend, c.at, c.answer, c.snooze, c.delivered as i64],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// Cards still waiting on the person or on delivery (answered and delivered ones are history).
+    pub fn cards(&self) -> anyhow::Result<Vec<crate::standing::Card>> {
+        let mut q = self.db.prepare("SELECT id,room,question,bullets,recommend,at,answer,snooze,delivered FROM cards WHERE delivered=0 ORDER BY id")?;
+        let out = q
+            .query_map([], |r| {
+                Ok(crate::standing::Card {
+                    id: r.get(0)?,
+                    room: r.get::<_, i64>(1)? as u64,
+                    question: r.get(2)?,
+                    bullets: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    recommend: r.get(4)?,
+                    at: r.get(5)?,
+                    answer: r.get(6)?,
+                    snooze: r.get(7)?,
+                    delivered: r.get::<_, i64>(8)? != 0,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
         Ok(out)
     }
 
@@ -326,6 +373,8 @@ mod tests {
             orchestrate: true,
             python: true,
             native: false,
+            standing: Some(crate::standing::Standing::new("watch CI".into(), 1800, 5)),
+            helper: true,
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![
@@ -342,6 +391,17 @@ mod tests {
         assert!(!got[0].0.delegate);
         assert!(got[0].0.auto);
         assert_eq!(got[0].0.drive, m.drive);
+        assert_eq!(got[0].0.standing, m.standing);
+        assert!(got[0].0.helper);
+        // Cards: saved, answered, and gone from the open list once delivered.
+        let mut c = crate::standing::Card { id: 0, room: 7, question: "merge?".into(), bullets: vec!["green".into()], recommend: "yes".into(), at: 9, answer: None, snooze: None, delivered: false };
+        c.id = s.save_card(&c).unwrap();
+        assert!(c.id > 0);
+        assert_eq!(s.cards().unwrap(), vec![c.clone()]);
+        c.answer = Some("yes".into());
+        c.delivered = true;
+        s.save_card(&c).unwrap();
+        assert!(s.cards().unwrap().is_empty());
         assert_eq!(got[0].0.effort.as_deref(), Some("high"));
         assert_eq!((got[0].0.spend, got[0].0.tokens), (0.25, 1234));
         let b = s.blocks(7).unwrap();
