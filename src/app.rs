@@ -20,6 +20,10 @@ use crate::theme::Pal;
 pub const BUCKET_MS: u64 = 500;
 const TRAIL_LEN: usize = 16;
 pub const STEP_MS: u64 = 125;
+/// Seconds the composer takes to glide from the centre down to its place.
+pub const GLIDE_S: f32 = 0.62;
+/// Seconds of the restart animation.
+pub const REKINDLE_S: f32 = 1.9;
 
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
@@ -180,6 +184,10 @@ impl Trail {
 }
 
 pub struct Thread {
+    /// Fresh room: the composer sits centred until the first message.
+    pub hero: bool,
+    /// When the composer started gliding down from the centre.
+    pub glide_at: Option<Instant>,
     generation: u64,
     handoff: Option<String>,
     pub meta: ThreadMeta,
@@ -312,6 +320,7 @@ impl Thread {
     fn new(meta: ThreadMeta, blocks: Vec<Block>, loaded: bool) -> Thread {
         let n = blocks.len();
         Thread {
+            hero: false, glide_at: None,
             generation: 0, handoff: None,
             meta,
             turns: blocks.iter().filter(|b| matches!(b, Block::User(_))).count(),
@@ -608,6 +617,19 @@ pub struct App {
     /// typed goes to `secret_buf`, never the composer, history, drafts or an agent.
     pub secret_for: Option<&'static str>,
     pub secret_buf: String,
+    /// The kiln entrance started here (launch, on the welcome screen). None:
+    /// motion is off, or it was skipped, and the welcome shows settled.
+    pub entrance_at: Option<Instant>,
+    pub rekindle_at: Option<Instant>,
+    /// Last key, click or scroll: the welcome's fire breathes for a while after it.
+    pub last_input: Instant,
+    /// Where the welcome screen keeps the kiln emblem (set while drawing it).
+    pub emblem: Option<Rect>,
+    /// Rects the welcome wants frosted over the sky, set while drawing.
+    pub glass: Vec<Rect>,
+    pub hero_card: Option<Rect>,
+    /// KILN_MOTION=off: no entrance, no ambient motion.
+    pub motion_ok: bool,
     pub cwd: PathBuf,
     start: Instant,
     pub dirty: bool,
@@ -811,7 +833,19 @@ impl App {
             linked: None,
             secret_for: None,
             secret_buf: String::new(),
+            entrance_at: None,
+            rekindle_at: None,
+            last_input: Instant::now(),
+            emblem: None,
+            glass: Vec::new(),
+            hero_card: None,
+            motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
         };
+        if app.motion_ok && app.welcome {
+            app.entrance_at = Some(Instant::now());
+        } else if app.motion_ok {
+            app.rekindle_at = Some(Instant::now());
+        }
         app.cards = app.store.as_ref().and_then(|s| s.cards().ok()).unwrap_or_default();
         app.refresh_connections();
         app.refresh_linked();
@@ -963,6 +997,7 @@ impl App {
         } else {
             self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
         };
+        self.look.twinkle = if self.welcome { self.kiln_clock() } else { 0.0 };
         let (v, seed) = crate::scene::for_room(id);
         self.look.variant = self.scene_pin.unwrap_or(v);
         self.look.seed = seed;
@@ -978,6 +1013,48 @@ impl App {
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
+    /// Firing time of the entrance, held at its end once settled (or skipped).
+    pub fn entrance_t(&self) -> f32 {
+        self.entrance_at.map_or(crate::entrance::DURATION, |a| a.elapsed().as_secs_f32().min(crate::entrance::DURATION))
+    }
+
+    /// The entrance is still playing.
+    pub fn entering(&self) -> bool {
+        self.welcome && self.entrance_t() < crate::entrance::DURATION
+    }
+
+    /// The welcome's kiln is alive: flames and embers move. It rests 45 s after
+    /// the last input so an unattended welcome costs nothing.
+    pub fn ambient(&self) -> bool {
+        self.welcome && self.motion_ok && (self.entering() || self.last_input.elapsed() < Duration::from_secs(45))
+    }
+
+    /// Art that needs frames: the welcome's kiln, or the landscape drifting
+    /// while an agent works (smooth at 60 fps instead of stepping).
+    pub fn art_moving(&self) -> bool {
+        self.ambient()
+            || self.rekindling()
+            || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
+            || (self.scenery && self.motion_ok && !self.welcome && self.threads.iter().any(|t| t.busy))
+    }
+
+    /// Restarting into your rooms: the fire is rekindled while the room comes up.
+    pub fn rekindle_t(&self) -> f32 {
+        self.rekindle_at.map_or(REKINDLE_S, |a| a.elapsed().as_secs_f32().min(REKINDLE_S))
+    }
+
+    pub fn rekindling(&self) -> bool {
+        !self.welcome && self.rekindle_t() < REKINDLE_S
+    }
+
+    /// Free-running seconds for flames and embers; stops when ambient rests,
+    /// so the resting frame is the last one seen.
+    pub fn kiln_clock(&self) -> f32 {
+        let live = self.start.elapsed();
+        let rest = self.last_input.duration_since(self.start) + Duration::from_secs(45);
+        live.min(rest.max(Duration::from_secs_f32(crate::entrance::DURATION))).as_secs_f32()
+    }
+
     pub fn motion(&self) -> bool {
         (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
     }
@@ -3833,6 +3910,16 @@ impl App {
     }
 
     pub fn on_event(&mut self, ev: Event) {
+        let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown, .. }));
+        if input {
+            // Any key or click lands the entrance at once; nothing waits on art.
+            if self.entering() {
+                self.entrance_at = None;
+            }
+            self.rekindle_at = None;
+            self.last_input = Instant::now();
+            self.dirty = true;
+        }
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Paste(s) if self.secret_for.is_some() => {

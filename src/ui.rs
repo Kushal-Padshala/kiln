@@ -44,9 +44,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             return;
         }
         draw_welcome(f.buffer_mut(), area, app, &pal);
-        if app.scenery {
-            paint_welcome(f.buffer_mut(), area, app.look, &pal);
+        // The entrance: the kiln fires centre stage, then settles into its
+        // emblem while the welcome fades in around it.
+        let t = app.entrance_t();
+        let settle = crate::pix::ease((t - crate::entrance::SETTLE_AT + 0.1) / (crate::entrance::DURATION - crate::entrance::SETTLE_AT));
+        if settle < 1.0 {
+            fade_cells(f.buffer_mut(), area, pal.ground, settle);
         }
+        if app.scenery {
+            if app.connection.is_none() {
+                // Composer first: the sky fills the screen, the card is glass.
+                crate::scene::paint(f.buffer_mut(), area, &pal, app.look, 0.62, area, |_, _| settle);
+                let g = app.glass.clone();
+                glass(f.buffer_mut(), &g, &pal, 0.78 * settle);
+            } else {
+                paint_welcome(f.buffer_mut(), area, app.look, &pal, settle, app.emblem);
+            }
+        }
+        draw_kiln(f.buffer_mut(), area, app, &pal, t, settle);
         if let Some(button) = app.hovered_control() {
             let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
             for y in button.top()..button.bottom() {
@@ -186,6 +201,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if let Some(c) = cursor {
         f.set_cursor_position(c);
+    }
+    if app.rekindling() {
+        draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
     }
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
@@ -852,7 +870,32 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let ctrl_h = u16::from(controls);
     let air = u16::from(stack.is_some() && r.height >= 24);
     let bottom_h = if stack.is_some() { appr_h + attach_h + 1 + input_h + ctrl_h + air } else { 0 };
-    let body_r = Rect::new(r.x, r.y, r.width, r.height.saturating_sub(bottom_h));
+    let mut body_r = Rect::new(r.x, r.y, r.width, r.height.saturating_sub(bottom_h));
+    // A fresh room keeps its composer in the middle of the sky, like the
+    // welcome; the first message sends it gliding down to its place, and the
+    // transcript rides up above it.
+    let mut open = 0.0f32;
+    if let (Body::Room(i, _), true) = (&body, live) {
+        let motion = app.motion_ok;
+        let t = &mut app.threads[*i];
+        let fresh = t.loaded && t.blocks.is_empty() && !t.busy && !t.starting && appr_h == 0;
+        if fresh {
+            t.hero = true;
+            t.glide_at = None;
+        } else if t.hero {
+            t.hero = false;
+            t.glide_at = motion.then(std::time::Instant::now);
+        }
+        open = if t.hero {
+            1.0
+        } else {
+            t.glide_at.map_or(0.0, |g| 1.0 - crate::pix::ease_out(g.elapsed().as_secs_f32() / crate::app::GLIDE_S))
+        };
+        if open > 0.0 && body_r.height > 8 {
+            let lift = ((body_r.height as f32 * 0.52) * open).round() as u16;
+            body_r.height -= lift;
+        }
+    }
     // The spare row goes between the transcript and the composer, not under it.
     let mut y = r.y + body_r.height + air;
     let rd = reading(Rect::new(r.x, r.y, r.width, 1));
@@ -933,7 +976,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         app.hits.extend(ah);
     }
     if scenic {
-        paint_margins(buf, r, body_r.y + 1, rd.x, rd.x + rd.gutter + rd.text, app.look, pal);
+        paint_margins(buf, r, body_r.y + 1, rd.x, rd.x + rd.gutter + rd.text, app.look, pal, open);
     }
     if !live {
         return None;
@@ -964,11 +1007,12 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The landscape behind the room. Slabs, code and the composer float over it;
 /// across the reading column it is a faint glass so text stays crisp, and it
 /// comes up to full strength toward the window edges.
-fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal) {
+fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal, open: f32) {
     if r.height < 8 {
         return;
     }
-    let glass = 0.34f32;
+    // A fresh room shows the whole sky; it settles to glass as the talk starts.
+    let glass = 0.34 + 0.66 * open;
     let fade = 12.0f32;
     crate::scene::paint(buf, r, pal, look, 0.5, Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top)), |x, y| {
         let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
@@ -2029,12 +2073,20 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let base = Style::new().fg(pal.ink).bg(pal.ground);
     let w = r.width.saturating_sub(4).min(76);
     let x = r.x + (r.width - w) / 2;
+    app.glass.clear();
+    if app.connection.is_none() {
+        return draw_hero(buf, r, app, pal);
+    }
     let rows = app.installed.len() as u16;
     let tall = r.height >= 26;
     let row_h: u16 = if tall { 2 } else { 1 };
-    let content = 6 + rows.min(8) * row_h + 4;
+    // Room above the masthead for the kiln emblem, when the window is tall enough.
+    let em: u16 = if r.height >= 42 { 14 } else if r.height >= 34 { 11 } else if r.height >= 27 { 7 } else { 0 };
+    let content = 6 + rows.min(8) * row_h + 4 + em;
     let mut y = r.y + r.height.saturating_sub(content) / 3;
     y = y.max(r.y + 1);
+    app.emblem = (em > 0).then(|| Rect::new(x, y, w, em));
+    y += em;
     // Masthead: the name, where you are, nothing else.
     buf.set_string(x, y, "kiln", base.add_modifier(Modifier::BOLD));
     let place = format!("in {}", app.cwd.file_name().unwrap_or_default().to_string_lossy());
@@ -2172,24 +2224,257 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
+/// The welcome's first screen, composer first: the kiln emblem, one glass
+/// card to type into, the agents as chips under it, and the outside tools.
+/// Typing starts a room with the agent under the cursor, in the same place.
+fn draw_hero(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::connect::Status;
+    let base = Style::new().fg(pal.ink).bg(pal.ground);
+    let w = r.width.saturating_sub(4).min(76);
+    let x = r.x + (r.width - w) / 2;
+    let em: u16 = if r.height >= 40 { 13 } else if r.height >= 32 { 10 } else if r.height >= 26 { 7 } else { 0 };
+    let card_h = 4u16;
+    let content = em + 2 + card_h + 4;
+    let mut y = r.y + (r.height.saturating_sub(content) as f32 * 0.40) as u16;
+    y = y.max(r.y + 1);
+    app.emblem = (em > 0).then(|| Rect::new(x, y, w, em));
+    y += em;
+    let place = format!("kiln  ·  {}", app.cwd.file_name().unwrap_or_default().to_string_lossy());
+    let pw = place.width() as u16;
+    buf.set_string(x + (w.saturating_sub(pw)) / 2, y, &place, base.fg(pal.dim));
+    y += 2;
+    // The card: where you type. Glass over the sky (tinted after the sky paints).
+    let card = Rect::new(x, y, w, card_h);
+    app.glass.push(card);
+    app.hero_card = Some(card);
+    let cur = app.connection_cursor.min(app.installed.len().saturating_sub(1));
+    let (name, _) = app.installed.get(cur).cloned().unwrap_or_default();
+    let state = app.connection_status(&name);
+    let ready = state.can_reuse();
+    let hue = crate::provider::Kind::parse(&name).map(|k| pal.hue(&k)).unwrap_or(pal.ink);
+    buf.set_string(x + 2, y + 1, "› ", base.fg(hue).add_modifier(Modifier::BOLD));
+    let ph = if ready { format!("Ask anything · starts a room with {name}") } else if state == Status::Checking { format!("checking {name}…") } else { format!("{name} needs setting up · enter to connect") };
+    put(buf, Rect::new(x + 4, y + 1, w.saturating_sub(6), 1), &ph, base.fg(pal.dim));
+    let chip = format!("{} ▾", name);
+    buf.set_string(x + 2, y + 3, &chip, base.fg(hue).add_modifier(Modifier::BOLD));
+    let mut cx = x + 2 + chip.width() as u16 + 3;
+    let access = "asks first";
+    buf.set_string(cx, y + 3, access, base.fg(pal.dim));
+    cx += access.width() as u16 + 3;
+    let _ = cx;
+    let go = if ready { "enter ⏎" } else { "set up ⏎" };
+    buf.set_string(x + w - go.width() as u16 - 2, y + 3, go, base.fg(if ready { pal.ink } else { pal.signal }));
+    app.hits.push((card, Hit::Connect(cur)));
+    y += card_h + 1;
+    // Who works with you: every agent as a chip; ↑↓ or click to choose.
+    let mut cx = x + 1;
+    let mut shown = 0;
+    for (k, (n, _)) in app.installed.iter().enumerate() {
+        let st = app.connection_status(n);
+        let h = crate::provider::Kind::parse(n).map(|k| pal.hue(&k)).unwrap_or(pal.ink);
+        let (dot, dc) = if st.can_reuse() { ("●", pal.ok) } else if st == Status::Checking { ("·", pal.dim) } else { ("○", pal.dim) };
+        let cw = n.width() as u16 + 4;
+        if cx + cw + 4 > x + w {
+            let more = format!("+{}", app.installed.len() - shown);
+            buf.set_string(cx, y, &more, base.fg(pal.dim));
+            app.hits.push((Rect::new(cx, y, more.width() as u16, 1), Hit::ConnectPage((cur + 1) % app.installed.len().max(1))));
+            break;
+        }
+        let focused = k == cur;
+        let cs = base;
+        buf.set_string(cx, y, " ".repeat(cw as usize), cs);
+        buf.set_string(cx + 1, y, dot, cs.fg(dc));
+        buf.set_string(cx + 3, y, n, cs.fg(if focused || st.can_reuse() { h } else { pal.dim }).add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() }));
+
+        app.hits.push((Rect::new(cx, y, cw, 1), Hit::Connect(k)));
+        cx += cw + 1;
+        shown += 1;
+    }
+    app.glass.push(Rect::new(x, y, w, 1));
+    y += 2;
+    app.glass.push(Rect::new(x, y, w, 1));
+    let line = format!("Who works with you?  {name}: {}", state.label());
+    put(buf, Rect::new(x + 2, y, w.saturating_sub(4), 1), &line, base.fg(pal.dim));
+    // Onboarding offers the outside tools too: one strip, each a chip you click
+    // (or ask any agent). Lit dot = connected; nothing here blocks starting.
+    if r.height > 16 {
+        let cy = r.bottom() - 3;
+        buf.set_string(x, cy, "tools", base.fg(pal.dim).add_modifier(Modifier::BOLD));
+        let l = app.linked.clone();
+        let mut cx = x + 7;
+        for (svc, name) in [("github", "GitHub"), ("linear", "Linear"), ("slack", "Slack")] {
+            let (on, extra) = match (&l, svc) {
+                (None, _) => (None, String::new()),
+                (Some(l), "github") => (Some(!l.github.is_empty()), l.repo.as_ref().map(|r| r.1.clone()).or_else(|| l.github.first().cloned()).unwrap_or_default()),
+                (Some(l), "linear") => (Some(l.linear), l.linear_team.clone().unwrap_or_default()),
+                (Some(l), _) => (Some(l.slack.is_some()), String::new()),
+            };
+            let (dot, dc) = match on { Some(true) => ("●", pal.ok), Some(false) => ("○", pal.dim), None => ("·", pal.dim) };
+            let label = if extra.is_empty() { name.to_string() } else { format!("{name} {extra}") };
+            let cw = (label.width() + 3) as u16;
+            if cx + cw > x + w { break; }
+            buf.set_string(cx, cy, dot, base.fg(dc));
+            buf.set_string(cx + 2, cy, &label, base.fg(if on == Some(true) { pal.ink } else { pal.dim }));
+            app.hits.push((Rect::new(cx, cy, cw, 1), Hit::Link(svc)));
+            cx += cw + 2;
+        }
+        let tip = "or ask any agent";
+        let tw = tip.width() as u16;
+        if cx + tw + 2 <= x + w {
+            buf.set_string(x + w - tw, cy, tip, base.fg(pal.dim));
+        }
+    }
+    let foot = if !app.threads.is_empty() { "esc back to your rooms" } else { "←→ choose · type to start · / commands · ctrl-c quit" };
+    let fy = r.bottom() - 1;
+    put(buf, Rect::new(x, fy, w, 1), foot, base.fg(pal.dim));
+    if !app.threads.is_empty() {
+        app.hits.push((Rect::new(x, fy, foot.width() as u16, 1), Hit::ConnectBack));
+    }
+    if let Some((text, _)) = &app.flash {
+        put(buf, Rect::new(x, fy.saturating_sub(1), w, 1), text, base.fg(pal.signal));
+    }
+}
+
+/// Glass: darken and warm the sky behind a rect so what's on it reads, while
+/// the clouds still show through.
+fn glass(buf: &mut Buffer, rects: &[Rect], pal: &Pal, k: f32) {
+    let tint = mix(pal.ground, pal.wall, 0.6);
+    for (i, r) in rects.iter().enumerate() {
+        // The first rect is the card; the rest are lighter strips under text.
+        let k = if i == 0 { k } else { k * 0.55 };
+        for y in r.top()..r.bottom() {
+            for x in r.left()..r.right() {
+                if let Some(c) = buf.cell_mut((x, y)) {
+                    if c.symbol() == "▀" {
+                        // A half-block of sky: flatten it, glass blurs.
+                        let flat = mix(c.fg, c.bg, 0.5);
+                        c.set_char(' ').set_bg(flat);
+                    }
+                    let bg = mix(c.bg, tint, k);
+                    c.set_bg(bg);
+                }
+            }
+        }
+    }
+}
+
 /// The welcome screen stands in front of the whole landscape; its text column
 /// stays clear from the first written row to the last.
-fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal) {
+fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal, strength: f32, emblem: Option<Rect>) {
     let w = r.width.saturating_sub(4).min(76);
     let x0 = r.x + (r.width - w) / 2;
     let x1 = x0 + w;
     let foot = r.bottom() - 1;
     let used: Vec<u16> = (r.top()..foot).filter(|&y| !crate::scene::blank_row(buf, y, x0, x1, pal.ground)).collect();
     let (first, last) = (used.first().copied().unwrap_or(foot), used.last().copied().unwrap_or(foot));
+    // The emblem belongs to the column: keep its rows clear too.
+    let first = emblem.map_or(first, |e| first.min(e.y));
     crate::scene::paint(buf, r, pal, look, 0.62, Rect::new(r.x, r.y, r.width, foot - r.y), |x, y| {
-        let inside = x + 3 >= x0 && x < x1 + 3;
-        if inside && y + 1 >= first && y <= last + 1 {
-            return 0.0;
-        }
-        let dx = if x < x0 { (x0 - x) as f32 } else if x >= x1 { (x - x1 + 1) as f32 } else { 0.0 };
-        let dy = if y < first { (first - y) as f32 } else if y > last { (y - last) as f32 } else { 0.0 };
-        if inside { (dy / 3.0).min(1.0) } else { (dx / 5.0).min(1.0).max((dy / 3.0).min(1.0)) }
+        // Distance from the text column (padded), in cells; the landscape comes
+        // up smoothly from nothing at its edge instead of stopping at a wall.
+        let (l, rr) = (x0.saturating_sub(3), x1 + 3);
+        let dx = if x < l { (l - x) as f32 } else if x >= rr { (x - rr + 1) as f32 } else { 0.0 };
+        let (t, b) = (first.saturating_sub(1), last + 1);
+        let dy = if y < t { (t - y) as f32 } else if y > b { (y - b) as f32 } else { 0.0 };
+        let k = crate::pix::ease((dx / 9.0).max(dy / 3.5));
+        strength * k
     });
+}
+
+/// Fade everything drawn so far toward the ground (0 = gone, 1 = as drawn).
+fn fade_cells(buf: &mut Buffer, r: Rect, ground: Color, k: f32) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                let (fg, bg) = (mix(ground, c.fg, k), mix(ground, c.bg, k));
+                c.set_fg(fg).set_bg(bg);
+            }
+        }
+    }
+}
+
+/// The kiln: centre stage during the entrance, then the welcome's emblem.
+fn draw_kiln(buf: &mut Buffer, area: Rect, app: &App, pal: &Pal, t: f32, settle: f32) {
+    use crate::entrance as e;
+    let (wp, hp) = (area.width as f32, area.height as f32 * 2.0);
+    let big = (wp / e::W).min(hp / e::H) * 0.74;
+    let stage = (wp * 0.5, hp * 0.47, big);
+    let emblem = app.emblem.map(|r| {
+        let s = (r.height as f32 * 2.0 - 1.0) / e::H;
+        ((r.x - area.x) as f32 + r.width as f32 * 0.5, (r.y - area.y) as f32 * 2.0 + r.height as f32, s)
+    });
+    let (ox, oy, s, alpha) = e::place(t, stage, emblem);
+    if alpha <= 0.0 {
+        return;
+    }
+    let mut c = crate::pix::Canvas::new(area.width, area.height);
+    let night = crate::scene::is_night(pal.ground);
+    let earth = if app.scenery && app.connection.is_none() { 1.0 - settle * 0.9 } else { 1.0 };
+    e::paint(&mut c, &e::Frame { t, clock: app.kiln_clock(), ox, oy, s, night, alpha, stars: 1.0 - settle, earth });
+    c.blit(buf, (area.x, area.y), crate::pix::of(pal.ground), 1.0);
+}
+
+/// Restarting into your rooms: a single ember breathes in the dark, flares,
+/// and a ring of firelight sweeps out from it and brings the room back, with
+/// sparks thrown out and drifting up. Any key lands it at once.
+fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
+    use crate::pix::{self, ease, ease_out, hash, lerp, Spark};
+    let ground = pix::of(pal.ground);
+    let (cx, cy) = (area.x as f32 + area.width as f32 * 0.5, area.y as f32 + area.height as f32 * 0.48);
+    // Distances in cell widths (a cell is about twice as tall as wide).
+    let far = ((area.width as f32 * 0.5).powi(2) + (area.height as f32 * 1.05).powi(2)).sqrt();
+    let flare = 0.5;
+    let reach = ease_out(((t - flare) / 1.05).clamp(0.0, 1.0)) * far * 1.12;
+    let soft = 6.0 + reach * 0.18;
+    let ring_fade = 1.0 - ease(((t - flare - 0.35) / 1.0).clamp(0.0, 1.0));
+    let ember = pix::rgb(0xFF9A48);
+    let hot = pix::rgb(0xFFE2B0);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let Some(c) = buf.cell_mut((x, y)) else { continue };
+            let (dx, dy) = (x as f32 + 0.5 - cx, (y as f32 + 0.5 - cy) * 2.1);
+            let d = (dx * dx + dy * dy).sqrt();
+            let k = ((reach - d) / soft + 0.15).clamp(0.0, 1.0);
+            let k = k * k * (3.0 - 2.0 * k);
+            let ring = (-((d - reach) / (soft * 0.7)).powi(2)).exp() * ring_fade * if reach > 0.5 { 1.0 } else { 0.0 };
+            let under = |col: Color| if matches!(col, Color::Rgb(..)) { pix::of(col) } else { ground };
+            let mut bg = lerp(ground, under(c.bg), k);
+            let mut fg = lerp(ground, under(c.fg), k);
+            bg = lerp(bg, ember, ring * 0.24);
+            // A half-block's foreground is sky, not text: light it the same.
+            fg = if c.symbol() == "▀" { lerp(fg, ember, ring * 0.24) } else { lerp(fg, hot, ring * 0.2) };
+            c.set_bg(pix::to_color(bg)).set_fg(pix::to_color(fg));
+        }
+    }
+    // The ember itself, the flare, and the sparks, as light over the top.
+    let mut cv = pix::Canvas::new(area.width, area.height);
+    let (px, py) = ((cx - area.x as f32), (cy - area.y as f32) * 2.0);
+    // Two slow breaths before it catches.
+    let breath = if t < flare { 0.5 - 0.5 * (t / flare * std::f32::consts::TAU * 1.0 + 3.14).cos() } else { 1.0 };
+    let alive = 1.0 - ease(((t - flare - 0.2) / 1.1).clamp(0.0, 1.0));
+    let pop = (-((t - flare) / 0.12).powi(2)).exp();
+    cv.glow(px, py, 6.0 + breath * 6.0 + pop * 14.0, ember, (0.4 + 0.45 * breath + pop * 0.6) * alive);
+    cv.glow(px, py, 1.4 + breath * 1.2, hot, (0.7 + 0.3 * breath) * alive);
+    let n = 64;
+    for i in 0..n {
+        let t0 = flare + hash(i, 3) * 0.18;
+        let age = t - t0;
+        if age <= 0.0 {
+            continue;
+        }
+        let life = 0.7 + hash(i, 5) * 0.9;
+        if age > life {
+            continue;
+        }
+        let ang = hash(i, 7) * std::f32::consts::TAU;
+        let speed = 18.0 + hash(i, 11) * 46.0;
+        let sx = px * 2.0 + ang.cos() * speed * ease_out(age / life) * 2.0;
+        // Thrown out, then lifted by the heat.
+        let sy = py * 2.0 + ang.sin() * speed * ease_out(age / life) * 1.6 - age * age * 30.0;
+        let a = (1.0 - age / life).powf(1.4) * (0.6 + 0.4 * hash(i, 13));
+        cv.spark(Spark { x: sx, y: sy, color: lerp(ember, hot, hash(i, 17)), a });
+    }
+    cv.blit(buf, (area.x, area.y), ground, 1.0);
 }
 
 fn put(buf: &mut Buffer, r: Rect, text: &str, style: Style) {

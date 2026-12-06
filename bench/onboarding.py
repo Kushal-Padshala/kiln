@@ -51,7 +51,7 @@ if sys.argv[1:3]==['auth','login']:
 sys.exit(1)
 ''');(bin/'gh').chmod(0o755)
  # The scenery shares rows with the buttons; press() matches whole lines, so keep it off here.
- cmd=shlex.join(['env','PATH='+str(bin),'KILN_DATA='+tmp,'KILN_COLOR=truecolor','NO_COLOR=','KILN_SCENE=off',exe,tmp])
+ cmd=shlex.join(['env','PATH='+str(bin),'KILN_DATA='+tmp,'KILN_COLOR=truecolor','NO_COLOR=','KILN_SCENE=off','KILN_MOTION=off',exe,tmp])
  tm('new-session','-d','-s','k','-x','150','-y','40',cmd)
  tm('set-window-option','-t','k','remain-on-exit','on')
  try:

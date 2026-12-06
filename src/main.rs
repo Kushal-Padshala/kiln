@@ -8,6 +8,8 @@ mod app;
 mod connect;
 mod drive;
 mod integrations;
+mod entrance;
+mod pix;
 mod scene;
 mod event;
 mod git;
@@ -44,6 +46,9 @@ const FRAME: Duration = Duration::from_millis(8);
 const TICK: Duration = Duration::from_millis(app::STEP_MS);
 /// Motion (eased scrolling): ~120 fps, only while something glides.
 const GLIDE: Duration = Duration::from_millis(8);
+/// Art (the kiln entrance, the welcome's fire, the drifting landscape): 60 fps,
+/// only while it moves.
+const ART: Duration = Duration::from_micros(16_667);
 
 /// Buffered stdout that counts bytes and only reaches the terminal on `push`,
 /// so a whole synchronized frame leaves in one write.
@@ -152,6 +157,8 @@ async fn run() -> anyhow::Result<()> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut glide = tokio::time::interval(GLIDE);
     glide.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut art = tokio::time::interval(ART);
+    art.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_draw = Instant::now() - FRAME;
     // Closing the terminal tab (SIGHUP) or a kill (SIGTERM) still saves threads.
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -256,6 +263,7 @@ async fn run() -> anyhow::Result<()> {
                     }
                 }
                 _ = glide.tick(), if app.motion() => app.on_tick(),
+                _ = art.tick(), if app.art_moving() && !app.motion() => app.dirty = true,
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
                 _ = reap_due, if reap_in.is_some() => {}
