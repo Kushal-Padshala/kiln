@@ -474,4 +474,5 @@ Behind every room and the welcome screen sits a dusk landscape: three ridgelines
 - **Parallax:** scrolling the transcript pans the near ridge fastest and the far one barely.
 - **Alive while agents work:** the ridges drift and the horizon warms toward kiln orange while the focused room is working; it cools when the turn ends.
 - **Free at rest:** rendered pixels are cached and only re-rendered when the camera moves, so idle CPU stays at 0%.
-- Toggle it with `/scene`, or start with `KILN_SCENE=off`.
+- **Five built-in landscapes:** dusk, peaks (snow caps), dunes, aurora, sea. Every new room gets its own, picked from the room, so each chat looks different and keeps its look after a relaunch. The welcome screen previews the one your next room will get.
+- On by default. `/scene` hides or shows it, `/scene peaks` uses one everywhere, `/scene mix` goes back to one per room. `KILN_SCENE=off` or `KILN_SCENE=<name>` at launch.

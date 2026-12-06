@@ -672,6 +672,8 @@ pub struct App {
     pub pointer: Option<(u16, u16)>,
     /// The backdrop landscape: on unless turned off with `/scene` or KILN_SCENE=off.
     pub scenery: bool,
+    /// A landscape the user pinned with `/scene <name>`; None = one per room.
+    pub scene_pin: Option<u8>,
     pub look: crate::scene::Look,
     look_at: Instant,
     pub split_percent: u16,
@@ -777,6 +779,7 @@ impl App {
             new_open: false,
             hits: Vec::new(),
             pointer: None,
+            scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
@@ -876,6 +879,16 @@ impl App {
             self.look.warm = target;
         }
         self.look.pan = self.focused().map_or(0.0, |t| t.shown);
+        // Every room gets its own landscape, picked from its id; the welcome
+        // screen previews the one the next room will get.
+        let id = if self.welcome || self.threads.is_empty() {
+            self.next_id
+        } else {
+            self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
+        };
+        let (v, seed) = crate::scene::for_room(id);
+        self.look.variant = self.scene_pin.unwrap_or(v);
+        self.look.seed = seed;
     }
 
     pub fn animating(&self) -> bool {
@@ -4892,7 +4905,7 @@ impl App {
                     Some(a) => match self.parse_kind(a) {
                         Some(k) => Some(k),
                         None => {
-                            self.say(&format!("no agent called {a}"));
+                            self.say(format!("no agent called {a}"));
                             return;
                         }
                     },
@@ -5021,8 +5034,22 @@ impl App {
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),
             "scene" => {
-                self.scenery = !self.scenery;
-                self.say(if self.scenery { "landscape on" } else { "landscape off" });
+                let arg = rest.as_str();
+                let list = crate::scene::names().collect::<Vec<_>>().join(", ");
+                if arg.is_empty() {
+                    self.scenery = !self.scenery;
+                    self.say(if self.scenery { "landscape on" } else { "landscape off" });
+                } else if arg == "mix" || arg == "auto" {
+                    self.scene_pin = None;
+                    self.scenery = true;
+                    self.say("each room gets its own landscape");
+                } else if let Some(v) = crate::scene::by_name(arg) {
+                    self.scene_pin = Some(v);
+                    self.scenery = true;
+                    self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
+                } else {
+                    self.say(format!("landscapes: {list}, or mix"));
+                }
             }
             "quit" => self.quit = true,
             _ => {
