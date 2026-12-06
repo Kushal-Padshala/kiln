@@ -167,7 +167,9 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
             continue;
         }
         if is_ident_start(c) {
+            // The first char may be one only a word can start with (`@decorator`, `$var`).
             let start = i;
+            i += 1;
             while i < n && is_ident(b[i]) {
                 i += 1;
             }
@@ -176,7 +178,7 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
                 Some(syn.kw)
             } else if i < n && (b[i] == b'(' || (b[i] == b'!' && fam == Fam::C)) {
                 Some(syn.func)
-            } else if word.as_bytes()[0].is_ascii_uppercase() && word.len() > 1 && fam != Fam::Script {
+            } else if word.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase()) && word.len() > 1 && fam != Fam::Script {
                 Some(syn.typ)
             } else {
                 None
@@ -220,6 +222,18 @@ fn utf8_len(c: u8) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn at_signs_and_dollars_never_break_highlighting() {
+        let syn = crate::theme::Pal::night().syn;
+        for src in ["@", "@ to mention", "a @@ b", "$", "x = $ 1", "@Override public", "email@host.com", "@@ -1,2 +1,2 @@"] {
+            for lang in ["rs", "py", "js", "sh", "java"] {
+                let spans = line(src, lang, &syn, ratatui::style::Style::new());
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                assert_eq!(text, src, "{lang}: {src}");
+            }
+        }
+    }
+
     use super::*;
     use crate::theme::Pal;
 

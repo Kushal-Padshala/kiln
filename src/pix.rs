@@ -63,7 +63,8 @@ pub fn noise(x: f32, y: f32, seed: i32) -> f32 {
     let (fx, fy) = (x - ix, y - iy);
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
     let (ix, iy) = (ix as i32, iy as i32);
-    let h = |dx: i32, dy: i32| hash(ix + dx + seed * 7919, iy + dy - seed * 104_729);
+    // Wrapping: big seeds overflow, and only the bits matter.
+    let h = |dx: i32, dy: i32| hash(ix.wrapping_add(dx).wrapping_add(seed.wrapping_mul(7919)), iy.wrapping_add(dy).wrapping_sub(seed.wrapping_mul(104_729)));
     let a = h(0, 0) + (h(1, 0) - h(0, 0)) * sx;
     let b = h(0, 1) + (h(1, 1) - h(0, 1)) * sx;
     a + (b - a) * sy
