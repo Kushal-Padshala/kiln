@@ -37,6 +37,13 @@ pub enum Hit {
     ConnectDocs,
     /// A row under "Your tools": connect GitHub, Linear or Slack.
     Link(&'static str),
+    /// An item of the room menu, by index into ROOM_ACTIONS.
+    RoomAct(usize),
+    /// Toggle the rooms sidebar.
+    Sidebar,
+    /// The side panel's + (its Open list) and × (close it).
+    DockNew,
+    DockClose,
     ResizePane { x: u16, width: u16 },
     Compare,
     CancelCompare,
@@ -575,6 +582,38 @@ pub enum View {
     Todo { all: bool, sel: usize, scroll: usize },
 }
 
+/// A right-click menu on a room row.
+pub struct RoomMenu {
+    pub room: ThreadId,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+    /// Delete asks twice: the second press removes it for good.
+    pub confirm: bool,
+}
+
+/// What the room menu offers: label, key, action.
+pub const ROOM_ACTIONS: [(&str, char, &str); 6] = [
+    ("Open beside", 'b', "beside"),
+    ("Rename", 'r', "rename"),
+    ("Fork into a new chat", 'f', "fork"),
+    ("Copy last reply", 'c', "copy"),
+    ("Archive", 'a', "archive"),
+    ("Delete", 'd', "delete"),
+];
+
+/// Every item the side panel's Open list offers: icon, label, key, what it opens.
+pub const DOCK_ITEMS: [(&str, &str, char); 8] = [
+    ("Δ", "Changes", 'c'),
+    ("◇", "Side chat", 's'),
+    ("⑂", "Fork chat", 'k'),
+    ("▤", "Another room", 'r'),
+    ("☐", "Todos", 't'),
+    ("$", "Usage", 'u'),
+    ("≡", "Details", 'i'),
+    ("↧", "Import a session", 'h'),
+];
+
 pub struct Comparison {
     pub stage: usize,
     serial: u64,
@@ -621,6 +660,19 @@ pub struct App {
     /// motion is off, or it was skipped, and the welcome shows settled.
     pub entrance_at: Option<Instant>,
     pub rekindle_at: Option<Instant>,
+    /// The rooms sidebar, hidden with ⌘B / ctrl-b.
+    pub side_hidden: bool,
+    /// Right-click menu on a room.
+    pub room_menu: Option<RoomMenu>,
+    /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
+    pub dock_keys: bool,
+    pub dock_sel: usize,
+    /// The side panel shows the room's details instead of the Open list.
+    pub dock_details: bool,
+    /// Rooms in the order the sidebar shows them (for ⌘1–9).
+    pub side_order: Vec<usize>,
+    /// Archived rooms, read when the Archived list opens.
+    pub archived: Vec<(u64, String, String, u64)>,
     /// Last key, click or scroll: the welcome's fire breathes for a while after it.
     pub last_input: Instant,
     /// Where the welcome screen keeps the kiln emblem (set while drawing it).
@@ -742,7 +794,7 @@ impl App {
                 }
             }
         }
-        let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0) + 1;
+        let next_id = threads.iter().map(|t| t.meta.id).max().unwrap_or(0).max(store.as_ref().map_or(0, |s| s.max_id())) + 1;
         let focus = threads.iter().rposition(|t| t.meta.parent.is_none()).unwrap_or(0);
         let no_rooms = !threads.iter().any(|t| t.meta.parent.is_none());
         let mut installed: Vec<(String, bool)> =
@@ -835,6 +887,13 @@ impl App {
             secret_buf: String::new(),
             entrance_at: None,
             rekindle_at: None,
+            side_hidden: false,
+            room_menu: None,
+            dock_keys: false,
+            dock_sel: 0,
+            dock_details: false,
+            side_order: Vec::new(),
+            archived: Vec::new(),
             last_input: Instant::now(),
             emblem: None,
             glass: Vec::new(),
@@ -3101,7 +3160,7 @@ impl App {
         };
         // Plain letters are always typing. Shortcuts need alt (the panel's buttons
         // send alt+letter when clicked), so a message never turns into an action.
-        if k.modifiers != KeyModifiers::ALT || !"skcuhrt".contains(c) {
+        if k.modifiers != KeyModifiers::ALT || !"skcuhrti".contains(c) {
             return false;
         }
         self.launcher = false;
@@ -3113,7 +3172,12 @@ impl App {
             'h' => self.find_imports(),
             'r' => self.pair_room(),
             't' => self.open_todo(),
-            _ => self.launcher = true,
+            // Details is a page of the panel itself.
+            _ => {
+                self.dock_details = !self.dock_details;
+                self.launcher = true;
+                return true;
+            }
         }
         if !self.launcher && self.split.is_none() {
             self.left = None;
@@ -3154,6 +3218,272 @@ impl App {
     }
 
     /// A side chat (`fork`: false), or a fork that starts as a copy of this conversation.
+    /// Take room `i` and its lanes off the list. Archived keeps everything for
+    /// /archived to bring back; otherwise it is deleted for good.
+    pub fn remove_room(&mut self, i: usize, archive: bool) {
+        let root = self.root_of(i);
+        let id = self.threads[root].meta.id;
+        let title = self.threads[root].meta.title.clone();
+        let keep = self.threads.get(self.focus).map(|t| t.meta.id).filter(|&f| f != id && self.threads[self.focus].meta.parent != Some(id));
+        let mut gone: Vec<usize> = (0..self.threads.len()).filter(|&j| j == root || self.threads[j].meta.parent == Some(id)).collect();
+        if archive {
+            for &j in &gone {
+                self.save(j);
+            }
+        }
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for j in gone {
+            self.cancel_comparison(j);
+            let t = self.threads.remove(j);
+            self.kernels.remove(&t.meta.id);
+            if let Some((_, check)) = self.checks.remove(&t.meta.id) {
+                check.abort();
+            }
+        }
+        if let Some(s) = self.store.as_mut() {
+            let _ = if archive { s.set_archived(id, true) } else { s.delete(id) };
+        }
+        if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
+            self.room_menu = None;
+        }
+        let gone_panel = |x: Option<ThreadId>, threads: &[Thread]| x.is_some_and(|x| !threads.iter().any(|t| t.meta.id == x));
+        if gone_panel(self.split, &self.threads) || gone_panel(self.left, &self.threads) || self.threads.len() < 2 {
+            self.close_panel();
+        }
+        // Stay where you were; if that was the room that went, land on the next newest.
+        self.focus = keep.and_then(|k| self.idx(k)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.view = View::Chat;
+        if self.threads.is_empty() {
+            self.welcome = true;
+            self.connection = None;
+            self.welcome_at = Instant::now();
+        } else {
+            self.ensure_loaded(self.focus);
+            self.unstash(self.focus);
+        }
+        self.say(if archive { format!("archived {title} · /archived brings it back") } else { format!("deleted {title}") });
+    }
+
+    /// Bring an archived room back to the list and open it.
+    pub fn restore_room(&mut self, id: ThreadId) {
+        let Some(s) = self.store.as_ref() else { return };
+        let _ = s.set_archived(id, false);
+        let Ok(saved) = s.load_room(id) else { return };
+        for (m, _) in saved {
+            if self.idx(m.id).is_none() {
+                let stopped = m.stopped;
+                let mut t = Thread::new(m, Vec::new(), false);
+                t.stopped = stopped;
+                self.threads.push(t);
+            }
+        }
+        if let Some(i) = self.idx(id) {
+            self.welcome = false;
+            self.view = View::Chat;
+            self.set_focus(i);
+            self.save(i);
+            let title = self.threads[i].meta.title.clone();
+            self.say(format!("restored {title}"));
+        }
+    }
+
+    /// Fork room `i` into a chat of its own: same conversation so far, its own
+    /// row in the list (not a lane beside the room).
+    pub fn fork_room(&mut self, i: usize) {
+        self.ensure_loaded(i);
+        let title = self.threads[self.root_of(i)].meta.title.clone();
+        match self.open_lane_at(i, true, None, None, true) {
+            Ok(j) => {
+                let t = &mut self.threads[j];
+                t.meta.parent = None;
+                t.meta.title = format!("{title} · fork");
+                self.split = None;
+                self.left = None;
+                self.launcher = false;
+                self.set_focus(j);
+                self.save(j);
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    /// Run a room-menu action on the room it was opened on.
+    pub fn room_act(&mut self, k: usize) {
+        let Some(m) = self.room_menu.as_mut() else { return };
+        let Some(i) = self.threads.iter().position(|t| t.meta.id == m.room) else {
+            self.room_menu = None;
+            return;
+        };
+        let what = ROOM_ACTIONS[k.min(ROOM_ACTIONS.len() - 1)].2;
+        if what == "delete" && !m.confirm {
+            m.confirm = true;
+            m.sel = k;
+            return;
+        }
+        self.room_menu = None;
+        match what {
+            "beside" => {
+                let root = self.root_of(self.focus);
+                if root == i {
+                    return self.say("that's the room you're in");
+                }
+                self.view = View::Chat;
+                self.left = Some(self.threads[root].meta.id);
+                self.split = Some(self.threads[i].meta.id);
+                self.launcher = false;
+                self.ensure_loaded(i);
+                self.set_focus(root);
+            }
+            "rename" => {
+                self.set_focus(i);
+                self.input = format!("/rename {}", self.threads[i].meta.title);
+                self.cursor = self.input.len();
+            }
+            "fork" => self.fork_room(i),
+            "copy" => {
+                self.set_focus(i);
+                self.ensure_loaded(i);
+                self.copy_last();
+            }
+            "archive" => self.remove_room(i, true),
+            "delete" => self.remove_room(i, false),
+            _ => {}
+        }
+    }
+
+    fn room_menu_key(&mut self, k: KeyEvent) {
+        let n = ROOM_ACTIONS.len();
+        let Some(m) = self.room_menu.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.room_menu = None,
+            KeyCode::Up | KeyCode::BackTab => { m.sel = (m.sel + n - 1) % n; m.confirm = false; }
+            KeyCode::Down | KeyCode::Tab => { m.sel = (m.sel + 1) % n; m.confirm = false; }
+            KeyCode::Enter => { let s = m.sel; self.room_act(s); }
+            KeyCode::Char(c) => {
+                if let Some(p) = ROOM_ACTIONS.iter().position(|a| a.1 == c) {
+                    self.room_act(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_archived(&mut self) {
+        self.archived = self.store.as_ref().and_then(|s| s.archived().ok()).unwrap_or_default();
+        self.welcome = false;
+        self.open_menu(MenuKind::Archived);
+    }
+
+    /// Open the side panel's Open list with the keyboard on it.
+    pub fn open_dock(&mut self) {
+        if self.threads.is_empty() {
+            return self.say("start a room first; type anything");
+        }
+        let root = self.root_of(self.focus);
+        self.set_focus(root);
+        self.view = View::Chat;
+        self.split = None;
+        self.left = Some(self.threads[root].meta.id);
+        self.launcher = true;
+        self.dock_keys = true;
+        self.dock_sel = 0;
+    }
+
+    /// Is anything open in the side panel?
+    pub fn dock_open(&self) -> bool {
+        self.panel().is_some() || !matches!(self.view, View::Chat)
+    }
+
+    /// ⌘\: close whatever is in the side panel, or open its list.
+    pub fn toggle_dock(&mut self) {
+        if !matches!(self.view, View::Chat) {
+            self.view = View::Chat;
+        } else if self.panel().is_some() {
+            self.toggle_panel();
+        } else {
+            self.open_dock();
+        }
+        self.dock_keys = self.launcher;
+    }
+
+    /// Pick an item of the Open list.
+    pub fn dock_pick(&mut self, key: char) {
+        self.dock_keys = false;
+        self.launcher_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT));
+    }
+
+    /// ⌘ shortcuts (and their ctrl twins): true when the key was one.
+    fn app_key(&mut self, k: KeyEvent) -> bool {
+        let cmd = k.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let KeyCode::Char(c) = k.code else { return false };
+        let c = c.to_ascii_lowercase();
+        match c {
+            // A new room on the agent you're with.
+            'n' if cmd => match self.focused().map(|t| t.meta.kind.name().to_string()) {
+                Some(agent) => self.slash(&format!("new {agent}")),
+                None => self.slash("new"),
+            },
+            'w' if cmd => {
+                if self.dock_open() && self.dock_keys {
+                    self.toggle_dock();
+                } else if !self.threads.is_empty() {
+                    self.remove_room(self.focus, true);
+                }
+            }
+            'b' if cmd || ctrl => self.side_hidden = !self.side_hidden,
+            '\\' if cmd => self.toggle_dock(),
+            'd' if cmd => match self.view {
+                View::Diff { .. } => self.view = View::Chat,
+                _ => self.open_diff(),
+            },
+            'k' if cmd => self.open_menu(MenuKind::Palette),
+            'e' if cmd => self.open_archived(),
+            '[' if cmd => self.focus_step(-1),
+            ']' if cmd => self.focus_step(1),
+            '1'..='9' if cmd => {
+                let tops = self.top();
+                let rooms: Vec<usize> = if self.side_order.iter().all(|i| tops.contains(i)) && self.side_order.len() == tops.len() { self.side_order.clone() } else { tops };
+                let n = c as usize - '1' as usize;
+                // ⌘9 is always the last room, as in browsers.
+                let pick = if c == '9' { rooms.last() } else { rooms.get(n) };
+                if let Some(&i) = pick {
+                    self.view = View::Chat;
+                    self.set_focus(i);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn dock_key(&mut self, k: KeyEvent) -> bool {
+        if !(self.launcher && self.dock_keys) || !k.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return false;
+        }
+        let n = DOCK_ITEMS.len();
+        match k.code {
+            KeyCode::Up => self.dock_sel = (self.dock_sel + n - 1) % n,
+            KeyCode::Down => self.dock_sel = (self.dock_sel + 1) % n,
+            KeyCode::Enter => self.dock_pick(DOCK_ITEMS[self.dock_sel].2),
+            KeyCode::Esc => {
+                self.dock_keys = false;
+                self.launcher_key(k);
+            }
+            KeyCode::Tab => self.dock_keys = false,
+            KeyCode::Char(c) => match DOCK_ITEMS.iter().find(|d| d.2 == c.to_ascii_lowercase()) {
+                Some(d) => self.dock_pick(d.2),
+                // Anything else is typing: the keyboard goes back to the composer.
+                None => {
+                    self.dock_keys = false;
+                    return false;
+                }
+            },
+            _ => return false,
+        }
+        true
+    }
+
     fn open_lane(&mut self, fork: bool, with: Option<Kind>) {
         if self.threads.get(self.focus).is_none() {
             return self.say("start a room first");
@@ -3778,6 +4108,24 @@ impl App {
         });
     }
 
+    fn archived_data(&self, m: &Menu) -> MenuData {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let items = self.archived.iter().map(|(id, title, agent, when)| {
+            let kind = Kind::parse(agent);
+            let mut it = Item::new(title.clone(), agent.clone(), Act::Restore(*id));
+            if let Some(k) = kind {
+                it = it.dot(self.pal.hue(&k));
+            }
+            it.hint = ago(now - *when as i64);
+            it
+        }).collect();
+        MenuData {
+            items: menu::filter(items, &m.query),
+            placeholder: if self.archived.is_empty() { "nothing archived · ⌘W archives a room".into() } else { "search archived rooms · ↵ restore".into() },
+            ..Default::default()
+        }
+    }
+
     fn import_data(&self, m: &Menu) -> MenuData {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let items = self.imports.iter().enumerate().map(|(i, f)| {
@@ -4020,8 +4368,28 @@ impl App {
                         self.resizing = None;
                         return;
                     }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        // Right-click a room: its menu, where you clicked.
+                        let room = self.hits.iter().rev().find(|(r, h)| hit(r) && matches!(h, Hit::Focus(_))).map(|p| p.1.clone());
+                        self.room_menu = match room {
+                            Some(Hit::Focus(i)) if i < self.threads.len() => {
+                                let r = self.root_of(i);
+                                Some(RoomMenu { room: self.threads[r].meta.id, x: m.column, y: m.row, sel: 0, confirm: false })
+                            }
+                            _ => None,
+                        };
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.room_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(Hit::RoomAct(k)) => self.room_act(k),
+                            _ => self.room_menu = None,
+                        }
+                    }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
+                        if matches!(target, Some(Hit::Composer { .. })) {
+                            self.dock_keys = false;
+                        }
                         // A click inside a pane focuses it first, so the action lands there.
                         let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
                         if let Some(i) = pane {
@@ -4067,6 +4435,12 @@ impl App {
         if self.secret_for.is_some() {
             return self.secret_key(k);
         }
+        if self.room_menu.is_some() {
+            return self.room_menu_key(k);
+        }
+        if self.app_key(k) {
+            return;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if self.welcome && k.code == KeyCode::Char('/') && !ctrl && !alt {
@@ -4110,6 +4484,9 @@ impl App {
         if !(pending && !self.deferred) {
             if self.menu.is_some() {
                 self.menu_key(k);
+                return;
+            }
+            if self.dock_key(k) {
                 return;
             }
             if self.launcher && self.launcher_key(k) {
@@ -4354,6 +4731,7 @@ impl App {
             MenuKind::Model => self.model_data(m),
             MenuKind::Palette => self.palette_data(m),
             MenuKind::Import => self.import_data(m),
+            MenuKind::Archived => self.archived_data(m),
         }
     }
 
@@ -4734,6 +5112,7 @@ impl App {
             Act::Focus(i) => self.set_focus(i),
             Act::OpenModels => self.open_menu(MenuKind::Model),
             Act::Import(i) => self.open_import(i),
+            Act::Restore(id) => self.restore_room(id),
             Act::Model(agent, id) => self.use_model(&agent, &id, effort),
         }
     }
@@ -5090,6 +5469,10 @@ impl App {
                 }
                 self.slash(&c)
             }
+            Hit::RoomAct(k) => self.room_act(k),
+            Hit::Sidebar => self.side_hidden = !self.side_hidden,
+            Hit::DockNew => self.open_dock(),
+            Hit::DockClose => self.toggle_dock(),
             Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
             Hit::NewMenu => {
@@ -5433,27 +5816,16 @@ impl App {
                 }
             }
             "close" => {
-                if self.threads.is_empty() {
-                    return;
-                }
-                self.cancel_comparison(self.focus);
-                let t = self.threads.remove(self.focus);
-                self.kernels.remove(&t.meta.id);
-                if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
-                if let Some(s) = self.store.as_mut() {
-                    let _ = s.delete(t.meta.id);
-                }
-                self.focus = self.focus.min(self.threads.len().saturating_sub(1));
-                self.ensure_loaded(self.focus);
-                if self.split == Some(t.meta.id) || self.left == Some(t.meta.id) || self.threads.len() < 2 {
-                    self.close_panel();
-                }
-                self.unstash(self.focus);
-                self.view = View::Chat;
-                if self.threads.is_empty() {
-                    self.welcome = true; self.connection = None; self.welcome_at = Instant::now();
+                if !self.threads.is_empty() {
+                    self.remove_room(self.focus, true);
                 }
             }
+            "delete" => {
+                if !self.threads.is_empty() {
+                    self.remove_room(self.focus, false);
+                }
+            }
+            "archived" => self.open_archived(),
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),
             "scene" => {
@@ -5483,6 +5855,9 @@ impl App {
                 help.push("ctrl-k everything · ctrl-p models · tab next room · enter send · alt-enter newline · \
                     ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \
                     ctrl-g answer a deferred request · pgup/pgdn dig"
+                    .into());
+                help.push("⌘N new room · ⌘W archive room · ⌘E archived rooms · ⌘B sidebar · ⌘\\ side panel · \
+                    ⌘D changes · ⌘K everything · ⌘1–9 jump to a room · ⌘[ ⌘] previous/next · right-click a room for more"
                     .into());
                 let help = help.join("\n");
                 match self.threads.get_mut(self.focus) {

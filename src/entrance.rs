@@ -291,7 +291,7 @@ pub fn paint(c: &mut Canvas, f: &Frame) {
         let n = ((cols * rows) / 55.0) as i32;
         for i in 0..n {
             let (sx, sy) = (hash(i, 11) * cols * 2.0, hash(i, 23) * rows * 4.0 * 0.62);
-            let tw = 0.55 + 0.45 * (f.clock * (0.6 + hash(i, 5) * 1.8) + hash(i, 7) * 6.28).sin();
+            let tw = 0.55 + 0.45 * (f.clock * (0.6 + hash(i, 5) * 1.8) + hash(i, 7) * std::f32::consts::TAU).sin();
             let b = (0.25 + hash(i, 3).powi(3) * 0.75) * tw * f.stars;
             let pi = ((sy / 2.0) as usize).min(c.h - 1) * c.w + ((sx / 2.0) as usize).min(c.w - 1);
             if c.cover[pi] > 0.05 {

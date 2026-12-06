@@ -298,7 +298,7 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
             let n = pix::hash(wx / 2, y as i32 * 7 + 3);
             if stars && clear[row * w + cx] && clear[(row + 1) * w + cx] && n > 0.965 {
                 let bit = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80][(pix::hash(wx / 2, y as i32) * 7.99) as usize];
-                let tw = 0.6 + 0.4 * (look.twinkle * (0.5 + pix::hash(wx, 5) * 1.5) + pix::hash(wx, 9) * 6.28).sin();
+                let tw = 0.6 + 0.4 * (look.twinkle * (0.5 + pix::hash(wx, 5) * 1.5) + pix::hash(wx, 9) * std::f32::consts::TAU).sin();
                 let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a;
                 let bg = lerp(top, low, 0.5);
                 cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(lerp(bg, pix::rgb(0xDDE4FF), b))).set_bg(pix::to_color(bg));

@@ -111,6 +111,11 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN helper INTEGER DEFAULT 0", []);
             db.execute_batch("PRAGMA user_version = 9")?;
         }
+        if v < 10 {
+            // Archived rooms leave the list but keep everything; restore brings them back.
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN archived INTEGER DEFAULT 0", []);
+            db.execute_batch("PRAGMA user_version = 10")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
@@ -208,21 +213,49 @@ impl Store {
     }
 
     pub fn delete(&mut self, id: u64) -> anyhow::Result<()> {
-        self.db.execute("DELETE FROM threads WHERE id=?1", params![id as i64])?;
-        self.db.execute("DELETE FROM blocks WHERE thread=?1", params![id as i64])?;
+        // The room and its lanes, with every block.
+        self.db.execute("DELETE FROM blocks WHERE thread=?1 OR thread IN (SELECT id FROM threads WHERE parent=?1)", params![id as i64])?;
+        self.db.execute("DELETE FROM threads WHERE id=?1 OR parent=?1", params![id as i64])?;
         Ok(())
     }
 
     /// The 40 most recent rooms and their lanes (metadata and last-changed time;
     /// blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
-        let mut q = self.db.prepare(
-            "WITH top AS (SELECT id FROM threads WHERE parent IS NULL ORDER BY updated DESC LIMIT 40)
+        self.load_where("SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 40", [])
+    }
+
+    /// One room and its lanes (restoring it from the archive).
+    pub fn load_room(&self, id: u64) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
+        self.load_where("SELECT ?1", [id as i64])
+    }
+
+    /// Highest room id ever used (archived rooms included), so new ids never collide.
+    pub fn max_id(&self) -> u64 {
+        self.db.query_row("SELECT COALESCE(MAX(id),0) FROM threads", [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64
+    }
+
+    /// Archive or restore a room (its lanes go with it: they hang off it).
+    pub fn set_archived(&self, id: u64, on: bool) -> anyhow::Result<()> {
+        self.db.execute("UPDATE threads SET archived=?2 WHERE id=?1", params![id as i64, on as i64])?;
+        Ok(())
+    }
+
+    /// Archived rooms, newest first: (id, title, agent, last changed).
+    pub fn archived(&self) -> anyhow::Result<Vec<(u64, String, String, u64)>> {
+        let mut q = self.db.prepare("SELECT id,title,kind,updated FROM threads WHERE parent IS NULL AND archived=1 ORDER BY updated DESC LIMIT 200")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
+        let mut q = self.db.prepare(&format!(
+            "WITH top AS ({top})
              SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper
-             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC",
-        )?;
+             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC"
+        ))?;
         let mut out: Vec<(ThreadMeta, u64)> = q
-            .query_map([], |r| {
+            .query_map(p, |r| {
                 let kind_s: String = r.get(2)?;
                 let acp: Option<String> = r.get(3)?;
                 let kind = match acp {

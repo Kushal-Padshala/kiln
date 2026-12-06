@@ -85,7 +85,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let panel = if two { app.panel() } else { None };
     let side_view = two && !matches!(app.view, View::Chat);
     let mut main = area;
-    if wide && ((panel.is_none() && !side_view) || area.width >= 160) {
+    if app.side_hidden && !app.threads.is_empty() {
+        // Folded away: a slim rail keeps one mark per room and the way back.
+        let side = Rect::new(area.x, area.y, 4, area.height);
+        draw_rail(f.buffer_mut(), side, app, &pal);
+        main = Rect::new(area.x + 4, area.y, area.width - 4, area.height);
+    } else if wide && ((panel.is_none() && !side_view) || area.width >= 160) {
         let cw = (area.width / 5).clamp(SIDE_W, 34);
         let side = Rect::new(area.x, area.y, cw, area.height);
         draw_side(f.buffer_mut(), side, app, &pal);
@@ -157,6 +162,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             f.buffer_mut().set_string(work.x+lw,work.y+work.height/2,"↔",Style::new().fg(pal.beacon));
         }
         let left = panel.map(|p| p.0).unwrap_or(app.focus);
+        // The side panel's tab strip: what's open, + for the Open list, × to close.
+        let b = if b.height > 6 {
+            draw_dock_tabs(f.buffer_mut(), Rect::new(b.x, b.y, b.width, 1), app, &pal, side_view, panel.and_then(|p| p.1));
+            Rect::new(b.x, b.y + 1, b.width, b.height - 1)
+        } else {
+            b
+        };
         let lbody = if panel.is_some() { Body::Room(left, Tabs::Chip) } else { Body::Room(left, Tabs::Lanes) };
         cursor = column(f, a, app, &pal, Some(Some(left)), lbody, true);
         let right = match (side_view, panel.and_then(|p| p.1)) {
@@ -201,6 +213,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if let Some(c) = cursor {
         f.set_cursor_position(c);
+    }
+    if app.room_menu.is_some() {
+        draw_room_menu(f.buffer_mut(), area, app, &pal);
     }
     if app.rekindling() {
         draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
@@ -497,7 +512,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let nw = new_lbl.width() as u16;
     let button = Rect::new(r.x + w - nw - 1, y, nw, 1);
     buf.set_string(button.x, y, new_lbl, Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD));
-        app.hits.push((button, Hit::NewMenu));
+    app.hits.push((button, Hit::NewMenu));
+    // Fold the sidebar away (⌘B).
+    if button.x > x + 8 {
+        let fold = Rect::new(button.x - 3, y, 2, 1);
+        buf.set_string(fold.x, y, "«", base.fg(pal.dim));
+        app.hits.push((fold, Hit::Sidebar));
+    }
     y += 2;
     // Where you are: the project by name, its branch beside it.
     let cwd = app.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| app.cwd.clone());
@@ -578,6 +599,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x, y, format!("↑ {first} more"), base.fg(pal.dim));
         y += 1;
     }
+    app.side_order = rows.iter().filter_map(|r| r.1).collect();
     let step = app.step();
     let list_end = r.bottom() - foot_h;
     for (k, row) in rows.iter().enumerate().skip(first) {
@@ -1220,6 +1242,9 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
 /// The empty panel: what can open beside this room, and the lanes it has.
 fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
+    if !app.dock_details {
+        return draw_open_list(buf, r, app, root, pal);
+    }
     let mut hits = Vec::new();
     let x = r.x + 2;
     let w = r.width.saturating_sub(4);
@@ -1235,8 +1260,8 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
     let bottom = r.bottom();
     buf.set_string(x - 2, y, "▌", Style::new().fg(hue));
     buf.set_string(x, y, fit(&format!("Details · {}", t.meta.title), wu.saturating_sub(4)), ink.add_modifier(Modifier::BOLD));
-    buf.set_string(r.right() - 4, y, " × ", dim);
-    hits.push((Rect::new(r.right() - 4, y, 3, 1), Hit::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+    buf.set_string(r.right() - 4, y, " ‹ ", dim);
+    hits.push((Rect::new(r.right() - 4, y, 3, 1), Hit::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT))));
     y += 1;
     let cwd = t.meta.cwd.to_string_lossy().replace(&std::env::var("HOME").unwrap_or_default(), "~");
     let mut sub = format!("{} · {}", t.meta.kind.name(), tail(&cwd, wu.saturating_sub(20)));
@@ -1246,33 +1271,6 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
     buf.set_string(x, y, fit(&sub, wu), dim);
     y += 2;
 
-    // Buttons, wrapped; a click sends alt+its letter.
-    let items: [(&str, &str, char); 7] = [
-        ("◇", "Side chat", 's'),
-        ("⑂", "Fork", 'k'),
-        ("Δ", "Changes", 'c'),
-        ("☐", "Todo", 't'),
-        ("$", "Usage", 'u'),
-        ("↧", "Import", 'h'),
-        ("▤", "Another room", 'r'),
-    ];
-    let mut bx = x;
-    for (g, label, key) in items {
-        let s = format!(" {g} {label} ");
-        let bw = s.width() as u16;
-        if bx + bw > x + w {
-            bx = x;
-            y += 2;
-        }
-        if y >= bottom {
-            return hits;
-        }
-        buf.set_string(bx, y, &s, btn);
-        buf.set_string(bx + 1, y, g, btn.fg(pal.beacon));
-        hits.push((Rect::new(bx, y, bw, 1), Hit::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT))));
-        bx += bw + 1;
-    }
-    y += 2;
 
     let section = |buf: &mut Buffer, y: &mut u16, title: String| {
         if *y < bottom {
@@ -2450,7 +2448,7 @@ fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
     let mut cv = pix::Canvas::new(area.width, area.height);
     let (px, py) = ((cx - area.x as f32), (cy - area.y as f32) * 2.0);
     // Two slow breaths before it catches.
-    let breath = if t < flare { 0.5 - 0.5 * (t / flare * std::f32::consts::TAU * 1.0 + 3.14).cos() } else { 1.0 };
+    let breath = if t < flare { 0.5 - 0.5 * (t / flare * std::f32::consts::TAU + std::f32::consts::PI).cos() } else { 1.0 };
     let alive = 1.0 - ease(((t - flare - 0.2) / 1.1).clamp(0.0, 1.0));
     let pop = (-((t - flare) / 0.12).powi(2)).exp();
     cv.glow(px, py, 6.0 + breath * 6.0 + pop * 14.0, ember, (0.4 + 0.45 * breath + pop * 0.6) * alive);
@@ -2475,6 +2473,159 @@ fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
         cv.spark(Spark { x: sx, y: sy, color: lerp(ember, hot, hash(i, 17)), a });
     }
     cv.blit(buf, (area.x, area.y), ground, 1.0);
+}
+
+/// The side panel's tab strip, after Zeron's: the open thing as a tab, + for
+/// the Open list, × to close the panel.
+fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view: bool, lane: Option<usize>) {
+    let base = Style::new().fg(pal.dim).bg(pal.ground);
+    buf.set_style(r, base);
+    let (icon, name) = if side_view {
+        match app.view {
+            View::Diff { .. } => ("Δ", "Changes".to_string()),
+            View::Todo { .. } => ("☐", "Todos".to_string()),
+            _ => ("$", "Usage".to_string()),
+        }
+    } else if let Some(j) = lane {
+        let t = &app.threads[j];
+        (if t.meta.lane.is_some() { "◆" } else if t.meta.parent.is_some() { "◇" } else { "▤" }, t.meta.title.clone())
+    } else if app.dock_details {
+        ("≡", "Details".to_string())
+    } else {
+        ("▦", "Open".to_string())
+    };
+    let label = fit(&name, (r.width as usize).saturating_sub(12).min(28));
+    let tw = label.width() as u16 + 5;
+    let tab = Rect::new(r.x + 1, r.y, tw, 1);
+    buf.set_style(tab, Style::new().bg(pal.wall).fg(pal.ink));
+    buf.set_string(tab.x + 1, r.y, icon, Style::new().bg(pal.wall).fg(pal.beacon));
+    buf.set_string(tab.x + 3, r.y, &label, Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD));
+    let plus = Rect::new(tab.right() + 1, r.y, 3, 1);
+    if plus.right() < r.right() {
+        buf.set_string(plus.x, r.y, " + ", base.fg(pal.ink));
+        app.hits.push((plus, Hit::DockNew));
+    }
+    let close = Rect::new(r.right().saturating_sub(4), r.y, 3, 1);
+    buf.set_string(close.x, r.y, " × ", base.fg(pal.dim));
+    app.hits.push((close, Hit::DockClose));
+}
+
+/// The Open list: where you are, then everything the panel can show, each
+/// with its letter. Letters pick while the list has the keyboard (⌘\ opens it
+/// that way); otherwise alt+letter, so typing never turns into an action.
+fn draw_open_list(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    let t = &app.threads[root];
+    let w = r.width.saturating_sub(6).min(46);
+    let x = r.x + (r.width.saturating_sub(w)) / 2;
+    let rows = 2 + 2 + crate::app::DOCK_ITEMS.len() as u16 * 2;
+    let mut y = r.y + r.height.saturating_sub(rows) / 3;
+    let ink = Style::new().fg(pal.ink);
+    let dim = Style::new().fg(pal.dim);
+    let proj = t.meta.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
+    if y < r.bottom() {
+        buf.set_string(x, y, "▤", dim);
+        buf.set_string(x + 3, y, fit(&t.meta.title, w as usize - 3), ink);
+    }
+    y += 1;
+    if y < r.bottom() {
+        buf.set_string(x, y, "▢", dim);
+        let mut p = proj;
+        if let Some(b) = &t.meta.branch {
+            p.push_str(&format!("  ⑂ {b}"));
+        }
+        buf.set_string(x + 3, y, fit(&p, w as usize - 3), dim);
+    }
+    y += 2;
+    if y < r.bottom() {
+        buf.set_string(x, y, "Open", dim);
+    }
+    y += 1;
+    let keys = app.dock_keys;
+    for (k, (icon, label, key)) in crate::app::DOCK_ITEMS.iter().enumerate() {
+        if y >= r.bottom() {
+            break;
+        }
+        let row = Rect::new(x.saturating_sub(1), y, w + 2, 1);
+        let sel = keys && k == app.dock_sel;
+        let st = if sel { Style::new().bg(pal.wall).fg(pal.ink) } else { ink };
+        buf.set_style(row, st);
+        buf.set_string(x, y, icon, st.fg(pal.beacon));
+        buf.set_string(x + 3, y, label, st);
+        let cap = format!(" {} ", key.to_ascii_uppercase());
+        let cs = Style::new().bg(mix(pal.wall, pal.ink, 0.08)).fg(if keys { pal.ink } else { pal.dim });
+        buf.set_string(x + w - 3, y, &cap, cs);
+        hits.push((row, Hit::Key(KeyEvent::new(KeyCode::Char(*key), KeyModifiers::ALT))));
+        y += 2;
+    }
+    if y < r.bottom() {
+        let tip = if keys { "letter or ↑↓ ↵ · esc closes · type to go back" } else { "alt+letter · ⌘\\ to choose by key" };
+        buf.set_string(x, y.min(r.bottom() - 1), fit(tip, w as usize), dim);
+    }
+    hits
+}
+
+/// The sidebar folded away: ☰ to bring it back, then one mark per room.
+fn draw_rail(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let side = mix(pal.ground, pal.wall, 0.45);
+    buf.set_style(Rect::new(r.x, r.y, r.width - 1, r.height), Style::new().bg(side));
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.right() - 1, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
+    }
+    buf.set_string(r.x + 1, r.y + 1, "☰", Style::new().bg(side).fg(pal.ink));
+    app.hits.push((Rect::new(r.x, r.y + 1, r.width - 1, 1), Hit::Sidebar));
+    let step = app.step();
+    let root = app.root_of(app.focus);
+    let mut y = r.y + 3;
+    for i in app.top().into_iter().rev() {
+        if y + 1 >= r.bottom() {
+            break;
+        }
+        let here = i == root;
+        let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { Style::new().bg(side).fg(pal.dim) };
+        buf.set_style(Rect::new(r.x, y, r.width - 1, 1), st);
+        let (mark, mst) = state_mark(&app.threads[i], step, pal, st);
+        buf.set_string(r.x + 1, y, mark, mst);
+        app.hits.push((Rect::new(r.x, y, r.width - 1, 1), Hit::Focus(i)));
+        y += 2;
+    }
+}
+
+/// Right-click on a room: what you can do with it, by click or by letter.
+fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(m) = app.room_menu.as_ref() else { return };
+    let Some(i) = app.threads.iter().position(|t| t.meta.id == m.room) else { return };
+    let acts = crate::app::ROOM_ACTIONS;
+    let w = 30u16.min(area.width);
+    let h = acts.len() as u16 + 4;
+    let x = m.x.min(area.right().saturating_sub(w));
+    let y = if m.y + h > area.bottom() { m.y.saturating_sub(h) } else { m.y + 1 }.max(area.y);
+    let card = Rect::new(x, y, w, h.min(area.height));
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    // Blank the cells first: sky half-blocks would otherwise show through.
+    for yy in card.top()..card.bottom() {
+        buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+    }
+    buf.set_string(x + 2, y + 1, fit(&app.threads[i].meta.title, w as usize - 4), base.add_modifier(Modifier::BOLD));
+    let (sel, confirm) = (m.sel, m.confirm);
+    let mut hits = Vec::new();
+    for (k, (label, key, what)) in acts.iter().enumerate() {
+        let yy = y + 3 + k as u16;
+        if yy >= card.bottom() {
+            break;
+        }
+        let row = Rect::new(x, yy, w, 1);
+        let danger = *what == "delete";
+        let on = k == sel;
+        let st = if on { base.bg(if danger && confirm { pal.signal } else { pal.wall }) } else { base };
+        buf.set_style(row, st);
+        let text = if danger && confirm { "Delete for good? click again" } else { label };
+        buf.set_string(x + 2, yy, fit(text, w as usize - 7), st.fg(if danger { pal.signal } else { pal.ink }).fg(if danger && confirm && on { pal.ground } else if danger { pal.signal } else { pal.ink }));
+        buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
+        hits.push((row, Hit::RoomAct(k)));
+    }
+    app.hits.extend(hits);
 }
 
 fn put(buf: &mut Buffer, r: Rect, text: &str, style: Style) {

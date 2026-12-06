@@ -44,7 +44,9 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("bili", "", "on|off", "route through billion-context"),
     ("stop", "", "", "stop the current turn"),
     ("rename", "", "<title>", "rename this room"),
-    ("close", "x", "", "close this room"),
+    ("close", "x", "", "archive this room (⌘W); /archived brings it back"),
+    ("archived", "", "", "reopen an archived room (⌘E)"),
+    ("delete", "", "", "delete this room and its history for good"),
     ("day", "", "", "light theme"),
     ("scene", "", "[dusk|peaks|dunes|aurora|sea|mix]", "landscape: toggle, pin one, or one per room"),
     ("night", "", "", "dark theme"),
@@ -63,6 +65,7 @@ pub enum Kind {
     Model,
     Palette,
     Import,
+    Archived,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +80,8 @@ pub enum Act {
     OpenModels,
     /// Open a native session: index into the import list.
     Import(usize),
+    /// Bring an archived room back.
+    Restore(u64),
 }
 
 #[derive(Clone, Debug)]
