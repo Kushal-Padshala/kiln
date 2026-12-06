@@ -218,10 +218,12 @@ pub const AGENT_TOOLS: [&str; 5] = ["agent_start", "agent_wait", "side_chat", "c
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
 /// (unless the room has full access).
 pub const PY_TOOLS: [&str; 1] = ["python"];
+/// Shows a document in kiln's Docs panel (forwarded over `KILN_SOCK`).
+pub const DOC_SOCK_TOOLS: [&str; 1] = ["doc_open"];
 
 /// Every tool the agents may call without their own prompt.
 pub fn allowed() -> impl Iterator<Item = &'static str> {
-    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).chain(crate::tools::NAMES.iter()).chain(crate::integrations::NAMES.iter()).copied()
+    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).chain(crate::doc::TOOLS.iter()).chain(DOC_SOCK_TOOLS.iter()).chain(crate::tools::NAMES.iter()).chain(crate::integrations::NAMES.iter()).copied()
 }
 
 fn agent_tools() -> Value {
@@ -280,6 +282,12 @@ fn ask_kiln(req: Value) -> Result<String, String> {
 fn tools() -> Value {
     let mut t = base_tools();
     let sock = std::env::var_os("KILN_SOCK").is_some();
+    if let (Some(a), Some(b)) = (t.as_array_mut(), crate::doc::schemas().as_array()) {
+        a.extend(b.iter().cloned());
+        if sock {
+            a.push(crate::doc::open_schema());
+        }
+    }
     if sock && std::env::var_os("KILN_AGENTS").is_some() {
         if let (Some(a), Some(b)) = (t.as_array_mut(), agent_tools().as_array()) {
             a.extend(b.iter().cloned());
@@ -324,12 +332,17 @@ fn base_tools() -> Value {
 }
 
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
-    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) || crate::tools::NAMES.contains(&name) || crate::integrations::NAMES.contains(&name) {
+    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) || DOC_SOCK_TOOLS.contains(&name) || crate::tools::NAMES.contains(&name) || crate::integrations::NAMES.contains(&name) {
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
         let mut req = a.clone();
         req["op"] = json!(name);
         req["room"] = json!(room);
         return ask_kiln(req);
+    }
+    if crate::doc::TOOLS.contains(&name) {
+        let root = std::env::current_dir().unwrap_or_default();
+        let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
+        return crate::doc::call(&root, name, a, || ask_kiln(json!({"op": "doc_viewing", "room": room})));
     }
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let now = now();
@@ -453,7 +466,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(handle(&db, "/p", &json!({"jsonrpc":"2.0","method":"notifications/initialized"}), 0).is_none());
         let list = handle(&db, "/p", &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), 0).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), TOOLS.len());
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), TOOLS.len() + crate::doc::TOOLS.len());
         let add = handle(&db, "/p", &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"todo_add","arguments":{"text":"check flaky test","remind":"10m"}}}), 0).unwrap();
         assert!(add["result"]["content"][0]["text"].as_str().unwrap().starts_with("added #"));
         handle(&db, "/q", &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"todo_add","arguments":{"text":"other project"}}}), 0);

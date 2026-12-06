@@ -174,6 +174,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let right = match (side_view, panel.and_then(|p| p.1)) {
             (true, _) if matches!(app.view, View::Diff { .. }) => column(f, b, app, &pal, None, Body::Diff, true),
             (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
+            (true, _) if matches!(app.view, View::Docs { .. }) => column(f, b, app, &pal, None, Body::Docs, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
@@ -187,6 +188,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let body = match app.view {
             View::Usage { .. } => Body::Usage,
             View::Todo { .. } => Body::Todo,
+            View::Docs { .. } => Body::Docs,
             View::Worktrees { .. } => Body::Worktrees,
             _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
@@ -862,6 +864,7 @@ enum Body {
     Diff,
     Usage,
     Todo,
+    Docs,
     Worktrees,
     Launcher(usize),
     Empty,
@@ -960,6 +963,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         Body::Usage => {
             app.body_h = body_r.height;
             draw_usage(buf, body_r, app, pal);
+        }
+        Body::Docs => {
+            app.body_h = body_r.height;
+            draw_docs(buf, body_r, app, pal);
         }
         Body::Todo => {
             app.body_h = body_r.height;
@@ -2679,6 +2686,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
         match app.view {
             View::Diff { .. } => ("Δ", "Changes".to_string()),
             View::Todo { .. } => ("☐", "Todos".to_string()),
+            View::Docs { .. } => ("▤", app.docs.open.as_ref().map(|o| if o.title.is_empty() { o.rel.clone() } else { o.title.clone() }).unwrap_or_else(|| "Docs".to_string())),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
             _ => ("$", "Usage".to_string()),
         }
@@ -3016,6 +3024,171 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     if jump.is_some() {
         app.diff_jump = jump;
     }
+}
+
+/// The Docs panel: the project's documents, or the one being read as Markdown.
+fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    if r.height < 3 || r.width < 12 {
+        return;
+    }
+    let hs = Style::new().bg(pal.wall).fg(pal.dim);
+    let ground = Style::new().bg(pal.ground);
+    for y in r.y..r.bottom() {
+        buf.set_string(r.x, y, " ".repeat(r.width as usize), ground);
+    }
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let w = body.width as usize;
+    let dim = Style::new().fg(pal.dim).bg(pal.ground);
+    if let Some(o) = app.docs.open.as_mut() {
+        // Header: back, the title, where you are.
+        buf.set_string(r.x + 1, r.y, "←", hs.fg(pal.beacon));
+        app.hits.push((Rect::new(r.x, r.y, 3, 1), Hit::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        let width = body.width.saturating_sub(4).max(8);
+        if o.cache.as_ref().is_none_or(|c| c.0 != width || c.1 != o.pages.len()) {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            let mut starts = Vec::new();
+            let paged = o.total.is_some_and(|n| n > 1);
+            if !paged {
+                lines.push(Line::default());
+            }
+            for (n, page) in o.pages.iter().enumerate() {
+                starts.push(lines.len());
+                if paged {
+                    let label = format!(" {} ", n + 1);
+                    let side = (width as usize).saturating_sub(label.width()) / 2;
+                    lines.push(Line::styled(format!("{}{label}{}", "╌".repeat(side), "╌".repeat(side)), Style::new().fg(pal.haze)));
+                    lines.push(Line::default());
+                }
+                lines.extend(md::render(page, width as usize, pal));
+                lines.push(Line::default());
+            }
+            o.cache = Some((width, o.pages.len(), lines, starts));
+        }
+        let Some((_, _, lines, starts)) = o.cache.as_ref() else { return };
+        let view = body.height as usize;
+        if let Some(p) = o.at_page {
+            let last = o.total.unwrap_or(usize::MAX).saturating_sub(1);
+            let p = p.min(last);
+            if let Some(&s) = starts.get(p) {
+                o.scroll = s;
+                o.at_page = None;
+            } else if o.err.is_some() || o.total.is_some_and(|t| o.pages.len() >= t) {
+                o.at_page = None;
+            }
+        }
+        let max = lines.len().saturating_sub(view.saturating_sub(2));
+        o.scroll = o.scroll.min(max);
+        let page_now = starts.iter().rposition(|&s| s <= o.scroll).unwrap_or(0) + 1;
+        let mut right = match o.total {
+            Some(t) if t > 1 => format!("p {page_now}/{t}"),
+            _ => String::new(),
+        };
+        if o.err.is_none() && o.total.is_none_or(|t| o.pages.len() < t) {
+            right = if o.total.is_some() { format!("{right} · reading {}/{}", o.pages.len(), o.total.unwrap_or(0)) } else { "opening…".to_string() };
+        }
+        let title = if o.title.is_empty() { o.rel.clone() } else { o.title.clone() };
+        let rw = right.width() + 2;
+        buf.set_string(r.x + 3, r.y, fit(&title, w.saturating_sub(rw + 5)), hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+        if rw < w {
+            buf.set_string(r.right() - rw as u16, r.y, &right, hs);
+        }
+        if let Some(e) = &o.err {
+            buf.set_string(body.x + 2, body.y + 1, fit(e, w.saturating_sub(4)), Style::new().fg(pal.ember).bg(pal.ground));
+            return;
+        }
+        for (n, line) in lines.iter().skip(o.scroll).take(view).enumerate() {
+            buf.set_line(body.x + 2, body.y + n as u16, line, width);
+        }
+        // A thin scroll thumb on the right edge.
+        if lines.len() > view && view > 2 {
+            let h = ((view * view) / lines.len()).max(1);
+            let top = (o.scroll * (view - h)) / max.max(1);
+            for y in 0..h {
+                buf.set_string(body.right() - 1, body.y + (top + y) as u16, "▐", Style::new().fg(pal.haze).bg(pal.ground));
+            }
+        }
+        return;
+    }
+    let root = crate::usage::short(&app.docs.root.to_string_lossy());
+    buf.set_string(r.x + 2, r.y, "docs", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+    let Some(list) = app.docs.entries.as_ref() else {
+        buf.set_string(body.x + 3, body.y + 1, "looking for documents…", dim);
+        return;
+    };
+    buf.set_string(r.x + 8, r.y, fit(&format!("{} in {root}", list.len()), w.saturating_sub(10)), hs);
+    if list.is_empty() {
+        let lines = [
+            "no documents in this project yet.".to_string(),
+            String::new(),
+            "PDFs and papers, epub, docx, pptx, xlsx, html, markdown and".to_string(),
+            "text files show up here. Agents read them too: ask".to_string(),
+            "“what does the paper in docs/ say about…”".to_string(),
+        ];
+        for (k, l) in lines.iter().enumerate() {
+            if (k as u16) + 1 < body.height {
+                buf.set_string(body.x + 3, body.y + 1 + k as u16, fit(l, w.saturating_sub(4)), if k == 0 { Style::new().fg(pal.ink).bg(pal.ground) } else { dim });
+            }
+        }
+        return;
+    }
+    let View::Docs { sel, scroll } = &mut app.view else { return };
+    *sel = (*sel).min(list.len() - 1);
+    let view = body.height.saturating_sub(1) as usize;
+    if *sel < *scroll {
+        *scroll = *sel;
+    } else if *sel >= *scroll + view {
+        *scroll = *sel + 1 - view;
+    }
+    *scroll = (*scroll).min(list.len().saturating_sub(view));
+    let (sel, scroll) = (*sel, *scroll);
+    for (n, e) in list.iter().enumerate().skip(scroll).take(view) {
+        let y = body.y + 1 + (n - scroll) as u16;
+        let base = Style::new().bg(if n == sel { pal.wall } else { pal.ground });
+        buf.set_string(body.x, y, " ".repeat(w), base);
+        if n == sel {
+            buf.set_string(body.x, y, "▌", base.fg(pal.beacon));
+        }
+        let paged = matches!(e.kind, crate::doc::Kind::Pdf | crate::doc::Kind::Book | crate::doc::Kind::Office);
+        buf.set_string(body.x + 2, y, e.kind.icon(), base.fg(if paged { pal.beacon } else { pal.dim }));
+        let size = crate::doc::size_label(e.size);
+        let room = w.saturating_sub(size.width() + 8);
+        let (dir, file) = match e.rel.rsplit_once('/') {
+            Some((d, f)) => (format!("{d}/"), f.to_string()),
+            None => (String::new(), e.rel.clone()),
+        };
+        let file_w = file.width().min(room);
+        let dir = if dir.width() + file_w > room { fit_left(&dir, room.saturating_sub(file_w)) } else { dir };
+        let x = body.x + 4;
+        buf.set_string(x, y, &dir, base.fg(pal.dim));
+        buf.set_string(x + dir.width() as u16, y, fit(&file, room.saturating_sub(dir.width())), base.fg(pal.ink));
+        if size.width() + 6 < w {
+            buf.set_string(body.right() - size.width() as u16 - 2, y, &size, base.fg(pal.haze));
+        }
+        app.hits.push((Rect::new(body.x, y, body.width, 1), Hit::Doc(n)));
+    }
+}
+
+/// The end of `s` in `w` columns, with an ellipsis in front when cut.
+fn fit_left(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 1;
+    for c in s.chars().rev() {
+        let cw = c.to_string().width();
+        if used + cw > w {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    out.reverse();
+    format!("…{}", out.into_iter().collect::<String>())
 }
 
 /// Todos and reminders: a header with the scope, then one clickable row each.
@@ -3601,6 +3774,10 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
         let side = t.is_some_and(|t| t.meta.parent.is_some());
         let ph = if matches!(app.view, View::Todo { .. }) && live {
             "add a todo · end with @10m, @3pm or @tomorrow 9:00 to ring a reminder".to_string()
+        } else if matches!(app.view, View::Docs { .. }) && live && app.docs.open.is_some() {
+            format!("ask {who} about this document · ←/→ pages · esc back to the list")
+        } else if matches!(app.view, View::Docs { .. }) && live {
+            format!("↑↓ enter to read · or ask {who}: “open the attention paper”, “summarize the spec”")
         } else if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
@@ -3664,6 +3841,19 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                 ("☐", "Tick", key(KeyCode::Char(' '), none)),
                 ("×", "Remove", key(KeyCode::Delete, none)),
                 ("⇄", "This project / all", key(KeyCode::Tab, none)),
+            ];
+        }
+        View::Docs { .. } if app.docs.open.is_some() => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("‹", "Page", key(KeyCode::Left, none)),
+                ("›", "Page", key(KeyCode::Right, none)),
+            ];
+        }
+        View::Docs { .. } => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("↵", "Read", key(KeyCode::Enter, none)),
             ];
         }
         View::Usage { .. } => {

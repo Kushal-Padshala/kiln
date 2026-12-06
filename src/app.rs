@@ -28,6 +28,8 @@ pub const REKINDLE_S: f32 = 1.9;
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
 pub enum Hit {
+    /// A document in the Docs list, by index.
+    Doc(usize),
     ConnectPage(usize),
     Connect(usize),
     ConnectBack,
@@ -652,6 +654,8 @@ pub enum View {
     Usage { rows: Option<(Vec<crate::usage::Row>, i64)>, range: usize, all: bool, scroll: usize },
     /// Todos and reminders. `all`: every project, else this one. `sel`: selected row.
     Todo { all: bool, sel: usize, scroll: usize },
+    /// The project's documents (`sel`, `scroll`: the list); an open one reads in `App::docs`.
+    Docs { sel: usize, scroll: usize },
     /// Worktree manager: inspect, merge, and prune leftover room worktrees.
     Worktrees {
         repo: Option<PathBuf>,
@@ -685,7 +689,7 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 6] = [
 ];
 
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
-pub const DOCK_ITEMS: [(&str, &str, char); 8] = [
+pub const DOCK_ITEMS: [(&str, &str, char); 9] = [
     ("Δ", "Changes", 'c'),
     ("◇", "Side chat", 's'),
     ("⑂", "Fork chat", 'k'),
@@ -694,7 +698,35 @@ pub const DOCK_ITEMS: [(&str, &str, char); 8] = [
     ("$", "Usage", 'u'),
     ("≡", "Details", 'i'),
     ("↧", "Import a session", 'h'),
+    ("▤", "Docs & papers", 'd'),
 ];
+
+/// The Docs panel: the project's documents and the one being read.
+#[derive(Default)]
+pub struct Docs {
+    pub root: PathBuf,
+    pub entries: Option<Vec<crate::doc::Entry>>,
+    pub open: Option<OpenDoc>,
+    pub serial: u64,
+    live: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub struct OpenDoc {
+    pub path: PathBuf,
+    pub rel: String,
+    pub title: String,
+    /// Pages in the document, once it opens.
+    pub total: Option<usize>,
+    /// Markdown of the pages read so far, in order.
+    pub pages: Vec<String>,
+    pub err: Option<String>,
+    /// Top line shown.
+    pub scroll: usize,
+    /// Page (0-based) to jump to once it has loaded.
+    pub at_page: Option<usize>,
+    /// Laid-out lines for (width, pages laid out): the lines and where each page starts.
+    pub cache: Option<(u16, usize, Vec<Line<'static>>, Vec<usize>)>,
+}
 
 pub struct Comparison {
     pub stage: usize,
@@ -778,6 +810,7 @@ pub struct App {
     pub flash: Option<(String, Instant)>,
     /// Todos and reminders for every project (small; reloaded after agents touch them).
     pub todos: Vec<crate::todo::Todo>,
+    pub docs: Docs,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -966,6 +999,7 @@ impl App {
             limits: read_json("limits.json").unwrap_or_default(),
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
+            docs: Docs::default(),
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -1401,6 +1435,86 @@ impl App {
         let all = matches!(self.view, View::Todo { all: true, .. });
         let p = self.todo_project();
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
+    }
+
+    /// The Docs panel: the project's documents, then a reader.
+    pub fn open_docs(&mut self) {
+        self.launcher = false;
+        if !matches!(self.view, View::Docs { .. }) {
+            self.view = View::Docs { sel: 0, scroll: 0 };
+        }
+        let root = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        if root != self.docs.root {
+            self.docs.open = None;
+        }
+        self.docs.root = root.clone();
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            let list = crate::doc::scan(&root);
+            let _ = out.send(Msg::DocList(root, list));
+        });
+    }
+
+    /// Read `path` into the Docs panel, at 1-based `page`.
+    pub fn open_doc(&mut self, path: PathBuf, page: Option<usize>) {
+        if !matches!(self.view, View::Docs { .. }) {
+            self.open_docs();
+        }
+        self.docs.serial += 1;
+        let serial = self.docs.serial;
+        self.docs.live.store(serial, std::sync::atomic::Ordering::Relaxed);
+        let rel = path.strip_prefix(&self.docs.root).map(|r| r.display().to_string()).unwrap_or_else(|_| path.display().to_string());
+        self.docs.open = Some(OpenDoc { path: path.clone(), rel, title: String::new(), total: None, pages: Vec::new(), err: None, scroll: 0, at_page: page.map(|p| p.saturating_sub(1)), cache: None });
+        let out = self.out.clone();
+        let live = self.docs.live.clone();
+        // A newer document stops this one's loader at its next page.
+        crate::doc::load(path, move |l| live.load(std::sync::atomic::Ordering::Relaxed) == serial && out.send(Msg::Doc(serial, l)).is_ok());
+    }
+
+    fn docs_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Docs { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return false;
+        }
+        let page = self.body_h.saturating_sub(3).max(1) as isize;
+        if let Some(o) = &mut self.docs.open {
+            let now = o.cache.as_ref().map_or(0, |c| c.3.iter().rposition(|&s| s <= o.scroll).unwrap_or(0));
+            match k.code {
+                KeyCode::Up => o.scroll = o.scroll.saturating_sub(1),
+                KeyCode::Down => o.scroll += 1,
+                KeyCode::PageUp => o.scroll = (o.scroll as isize - page).max(0) as usize,
+                KeyCode::PageDown | KeyCode::Char(' ') => o.scroll += page as usize,
+                KeyCode::Home => o.scroll = 0,
+                KeyCode::End => o.scroll = usize::MAX / 2,
+                KeyCode::Left => o.at_page = Some(now.saturating_sub(1)),
+                KeyCode::Right => o.at_page = Some(now + 1),
+                KeyCode::Esc => {
+                    self.docs.open = None;
+                    self.docs.live.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        let n = self.docs.entries.as_ref().map_or(0, |l| l.len());
+        let View::Docs { sel, .. } = &mut self.view else { return false };
+        match k.code {
+            KeyCode::Up => *sel = sel.saturating_sub(1),
+            KeyCode::Down => *sel = (*sel + 1).min(n.saturating_sub(1)),
+            KeyCode::PageUp => *sel = sel.saturating_sub(page as usize),
+            KeyCode::PageDown => *sel = (*sel + page as usize).min(n.saturating_sub(1)),
+            KeyCode::Home => *sel = 0,
+            KeyCode::End => *sel = n.saturating_sub(1),
+            KeyCode::Enter => {
+                let k = *sel;
+                if let Some(e) = self.docs.entries.as_ref().and_then(|l| l.get(k)) {
+                    let path = e.path.clone();
+                    self.open_doc(path, None);
+                }
+            }
+            KeyCode::Esc => self.view = View::Chat,
+            _ => return false,
+        }
+        true
     }
 
     pub fn open_todo(&mut self) {
@@ -2489,6 +2603,29 @@ impl App {
                     *r = Some((rows, off));
                 }
             }
+            Msg::DocList(root, list) => {
+                if root == self.docs.root {
+                    self.docs.entries = Some(list);
+                }
+            }
+            Msg::Doc(serial, load) => {
+                if serial == self.docs.serial {
+                    if let Some(o) = &mut self.docs.open {
+                        match load {
+                            crate::doc::Load::Meta { title, pages } => {
+                                o.title = title;
+                                o.total = Some(pages);
+                            }
+                            crate::doc::Load::Page(n, md) => {
+                                if n == o.pages.len() {
+                                    o.pages.push(md);
+                                }
+                            }
+                            crate::doc::Load::Failed(e) => o.err = Some(e),
+                        }
+                    }
+                }
+            }
             Msg::Imports(found) => {
                 if found.is_empty() {
                     self.say("no agent sessions for this project");
@@ -3447,7 +3584,7 @@ impl App {
         };
         // Plain letters are always typing. Shortcuts need alt (the panel's buttons
         // send alt+letter when clicked), so a message never turns into an action.
-        if k.modifiers != KeyModifiers::ALT || !"skcuhrti".contains(c) {
+        if k.modifiers != KeyModifiers::ALT || !"skcuhrtid".contains(c) {
             return false;
         }
         self.launcher = false;
@@ -3459,6 +3596,7 @@ impl App {
             'h' => self.find_imports(),
             'r' => self.pair_room(),
             't' => self.open_todo(),
+            'd' => self.open_docs(),
             // Details is a page of the panel itself.
             _ => {
                 self.dock_details = !self.dock_details;
@@ -4026,6 +4164,31 @@ impl App {
                     self.threads[i].unread = true;
                 }
                 json!({"text": format!("Request {n} sent: kiln is asking the user to let {who} do this. kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.")})
+            }
+            "doc_open" => {
+                let p = a["path"].as_str().unwrap_or("").trim();
+                if p.is_empty() {
+                    return json!({"error": "path is required"});
+                }
+                let root = self.threads[i].meta.cwd.clone();
+                let path = crate::doc::resolve(&root, p);
+                if crate::doc::kind_of(&path).is_none() {
+                    return json!({"error": format!("{p} isn't a document the panel reads (pdf, epub, docx, pptx, xlsx, html, md, txt)")});
+                }
+                if !path.is_file() {
+                    return json!({"error": format!("no file at {}", path.display())});
+                }
+                let page = a["page"].as_u64().map(|n| n as usize);
+                if self.docs.root != root {
+                    self.docs.root = root;
+                    self.docs.entries = None;
+                }
+                self.open_doc(path.clone(), page);
+                json!({"text": format!("Opened {} in kiln's Docs panel beside the conversation{}. Read it yourself with doc_read.", path.display(), page.map(|n| format!(" at page {n}")).unwrap_or_default())})
+            }
+            "doc_viewing" => {
+                let open = self.docs.open.as_ref().filter(|_| matches!(self.view, View::Docs { .. }));
+                json!({"text": open.map(|o| o.path.display().to_string()).unwrap_or_default()})
             }
             "side_chat" => {
                 if self.threads[i].delegated.is_some() {
@@ -5249,6 +5412,10 @@ impl App {
     fn scroll(&mut self, d: isize) {
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Docs { scroll, .. } => match &mut self.docs.open {
+                Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
+                None => *scroll = (*scroll as isize - d).max(0) as usize,
+            },
             View::Chat => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.scroll = (t.scroll as isize + d).max(0) as usize;
@@ -5319,6 +5486,9 @@ impl App {
                 return;
             }
             if self.todo_key(k) {
+                return;
+            }
+            if self.docs_key(k) {
                 return;
             }
             if self.diff_key(k) {
@@ -6611,6 +6781,15 @@ impl App {
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
+            Hit::Doc(k) => {
+                if let View::Docs { sel, .. } = &mut self.view {
+                    *sel = k;
+                }
+                if let Some(e) = self.docs.entries.as_ref().and_then(|l| l.get(k)) {
+                    let path = e.path.clone();
+                    self.open_doc(path, None);
+                }
+            }
             Hit::TodoDel(id) => self.delete_todo(id),
             Hit::Range(k) => {
                 if let View::Usage { range, scroll, .. } = &mut self.view {
@@ -7369,6 +7548,7 @@ mod tests {
             limits: HashMap::new(),
             stars: Vec::new(),
             todos: Vec::new(),
+            docs: Docs::default(),
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),

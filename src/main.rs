@@ -6,6 +6,8 @@
 
 mod app;
 mod connect;
+mod doc;
+mod docpdf;
 mod drive;
 mod integrations;
 mod entrance;

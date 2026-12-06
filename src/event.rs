@@ -130,6 +130,10 @@ pub enum Msg {
     Live(ThreadId, bool, String),
     Usage(Vec<crate::usage::Row>, i64),
     Imports(Vec<crate::import::Found>),
+    /// Documents found under a folder, for the Docs panel.
+    DocList(std::path::PathBuf, Vec<crate::doc::Entry>),
+    /// A document loading into the Docs panel (serial of that open).
+    Doc(u64, crate::doc::Load),
     Worktrees(Result<Vec<crate::git::Worktree>, String>),
     WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
     GitDone(ThreadId, Result<String, String>),
