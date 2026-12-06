@@ -76,16 +76,20 @@ fn user_prices(dir: &Path) -> HashMap<String, [f64; 3]> {
         .collect()
 }
 
-/// Days since epoch for an RFC 3339 UTC timestamp, shifted to local time.
-fn day_of(ts: &str, off: i64) -> Option<i64> {
+/// Unix seconds for an RFC 3339 UTC timestamp.
+pub(crate) fn unix_of(ts: &str) -> Option<i64> {
     let b = ts.as_bytes();
     if b.len() < 19 {
         return None;
     }
     let n = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
     let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let secs = days_from_civil(y, mo, d) * 86400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?;
-    Some((secs + off).div_euclid(86400))
+    Some(days_from_civil(y, mo, d) * 86400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?)
+}
+
+/// Days since epoch for an RFC 3339 UTC timestamp, shifted to local time.
+fn day_of(ts: &str, off: i64) -> Option<i64> {
+    unix_of(ts).map(|secs| (secs + off).div_euclid(86400))
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -150,10 +154,12 @@ pub fn project_of(cwd: &str, cache: &mut HashMap<String, String>) -> String {
 }
 
 pub struct Index {
+    dir: PathBuf,
     db: Connection,
     off: i64,
     prices: HashMap<String, [f64; 3]>,
     projects: HashMap<String, String>,
+    oc_sessions: HashMap<String, String>,
     pending: HashMap<(i64, String, String, String, String), Row>,
 }
 
@@ -172,7 +178,15 @@ impl Index {
                input INTEGER, output INTEGER, cread INTEGER, cwrite INTEGER, cost REAL,
                PRIMARY KEY(day, project, agent, origin, model));",
         )?;
-        Ok(Index { db, off: utc_offset(), prices: user_prices(dir), projects: HashMap::new(), pending: HashMap::new() })
+        Ok(Index {
+            dir: dir.to_path_buf(),
+            db,
+            off: utc_offset(),
+            prices: user_prices(dir),
+            projects: HashMap::new(),
+            oc_sessions: HashMap::new(),
+            pending: HashMap::new(),
+        })
     }
 
     fn add(&mut self, r: Row) {
@@ -218,17 +232,52 @@ impl Index {
         Ok(())
     }
 
-    /// Index everything new. Returns how many files had new data.
+    /// Index everything new under the user's home directory. Returns how many files had new data.
+    #[allow(dead_code)]
     pub fn refresh(&mut self) -> usize {
         let home = dirs::home_dir().unwrap_or_default();
+        self.refresh_in(&home)
+    }
+
+    /// Index everything new under `home` (plus `<dir>/acp` if present). Returns how many files had new data.
+    pub fn refresh_in(&mut self, home: &Path) -> usize {
         let mut n = 0;
-        for f in jsonl_under(&home.join(".claude/projects")) {
+        for f in files_under(&home.join(".claude/projects"), &["jsonl"]) {
             n += self.file(&f, Self::claude_line, claude_wanted) as usize;
         }
-        for f in jsonl_under(&home.join(".codex/sessions")) {
+        for f in files_under(&home.join(".codex/sessions"), &["jsonl"]) {
             n += self.file(&f, Self::codex_line, codex_wanted) as usize;
         }
-        n += self.opencode(&home.join(".local/share/opencode/opencode.db")) as usize;
+        for root in [home.join(".gemini/antigravity"), home.join(".agy")] {
+            for f in files_under(&root, &["jsonl", "json"]) {
+                n += match f.extension().and_then(|e| e.to_str()) {
+                    Some("jsonl") => self.file(&f, Self::agy_line, agy_wanted) as usize,
+                    Some("json") if !is_config_json(&f) => self.json_file(&f, Self::agy_json) as usize,
+                    _ => 0,
+                };
+            }
+        }
+        let oc_base = home.join(".local/share/opencode");
+        let oc_db = oc_base.join("opencode.db");
+        n += self.opencode(&oc_db) as usize;
+        n += self.opencode_storage(&oc_base.join("storage"), &oc_db);
+        for f in files_under(&oc_base, &["jsonl"]) {
+            n += self.file(&f, Self::opencode_jsonl_line, acp_wanted) as usize;
+        }
+        let mut seen_acp = std::collections::HashSet::new();
+        for root in [home.join(".acp/sessions"), home.join(".local/share/acp"), home.join(".local/share/kiln/acp"), self.dir.join("acp")] {
+            for f in files_under(&root, &["jsonl", "json"]) {
+                let canon = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+                if !seen_acp.insert(canon) {
+                    continue;
+                }
+                n += match f.extension().and_then(|e| e.to_str()) {
+                    Some("jsonl") => self.file(&f, Self::acp_line, acp_wanted) as usize,
+                    Some("json") if !is_config_json(&f) => self.json_file(&f, Self::acp_json) as usize,
+                    _ => 0,
+                };
+            }
+        }
         n
     }
 
@@ -248,6 +297,7 @@ impl Index {
         if state.is_null() {
             state = serde_json::json!({});
         }
+        state["mtime"] = serde_json::json!(file_mtime_secs(&meta));
         let Ok(mut f) = File::open(path) else { return false };
         if f.seek(SeekFrom::Start(offset)).is_err() {
             return false;
@@ -439,6 +489,333 @@ impl Index {
         self.commit(&key, 0, max, &Value::Null).is_ok()
     }
 
+    /// Incrementally index a single JSON file, tracking byte size and prior totals in `usage.db`.
+    fn json_file(&mut self, path: &Path, parse: fn(&mut Self, &Path, &Value, &mut Value)) -> bool {
+        let key = path.to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        let size = meta.len();
+        if size > 20 * 1024 * 1024 {
+            return false;
+        }
+        let mtime_ns = file_mtime_ns(&meta);
+        let mut state = match self.file_state(&key) {
+            Some((s, o, st)) if s == size && o == size && st["mtime_ns"].as_u64() == Some(mtime_ns) => return false,
+            Some((s, _, st)) if size >= s => st,
+            _ => Value::Null,
+        };
+        if state.is_null() {
+            state = serde_json::json!({});
+        }
+        state["mtime"] = serde_json::json!(file_mtime_secs(&meta));
+        state["mtime_ns"] = serde_json::json!(mtime_ns);
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return false };
+        parse(self, path, &v, &mut state);
+        let had = !self.pending.is_empty();
+        self.commit(&key, size, size, &state).is_ok() && had
+    }
+
+    /// OpenCode file-based storage under `storage/{session,message}/*.json`.
+    fn opencode_storage(&mut self, storage: &Path, db_path: &Path) -> usize {
+        if !storage.is_dir() {
+            return 0;
+        }
+        let mut projects: HashMap<String, String> = HashMap::new();
+        for f in files_under(&storage.join("project"), &["json"]) {
+            if let Ok(bytes) = std::fs::read(&f) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let (Some(id), Some(wt)) = (
+                        v["id"].as_str(),
+                        v["worktree"].as_str().or(v["directory"].as_str()).or(v["path"].as_str()),
+                    ) {
+                        projects.insert(id.to_string(), wt.to_string());
+                    }
+                }
+            }
+        }
+        self.oc_sessions.clear();
+        for f in files_under(&storage.join("session"), &["json"]) {
+            if let Ok(bytes) = std::fs::read(&f) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    let id = v["id"].as_str().map(str::to_string).or_else(|| f.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                    let cwd = cwd_of(&v).or_else(|| v["projectID"].as_str().and_then(|pid| projects.get(pid).cloned()));
+                    if let (Some(id), Some(cwd)) = (id, cwd) {
+                        self.oc_sessions.insert(id, cwd);
+                    }
+                }
+            }
+        }
+        let mut db_ids = std::collections::HashSet::new();
+        if db_path.exists() {
+            if let Ok(src) = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                if let Ok(mut q) = src.prepare("SELECT id FROM message") {
+                    if let Ok(rows) = q.query_map([], |r| r.get::<_, String>(0)) {
+                        for id in rows.flatten() {
+                            db_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut n = 0;
+        for f in files_under(&storage.join("message"), &["json"]) {
+            if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                if db_ids.contains(stem) {
+                    continue;
+                }
+            }
+            n += self.json_file(&f, Self::opencode_storage_msg) as usize;
+        }
+        n
+    }
+
+    fn opencode_storage_msg(&mut self, _path: &Path, v: &Value, st: &mut Value) {
+        if v["role"].as_str() != Some("assistant") {
+            return;
+        }
+        let t = &v["tokens"];
+        if t.is_null() {
+            return;
+        }
+        let inp = t["input"].as_u64().unwrap_or(0);
+        let out = t["output"].as_u64().unwrap_or(0);
+        let reas = t["reasoning"].as_u64().unwrap_or(0);
+        let cread = t["cache"]["read"].as_u64().unwrap_or(0);
+        let cwrite = t["cache"]["write"].as_u64().unwrap_or(0);
+        let model = v["modelID"].as_str().or(v["model"].as_str()).unwrap_or("?").to_string();
+        let total_in = inp + cread;
+        let total_out = out + reas;
+        let cost = v["cost"].as_f64().unwrap_or_else(|| self.estimate_cost(&model, inp, total_out, cread, cwrite));
+        let now = [total_in, total_out, cread, cwrite];
+        let prev = [
+            st["prev"][0].as_u64().unwrap_or(0),
+            st["prev"][1].as_u64().unwrap_or(0),
+            st["prev"][2].as_u64().unwrap_or(0),
+            st["prev"][3].as_u64().unwrap_or(0),
+        ];
+        let prev_cost = st["prev_cost"].as_f64().unwrap_or(0.0);
+        st["prev"] = serde_json::json!(now);
+        st["prev_cost"] = serde_json::json!(cost);
+        let d: Vec<u64> = (0..4).map(|i| if now[i] >= prev[i] { now[i] - prev[i] } else { now[i] }).collect();
+        let dc = if cost >= prev_cost { cost - prev_cost } else { cost };
+        if d.iter().all(|&x| x == 0) && dc == 0.0 {
+            return;
+        }
+        let ts = v["time"]["completed"]
+            .as_i64()
+            .or_else(|| v["time"]["created"].as_i64())
+            .and_then(|n| ts_from_i64(n))
+            .or_else(|| ts_of(v))
+            .or_else(|| st["mtime"].as_i64())
+            .unwrap_or(0);
+        let day = (ts + self.off).div_euclid(86400);
+        let cwd = cwd_of(v)
+            .or_else(|| v["sessionID"].as_str().and_then(|sid| self.oc_sessions.get(sid).cloned()))
+            .unwrap_or_else(|| "?".into());
+        let project = project_of(&cwd, &mut self.projects);
+        self.add(Row {
+            day,
+            project,
+            agent: "opencode".into(),
+            origin: "opencode".into(),
+            model,
+            input: d[0],
+            output: d[1],
+            cread: d[2],
+            cwrite: d[3],
+            cost: dc,
+        });
+    }
+
+    fn agy_line(&mut self, s: &str, st: &mut Value) {
+        self.structured_line(s, st, "agy", "agy");
+    }
+
+    fn opencode_jsonl_line(&mut self, s: &str, st: &mut Value) {
+        self.structured_line(s, st, "opencode", "opencode");
+    }
+
+    fn acp_line(&mut self, s: &str, st: &mut Value) {
+        self.structured_line(s, st, "acp", "acp");
+    }
+
+    fn agy_json(&mut self, path: &Path, v: &Value, st: &mut Value) {
+        self.structured_json(path, v, st, "agy", "agy");
+    }
+
+    fn acp_json(&mut self, path: &Path, v: &Value, st: &mut Value) {
+        self.structured_json(path, v, st, "acp", "acp");
+    }
+
+    fn estimate_cost(&self, model: &str, uncached_in: u64, output: u64, cread: u64, cwrite: u64) -> f64 {
+        if let Some(p) = self.prices.get(model) {
+            return (uncached_in as f64 * p[0] + cread as f64 * p[2] + output as f64 * p[1]) / 1e6;
+        }
+        if model.contains("claude") || model.starts_with("opus") || model.starts_with("sonnet") || model.starts_with("haiku") {
+            return claude_cost(model, uncached_in, output, cwrite, 0, cread);
+        }
+        0.0
+    }
+
+    /// Parse one line from an `agy`, `opencode`, or structured ACP JSONL log.
+    fn structured_line(&mut self, s: &str, st: &mut Value, default_agent: &str, default_origin: &str) {
+        let Ok(outer) = serde_json::from_str::<Value>(s) else { return };
+        let v = outer.get("msg").or_else(|| outer.get("event")).unwrap_or(&outer);
+        if let Some(cwd) = cwd_of(&outer).or_else(|| cwd_of(v)) {
+            st["cwd"] = Value::String(cwd);
+        }
+        if let Some(m) = model_of(&outer).or_else(|| model_of(v)) {
+            st["model"] = Value::String(m);
+        }
+        if let Some(a) = agent_of(&outer).or_else(|| agent_of(v)) {
+            let norm = crate::provider::Kind::parse(&a).map(|k| k.name().to_string()).unwrap_or(a);
+            st["agent"] = Value::String(norm);
+        }
+        if let Some(o) = origin_of(&outer).or_else(|| origin_of(v)) {
+            st["origin"] = Value::String(o);
+        }
+        if let Some(ts) = ts_of(&outer).or_else(|| ts_of(v)) {
+            st["ts"] = serde_json::json!(ts);
+        }
+
+        // ACP `session/update` with `sessionUpdate == "usage_update"` reports cumulative session usage/cost.
+        let upd = if v["params"]["update"]["sessionUpdate"] == "usage_update" {
+            Some(&v["params"]["update"])
+        } else if v["sessionUpdate"] == "usage_update" {
+            Some(v)
+        } else {
+            None
+        };
+        if let Some(u) = upd {
+            let has_explicit_turn = u.get("usage").is_some() || u.get("tokens").is_some();
+            if !has_explicit_turn {
+                let (total_in, uncached_in, output, cread, cwrite) = extract_tokens(u).unwrap_or_else(|| {
+                    let used = u["used"].as_u64().unwrap_or(0);
+                    (used, used, 0, 0, 0)
+                });
+                let model = model_of(v)
+                    .or_else(|| model_of(u))
+                    .or_else(|| st["model"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "?".into());
+                let cost = extract_cost(v, u).unwrap_or_else(|| self.estimate_cost(&model, uncached_in, output, cread, cwrite));
+                let now = [total_in, output, cread, cwrite];
+                let prev = [
+                    st["prev_used"][0].as_u64().unwrap_or(0),
+                    st["prev_used"][1].as_u64().unwrap_or(0),
+                    st["prev_used"][2].as_u64().unwrap_or(0),
+                    st["prev_used"][3].as_u64().unwrap_or(0),
+                ];
+                let prev_cost = st["prev_used_cost"].as_f64().unwrap_or(0.0);
+                st["prev_used"] = serde_json::json!(now);
+                st["prev_used_cost"] = serde_json::json!(cost);
+                let d: Vec<u64> = (0..4).map(|i| if now[i] >= prev[i] { now[i] - prev[i] } else { now[i] }).collect();
+                let dc = if cost >= prev_cost { cost - prev_cost } else { cost };
+                if d.iter().all(|&x| x == 0) && dc == 0.0 {
+                    return;
+                }
+                let ts = ts_of(&outer).or_else(|| ts_of(v)).or_else(|| st["ts"].as_i64()).or_else(|| st["mtime"].as_i64()).unwrap_or(0);
+                let day = (ts + self.off).div_euclid(86400);
+                let cwd = st["cwd"].as_str().unwrap_or("?").to_string();
+                let project = project_of(&cwd, &mut self.projects);
+                let agent = st["agent"].as_str().unwrap_or(default_agent).to_string();
+                let origin = st["origin"].as_str().unwrap_or(default_origin).to_string();
+                self.add(Row { day, project, agent, origin, model, input: d[0], output: d[1], cread: d[2], cwrite: d[3], cost: dc });
+                return;
+            }
+        }
+
+        let Some(u) = find_usage(v) else { return };
+        if let Some(id) = dedup_id(v) {
+            if st["last_id"].as_str() == Some(id.as_str()) {
+                return;
+            }
+            st["last_id"] = Value::String(id);
+        }
+        let Some((total_in, uncached_in, output, cread, cwrite)) = extract_tokens(u) else { return };
+        let model = model_of(v)
+            .or_else(|| model_of(u))
+            .or_else(|| st["model"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "?".into());
+        if model == "<synthetic>" {
+            return;
+        }
+        let cost = extract_cost(v, u).unwrap_or_else(|| self.estimate_cost(&model, uncached_in, output, cread, cwrite));
+        if total_in == 0 && output == 0 && cread == 0 && cwrite == 0 && cost == 0.0 {
+            return;
+        }
+        let ts = ts_of(&outer).or_else(|| ts_of(v)).or_else(|| st["ts"].as_i64()).or_else(|| st["mtime"].as_i64()).unwrap_or(0);
+        let day = (ts + self.off).div_euclid(86400);
+        let cwd = st["cwd"].as_str().unwrap_or("?").to_string();
+        let project = project_of(&cwd, &mut self.projects);
+        let agent = st["agent"].as_str().unwrap_or(default_agent).to_string();
+        let origin = st["origin"].as_str().unwrap_or(default_origin).to_string();
+        self.add(Row { day, project, agent, origin, model, input: total_in, output, cread, cwrite, cost });
+    }
+
+    /// Parse a single-JSON `agy` or ACP session file, tracking per-message totals for incremental updates.
+    fn structured_json(&mut self, _path: &Path, v: &Value, st: &mut Value, default_agent: &str, default_origin: &str) {
+        let mut cwd = cwd_of(v).or_else(|| st["cwd"].as_str().map(str::to_string));
+        let mut model = model_of(v).or_else(|| st["model"].as_str().map(str::to_string));
+        let agent = agent_of(v).or_else(|| st["agent"].as_str().map(str::to_string)).unwrap_or_else(|| default_agent.into());
+        let origin = origin_of(v).or_else(|| st["origin"].as_str().map(str::to_string)).unwrap_or_else(|| default_origin.into());
+        let session_ts = ts_of(v).or_else(|| st["mtime"].as_i64()).unwrap_or(0);
+
+        let items: Vec<&Value> = if let Some(arr) = ["messages", "history", "turns", "contents", "events", "items"]
+            .iter()
+            .find_map(|k| v[*k].as_array())
+        {
+            arr.iter().collect()
+        } else if let Some(arr) = v.as_array() {
+            arr.iter().collect()
+        } else {
+            vec![v]
+        };
+
+        for (idx, m) in items.iter().enumerate() {
+            if let Some(c) = cwd_of(m) {
+                cwd = Some(c);
+            }
+            if let Some(mo) = model_of(m) {
+                model = Some(mo);
+            }
+            let Some(u) = find_usage(m) else { continue };
+            let Some((total_in, uncached_in, output, cread, cwrite)) = extract_tokens(u) else { continue };
+            let mod_name = model_of(m).or_else(|| model_of(u)).or_else(|| model.clone()).unwrap_or_else(|| "?".into());
+            let cost = extract_cost(m, u).unwrap_or_else(|| self.estimate_cost(&mod_name, uncached_in, output, cread, cwrite));
+            let key = m["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("i{idx}"));
+            let now = [total_in, output, cread, cwrite];
+            let prev_entry = &st["msgs"][&key];
+            let prev = [
+                prev_entry[0].as_u64().unwrap_or(0),
+                prev_entry[1].as_u64().unwrap_or(0),
+                prev_entry[2].as_u64().unwrap_or(0),
+                prev_entry[3].as_u64().unwrap_or(0),
+            ];
+            let prev_cost = prev_entry[4].as_f64().unwrap_or(0.0);
+            st["msgs"][&key] = serde_json::json!([now[0], now[1], now[2], now[3], cost]);
+            let d: Vec<u64> = (0..4).map(|i| if now[i] >= prev[i] { now[i] - prev[i] } else { now[i] }).collect();
+            let dc = if cost >= prev_cost { cost - prev_cost } else { cost };
+            if d.iter().all(|&x| x == 0) && dc == 0.0 {
+                continue;
+            }
+            let ts = ts_of(m).unwrap_or(session_ts);
+            let day = (ts + self.off).div_euclid(86400);
+            let project = project_of(cwd.as_deref().unwrap_or("?"), &mut self.projects);
+            self.add(Row {
+                day,
+                project,
+                agent: agent.clone(),
+                origin: origin.clone(),
+                model: mod_name,
+                input: d[0],
+                output: d[1],
+                cread: d[2],
+                cwrite: d[3],
+                cost: dc,
+            });
+        }
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         let Ok(mut q) = self.db.prepare(
             "SELECT day,project,agent,origin,model,input,output,cread,cwrite,cost FROM usage",
@@ -468,7 +845,242 @@ fn codex_wanted(h: &[u8]) -> bool {
     has(h, b"\"token_count\"") || has(h, b"\"turn_context\"") || has(h, b"\"session_meta\"")
 }
 
-fn jsonl_under(dir: &Path) -> Vec<PathBuf> {
+fn agy_wanted(h: &[u8]) -> bool {
+    !has(h, b"\"tool_result\"") && !has(h, b"\"functionResponse\"")
+}
+
+fn acp_wanted(h: &[u8]) -> bool {
+    !has(h, b"\"tool_result\"")
+}
+
+fn is_config_json(p: &Path) -> bool {
+    matches!(
+        p.file_name().and_then(|n| n.to_str()),
+        Some("settings.json" | "accounts.json" | "mcp_config.json" | "oauth_creds.json" | "credentials.json" | "auth.json" | "config.json" | "state.json" | "models.json" | "prices.json")
+    )
+}
+
+fn file_mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn file_mtime_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+fn ts_from_i64(n: i64) -> Option<i64> {
+    if n <= 0 {
+        None
+    } else if n > 10_000_000_000 {
+        Some(n / 1000)
+    } else {
+        Some(n)
+    }
+}
+
+fn parse_ts_val(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return unix_of(s);
+    }
+    if let Some(n) = v.as_i64() {
+        return ts_from_i64(n);
+    }
+    v.as_f64().and_then(|f| ts_from_i64(f as i64))
+}
+
+fn ts_of(v: &Value) -> Option<i64> {
+    [
+        &v["time"]["completed"],
+        &v["time"]["updated"],
+        &v["time"]["created"],
+        &v["timestamp"],
+        &v["updatedAt"],
+        &v["updated_at"],
+        &v["lastUpdated"],
+        &v["createdAt"],
+        &v["created_at"],
+        &v["startTime"],
+        &v["ts"],
+    ]
+    .into_iter()
+    .find_map(parse_ts_val)
+}
+
+pub(crate) fn cwd_of(v: &Value) -> Option<String> {
+    [
+        &v["cwd"],
+        &v["workingDirectory"],
+        &v["working_directory"],
+        &v["projectPath"],
+        &v["project_path"],
+        &v["directory"],
+        &v["workspace"],
+        &v["root"],
+        &v["path"]["cwd"],
+        &v["path"]["root"],
+        &v["payload"]["cwd"],
+        &v["params"]["cwd"],
+        &v["metadata"]["cwd"],
+        &v["session"]["cwd"],
+        &v["context"]["cwd"],
+    ]
+    .into_iter()
+    .find_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+fn model_of(v: &Value) -> Option<String> {
+    let from_set_cfg = (v["method"].as_str() == Some("session/set_config_option")
+        && v["params"]["configId"].as_str() == Some("model"))
+    .then(|| v["params"]["value"].as_str())
+    .flatten();
+    let from_set_model = (v["method"].as_str() == Some("session/set_model"))
+        .then(|| v["params"]["modelId"].as_str())
+        .flatten();
+    from_set_cfg
+        .or(from_set_model)
+        .or_else(|| {
+            [
+                &v["model"],
+                &v["modelID"],
+                &v["modelId"],
+                &v["modelVersion"],
+                &v["message"]["model"],
+                &v["payload"]["model"],
+                &v["metadata"]["model"],
+                &v["result"]["models"]["currentModelId"],
+            ]
+            .into_iter()
+            .find_map(|x| x.as_str().filter(|s| !s.is_empty()))
+        })
+        .map(str::to_string)
+}
+
+fn agent_of(v: &Value) -> Option<String> {
+    [
+        &v["agent"],
+        &v["provider"],
+        &v["client"],
+        &v["result"]["agentInfo"]["name"],
+        &v["params"]["agentInfo"]["name"],
+    ]
+    .into_iter()
+    .find_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+fn origin_of(v: &Value) -> Option<String> {
+    [&v["origin"], &v["originator"], &v["entrypoint"]]
+        .into_iter()
+        .find_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+fn dedup_id(v: &Value) -> Option<String> {
+    let m_id = v["message"]["id"].as_str().or(v["id"].as_str()).unwrap_or("");
+    let r_id = v["requestId"].as_str().unwrap_or("");
+    if !m_id.is_empty() || !r_id.is_empty() {
+        return Some(format!("{m_id}|{r_id}"));
+    }
+    v["id"].as_i64().map(|n| format!("rpc:{n}"))
+}
+
+fn find_usage(v: &Value) -> Option<&Value> {
+    [
+        &v["usageMetadata"],
+        &v["usage"],
+        &v["tokens"],
+        &v["result"]["usageMetadata"],
+        &v["result"]["usage"],
+        &v["result"]["_meta"]["usage"],
+        &v["message"]["usageMetadata"],
+        &v["message"]["usage"],
+        &v["message"]["tokens"],
+        &v["payload"]["usageMetadata"],
+        &v["payload"]["usage"],
+        &v["metadata"]["usageMetadata"],
+        &v["metadata"]["usage"],
+        &v["params"]["update"]["usage"],
+        &v["params"]["update"]["tokens"],
+    ]
+    .into_iter()
+    .find(|u| u.is_object())
+}
+
+/// Returns `(total_in, uncached_in, output, cread, cwrite)`.
+fn extract_tokens(u: &Value) -> Option<(u64, u64, u64, u64, u64)> {
+    let g = |keys: &[&str]| keys.iter().find_map(|k| u[*k].as_u64()).unwrap_or(0);
+    if u.get("promptTokenCount").is_some() || u.get("candidatesTokenCount").is_some() {
+        let prompt = g(&["promptTokenCount"]);
+        let out = g(&["candidatesTokenCount"]) + g(&["thoughtsTokenCount"]);
+        let cread = g(&["cachedContentTokenCount"]);
+        let cwrite = g(&["cacheCreationTokenCount", "cache_creation_input_tokens"]);
+        let uncached = prompt.saturating_sub(cread);
+        return Some((prompt, uncached, out, cread, cwrite));
+    }
+    let has_any = [
+        "inputTokens",
+        "input_tokens",
+        "prompt_tokens",
+        "input",
+        "outputTokens",
+        "output_tokens",
+        "completion_tokens",
+        "output",
+    ]
+    .iter()
+    .any(|k| u.get(*k).is_some());
+    if !has_any {
+        return None;
+    }
+    let raw_in = g(&["inputTokens", "input_tokens", "prompt_tokens", "input"]);
+    let raw_out = g(&["outputTokens", "output_tokens", "completion_tokens", "output"]);
+    let reas = g(&["reasoningTokens", "reasoning_tokens", "reasoning", "thoughtsTokenCount"]);
+    let cread = u["cache"]["read"]
+        .as_u64()
+        .unwrap_or_else(|| g(&["cachedReadTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"]))
+        + u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    let cwrite = u["cache"]["write"]
+        .as_u64()
+        .unwrap_or_else(|| g(&["cachedWriteTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"]));
+    let total_tok = u["totalTokens"].as_u64().or_else(|| u["total_tokens"].as_u64());
+    // OpenAI / totalTokens-consistent schemas already include cached tokens inside `raw_in`.
+    let in_includes_cache = u.get("prompt_tokens").is_some()
+        || u.get("cached_input_tokens").is_some()
+        || total_tok.is_some_and(|t| cread > 0 && t == raw_in + raw_out);
+    let (total_in, uncached) = if in_includes_cache {
+        (raw_in.max(cread), raw_in.saturating_sub(cread))
+    } else {
+        (raw_in + cread + cwrite, raw_in)
+    };
+    Some((total_in, uncached, raw_out + reas, cread, cwrite))
+}
+
+fn cost_val(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v["amount"].as_f64())
+}
+
+fn extract_cost(v: &Value, u: &Value) -> Option<f64> {
+    [
+        &v["cost"],
+        &v["total_cost_usd"],
+        &v["totalCostUsd"],
+        &v["result"]["cost"],
+        &v["result"]["total_cost_usd"],
+        &v["result"]["_meta"]["cost"],
+        &v["message"]["cost"],
+        &u["cost"],
+        &u["total_cost_usd"],
+        &u["totalCostUsd"],
+    ]
+    .into_iter()
+    .find_map(cost_val)
+}
+
+fn files_under(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -477,7 +1089,7 @@ fn jsonl_under(dir: &Path) -> Vec<PathBuf> {
             let p = e.path();
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(p),
-                Ok(t) if t.is_file() && p.extension().is_some_and(|x| x == "jsonl") => out.push(p),
+                Ok(t) if t.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) => out.push(p),
                 _ => {}
             }
         }
@@ -487,9 +1099,15 @@ fn jsonl_under(dir: &Path) -> Vec<PathBuf> {
 
 /// Index and summarize; runs on a blocking thread.
 pub fn scan(dir: &Path) -> (Vec<Row>, i64) {
+    let home = dirs::home_dir().unwrap_or_default();
+    scan_in(dir, &home)
+}
+
+/// Index and summarize using `home` as the base directory for agent logs.
+pub fn scan_in(dir: &Path, home: &Path) -> (Vec<Row>, i64) {
     match Index::open(dir) {
         Ok(mut ix) => {
-            ix.refresh();
+            ix.refresh_in(home);
             (ix.rows(), ix.off)
         }
         Err(_) => (Vec::new(), 0),
@@ -615,6 +1233,200 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].input, r[0].cread, r[0].output, r[0].model.as_str()), (250, 120, 30, "gpt-x"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_incremental_jsonl_and_json_indexing() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+
+        // User pricing for gemini-2.5-pro: $2/MTok input, $10/MTok output, $0.5/MTok cached.
+        std::fs::write(
+            data.join("prices.json"),
+            r#"{"gemini-2.5-pro":{"input":2.0,"output":10.0,"cached":0.5}}"#,
+        )
+        .unwrap();
+
+        let gem_dir = home.join(".gemini/antigravity/sessions");
+        let agy_dir = home.join(".agy/sessions");
+        std::fs::create_dir_all(&gem_dir).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(gem_dir.join("settings.json"), r#"{"usage":{"inputTokens":999}}"#).unwrap();
+
+        let jsonl_path = gem_dir.join("s1.jsonl");
+        let line1 = serde_json::json!({"timestamp":"2026-12-01T10:00:00Z","method":"session/new","params":{"cwd":proj}}).to_string();
+        let line2 = serde_json::json!({
+            "timestamp":"2026-12-01T10:01:00Z",
+            "id": 2,
+            "model":"gemini-2.5-pro",
+            "result":{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":200,"cachedContentTokenCount":400}}
+        })
+        .to_string();
+        // Partial trailing line without newline must NOT be indexed yet.
+        let partial = r#"{"timestamp":"2026-12-01T10:02:00Z","id":3,"model":"gemini-2.5-pro","result":{"usageMetadata":"#;
+        std::fs::write(&jsonl_path, format!("{line1}\n{line2}\n{partial}")).unwrap();
+
+        // Single JSON session under ~/.agy.
+        let json_path = agy_dir.join("s2.json");
+        std::fs::write(
+            &json_path,
+            serde_json::json!({
+                "sessionId": "s2",
+                "cwd": proj,
+                "model": "gemini-2.5-pro",
+                "messages": [
+                    {"id": "m1", "timestamp": "2026-12-01T11:00:00Z", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "cachedContentTokenCount": 0}}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (rows, _) = scan_in(&data, &home);
+        let agy_rows: Vec<&Row> = rows.iter().filter(|r| r.agent == "agy" && r.project == proj_canon).collect();
+        assert_eq!(agy_rows.len(), 1, "{agy_rows:?}");
+        // 1000 + 500 = 1500 input, 200 + 100 = 300 output, 400 cread.
+        // Cost: (600*2 + 400*0.5 + 200*10)/1e6 + (500*2 + 100*10)/1e6 = 0.0034 + 0.0020 = 0.0054.
+        assert_eq!((agy_rows[0].input, agy_rows[0].output, agy_rows[0].cread), (1500, 300, 400));
+        assert!((agy_rows[0].cost - 0.0054).abs() < 1e-9, "{}", agy_rows[0].cost);
+
+        // Second scan without changes must not double-count.
+        let (rows2, _) = scan_in(&data, &home);
+        let r2 = rows2.iter().find(|r| r.agent == "agy").unwrap();
+        assert_eq!((r2.input, r2.output, r2.cread), (1500, 300, 400));
+
+        // Finish partial line in s1.jsonl and add m2 to s2.json.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&jsonl_path).unwrap();
+            writeln!(f, r#"{{"promptTokenCount":200,"candidatesTokenCount":50,"cachedContentTokenCount":0}}}}}}"#).unwrap();
+        }
+        std::fs::write(
+            &json_path,
+            serde_json::json!({
+                "sessionId": "s2",
+                "cwd": proj,
+                "model": "gemini-2.5-pro",
+                "messages": [
+                    {"id": "m1", "timestamp": "2026-12-01T11:00:00Z", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "cachedContentTokenCount": 0}},
+                    {"id": "m2", "timestamp": "2026-12-01T11:05:00Z", "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 40, "cachedContentTokenCount": 100}}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (rows3, _) = scan_in(&data, &home);
+        let r3 = rows3.iter().find(|r| r.agent == "agy").unwrap();
+        assert_eq!((r3.input, r3.output, r3.cread), (2000, 390, 500));
+    }
+
+    #[test]
+    fn opencode_storage_and_acp_incremental_indexing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+
+        let storage = home.join(".local/share/opencode/storage");
+        std::fs::create_dir_all(storage.join("session/p1")).unwrap();
+        std::fs::create_dir_all(storage.join("message/ses_1")).unwrap();
+
+        std::fs::write(
+            storage.join("session/p1/ses_1.json"),
+            serde_json::json!({"id": "ses_1", "directory": proj}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            storage.join("message/ses_1/msg_u1.json"),
+            serde_json::json!({"id": "msg_u1", "sessionID": "ses_1", "role": "user"}).to_string(),
+        )
+        .unwrap();
+        let msg_a1 = storage.join("message/ses_1/msg_a1.json");
+        std::fs::write(
+            &msg_a1,
+            serde_json::json!({
+                "id": "msg_a1",
+                "sessionID": "ses_1",
+                "role": "assistant",
+                "modelID": "claude-sonnet-4-5",
+                "time": {"created": 1764580000000i64},
+                "cost": 0.015,
+                "tokens": {"input": 500, "output": 100, "reasoning": 50, "cache": {"read": 200, "write": 25}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Also test ACP log under ~/.acp/sessions with cumulative usage_update + prompt result.
+        let acp_dir = home.join(".acp/sessions");
+        std::fs::create_dir_all(&acp_dir).unwrap();
+        let acp_lines = [
+            serde_json::json!({"timestamp":"2026-12-01T12:00:00Z","jsonrpc":"2.0","id":1,"result":{"agentInfo":{"name":"antigravity"}}}),
+            serde_json::json!({"timestamp":"2026-12-01T12:00:01Z","jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":proj}}),
+            serde_json::json!({"timestamp":"2026-12-01T12:00:02Z","jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"configId":"model","value":"claude-sonnet-4-5"}}),
+            serde_json::json!({"timestamp":"2026-12-01T12:00:03Z","jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1000,"size":200000,"cost":{"amount":0.010}}}}),
+            serde_json::json!({"timestamp":"2026-12-01T12:00:04Z","jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1500,"size":200000,"cost":{"amount":0.018}}}}),
+            serde_json::json!({"timestamp":"2026-12-01T12:00:05Z","jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":40},"cost":0.002}}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(acp_dir.join("run1.jsonl"), acp_lines).unwrap();
+
+        let (rows, _) = scan_in(&data, &home);
+        let oc = rows.iter().find(|r| r.agent == "opencode" && r.project == proj_canon).unwrap();
+        assert_eq!((oc.input, oc.output, oc.cread, oc.cwrite), (700, 150, 200, 25));
+        assert!((oc.cost - 0.015).abs() < 1e-9);
+
+        let agy_acp = rows.iter().find(|r| r.agent == "agy" && r.project == proj_canon).unwrap();
+        assert_eq!((agy_acp.input, agy_acp.output), (1700, 40));
+        assert!((agy_acp.cost - 0.020).abs() < 1e-9, "{}", agy_acp.cost);
+
+        // Update msg_a1 in place and add msg_a2; re-scan must add only the delta + msg_a2.
+        std::fs::write(
+            &msg_a1,
+            serde_json::json!({
+                "id": "msg_a1",
+                "sessionID": "ses_1",
+                "role": "assistant",
+                "modelID": "claude-sonnet-4-5",
+                "time": {"created": 1764580000000i64},
+                "cost": 0.018,
+                "tokens": {"input": 600, "output": 120, "reasoning": 50, "cache": {"read": 200, "write": 25}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            storage.join("message/ses_1/msg_a2.json"),
+            serde_json::json!({
+                "id": "msg_a2",
+                "sessionID": "ses_1",
+                "role": "assistant",
+                "modelID": "claude-sonnet-4-5",
+                "time": {"created": 1764580010000i64},
+                "cost": 0.004,
+                "tokens": {"input": 100, "output": 30, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (rows2, _) = scan_in(&data, &home);
+        let oc2 = rows2.iter().find(|r| r.agent == "opencode" && r.project == proj_canon).unwrap();
+        assert_eq!((oc2.input, oc2.output, oc2.cread, oc2.cwrite), (900, 200, 200, 25));
+        assert!((oc2.cost - 0.022).abs() < 1e-9, "{}", oc2.cost);
     }
 }
 

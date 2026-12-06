@@ -14,11 +14,13 @@ mod scene;
 mod event;
 mod git;
 mod harness;
+mod headless;
 mod hl;
 mod import;
 mod md;
 mod menu;
 mod perf;
+mod prompts;
 mod provider;
 mod standing;
 mod store;
@@ -91,16 +93,20 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("run") {
+        return headless::cli(&args[1..]).await;
+    }
     let mut night = !std::env::var("KILN_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
-    for a in std::env::args().skip(1) {
+    for a in args {
         match a.as_str() {
             "--night" => night = true,
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("kiln [dir] [--night|--day] [--ephemeral]\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln run --help\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
             "gate" => return gate(),
@@ -187,7 +193,7 @@ async fn run() -> anyhow::Result<()> {
                 break;
             }
             if let Some(name) = app.login_request.take() {
-                if let Some((program, args)) = connect::login(&name) {
+                if let Some((program, args)) = app.login_cmd(&name) {
                     // The provider owns browser auth and credentials. Give its login
                     // process the real terminal, then rebuild our input stream.
                     app.save_sessions();
@@ -196,7 +202,7 @@ async fn run() -> anyhow::Result<()> {
                     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
                     ratatui::restore();
                     println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
-                    let child = tokio::process::Command::new(program).args(args)
+                    let child = tokio::process::Command::new(&program).args(args)
                         .stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit())
                         .stderr(std::process::Stdio::inherit()).kill_on_drop(true).spawn();
                     let status = match child {
@@ -232,6 +238,7 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             let frame_due = tokio::time::sleep(FRAME.saturating_sub(last_draw.elapsed()));
+            app.heal_socket();
             let reap_in = app.reap();
             let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
             // One timer for the earliest reminder; nothing ticks while none is due.

@@ -1,6 +1,7 @@
 //! GitHub, Linear and Slack, called by the app on an agent's behalf.
 //!
-//! Secrets live in the macOS keychain (service "kiln") and never reach an agent:
+//! Secrets live in the keychain (`security` on macOS, `secret-tool` on Linux,
+//! or a `0600` `secrets.json` fallback in `data_dir()`) and never reach an agent:
 //! the agent asks kiln over its socket, kiln makes the call. GitHub goes through the
 //! signed-in `gh` CLI, picking the account that owns the repo; Linear and Slack go
 //! through curl with headers fed on stdin, so no key shows up in `ps`.
@@ -37,34 +38,199 @@ pub fn save_config(c: &Config) {
     let _ = std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap_or_default());
 }
 
-// ---------- keychain ----------
+// ---------- secrets ----------
+
+fn secrets_path() -> std::path::PathBuf {
+    crate::store::data_dir().join("secrets.json")
+}
+
+fn validate_secret(value: &str) -> Result<(), String> {
+    if value.contains(['"', '\n', '\\']) {
+        return Err("that key has characters a key can't contain".into());
+    }
+    Ok(())
+}
+
+fn file_secret(path: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).ok()?;
+    map.get(name).filter(|v| !v.is_empty()).cloned()
+}
+
+fn write_secrets_file(path: &Path, map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    use std::io::Write;
+    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    }
+    file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    file.write_all(b"\n").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn file_set_secret(path: &Path, name: &str, value: &str) -> Result<(), String> {
+    validate_secret(value)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut map: std::collections::BTreeMap<String, String> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    map.insert(name.to_string(), value.to_string());
+    write_secrets_file(path, &map)
+}
+
+fn file_forget(path: &Path, name: &str) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let Ok(mut map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) else { return };
+    if map.remove(name).is_some() {
+        let _ = write_secrets_file(path, &map);
+    }
+}
+
+fn secret_tool_lookup(cmd: &Path, name: &str) -> Option<String> {
+    let out = Command::new(cmd)
+        .args(["lookup", "service", "kiln", "account", name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+fn secret_tool_store(cmd: &Path, name: &str, value: &str) -> bool {
+    let Ok(mut child) = Command::new(cmd)
+        .args(["store", "--label=kiln", "service", "kiln", "account", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        if stdin.write_all(value.as_bytes()).is_err() {
+            let _ = child.wait();
+            return false;
+        }
+    } else {
+        let _ = child.wait();
+        return false;
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+fn secret_tool_clear(cmd: &Path, name: &str) {
+    let _ = Command::new(cmd)
+        .args(["clear", "service", "kiln", "account", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn fallback_secret(name: &str, secret_tool: &Path, secrets_file: &Path) -> Option<String> {
+    secret_tool_lookup(secret_tool, name).or_else(|| file_secret(secrets_file, name))
+}
+
+fn fallback_set_secret(name: &str, value: &str, secret_tool: &Path, secrets_file: &Path) -> Result<(), String> {
+    validate_secret(value)?;
+    if secret_tool_store(secret_tool, name, value) {
+        file_forget(secrets_file, name);
+        return Ok(());
+    }
+    file_set_secret(secrets_file, name, value)
+}
+
+fn fallback_forget(name: &str, secret_tool: &Path, secrets_file: &Path) {
+    secret_tool_clear(secret_tool, name);
+    file_forget(secrets_file, name);
+}
 
 pub fn secret(name: &str) -> Option<String> {
     if let Ok(v) = std::env::var(format!("KILN_SECRET_{}", name.to_uppercase())) {
         return (!v.is_empty()).then_some(v);
     }
-    let out = Command::new("security").args(["find-generic-password", "-s", "kiln", "-a", name, "-w"]).stderr(Stdio::null()).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    #[cfg(target_os = "macos")]
+    match Command::new("security")
+        .args(["find-generic-password", "-s", "kiln", "-a", name, "-w"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (out.status.success() && !s.is_empty()).then_some(s);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    fallback_secret(name, Path::new("secret-tool"), &secrets_path())
 }
 
-/// Store a secret through `security -i` on stdin, so it never appears in argv.
+/// Store a secret through `security -i` on macOS, `secret-tool` on Linux, or `secrets.json` (`0600`).
 pub fn set_secret(name: &str, value: &str) -> Result<(), String> {
-    if value.contains(['"', '\n', '\\']) {
-        return Err("that key has characters a key can't contain".into());
-    }
-    let mut child = Command::new("security").arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    validate_secret(value)?;
+    #[cfg(target_os = "macos")]
+    match Command::new("security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().ok_or("no stdin")?;
-        writeln!(stdin, "add-generic-password -U -s kiln -a {name} -w \"{value}\"").map_err(|e| e.to_string())?;
+        Ok(mut child) => {
+            {
+                use std::io::Write;
+                let stdin = child.stdin.as_mut().ok_or("no stdin")?;
+                writeln!(stdin, "add-generic-password -U -s kiln -a {name} -w \"{value}\"").map_err(|e| e.to_string())?;
+            }
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            return if out.status.success() {
+                Ok(())
+            } else {
+                Err(redact(String::from_utf8_lossy(&out.stderr).trim()))
+            };
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    fallback_set_secret(name, value, Path::new("secret-tool"), &secrets_path())
 }
 
 pub fn forget(name: &str) {
-    let _ = Command::new("security").args(["delete-generic-password", "-s", "kiln", "-a", name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(target_os = "macos")]
+    match Command::new("security")
+        .args(["delete-generic-password", "-s", "kiln", "-a", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(_) => {
+            file_forget(&secrets_path(), name);
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            file_forget(&secrets_path(), name);
+            return;
+        }
+    }
+    fallback_forget(name, Path::new("secret-tool"), &secrets_path());
 }
 
 /// A typed line that carries a key (kept out of input history).
@@ -456,16 +622,30 @@ pub fn key_prompt(service: &str) -> (&'static str, &'static str) {
 
 // ---------- the user's own MCP servers ----------
 
+/// Parse `(name, config)` MCP server entries from `~/.claude.json` text, skipping `"kiln"`.
+pub fn parse_user_mcp(text: &str) -> Vec<(String, Value)> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+    let mut out: Vec<(String, Value)> = v["mcpServers"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    out.retain(|(k, _)| k != "kiln");
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Filter `~/.claude.json` MCP server entries to those enabled in `on`.
+#[cfg(test)]
+pub fn enabled_mcp_from(text: &str, on: &[String]) -> Vec<(String, Value)> {
+    if on.is_empty() {
+        return Vec::new();
+    }
+    parse_user_mcp(text).into_iter().filter(|(k, _)| on.iter().any(|s| s == k)).collect()
+}
+
 /// MCP servers from ~/.claude.json (name, config), for the Connect list.
 pub fn user_mcp() -> Vec<(String, Value)> {
     let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
     let path = Path::new(&home).join(".claude.json");
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-    let mut out: Vec<(String, Value)> = v["mcpServers"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-    out.retain(|(k, _)| k != "kiln");
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    parse_user_mcp(&text)
 }
 
 /// The servers the user switched on, with their configs.
@@ -574,15 +754,162 @@ mod tests {
         assert!(on.contains("● pencil") && on.contains("○ bili"), "{on}");
         assert_eq!(key_prompt("linear").0, "Linear API key");
     }
+
+    #[test]
+    fn file_secrets_roundtrip_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("secrets.json");
+
+        assert_eq!(file_secret(&path, "linear"), None);
+        file_set_secret(&path, "linear", "lin_api_test123").unwrap();
+        assert_eq!(file_secret(&path, "linear").as_deref(), Some("lin_api_test123"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        file_set_secret(&path, "slack", "xoxb-test-token").unwrap();
+        assert_eq!(file_secret(&path, "linear").as_deref(), Some("lin_api_test123"));
+        assert_eq!(file_secret(&path, "slack").as_deref(), Some("xoxb-test-token"));
+
+        file_set_secret(&path, "linear", "lin_api_updated").unwrap();
+        assert_eq!(file_secret(&path, "linear").as_deref(), Some("lin_api_updated"));
+
+        file_forget(&path, "linear");
+        assert_eq!(file_secret(&path, "linear"), None);
+        assert_eq!(file_secret(&path, "slack").as_deref(), Some("xoxb-test-token"));
+
+        file_forget(&path, "slack");
+        assert_eq!(file_secret(&path, "slack"), None);
+        file_forget(&path, "missing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_secrets_tighten_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        file_set_secret(&path, "linear", "lin_api_secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn set_secret_rejects_disallowed_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        for bad in ["bad\"key", "bad\nkey", "bad\\key"] {
+            assert!(set_secret("linear", bad).is_err());
+            assert!(file_set_secret(&path, "linear", bad).is_err());
+            assert!(fallback_set_secret("linear", bad, Path::new("/nonexistent/secret-tool"), &path).is_err());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn fallback_prefers_secret_tool_and_falls_back_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_file = dir.path().join("secrets.json");
+        let missing_tool = dir.path().join("missing-secret-tool");
+
+        // When secret-tool is absent, fallback uses secrets.json.
+        fallback_set_secret("linear", "lin_api_file_only", &missing_tool, &secrets_file).unwrap();
+        assert_eq!(fallback_secret("linear", &missing_tool, &secrets_file).as_deref(), Some("lin_api_file_only"));
+        fallback_forget("linear", &missing_tool, &secrets_file);
+        assert_eq!(fallback_secret("linear", &missing_tool, &secrets_file), None);
+
+        // When secret-tool is present but fails (no keyring daemon), fallback uses secrets.json.
+        let failing_tool = dir.path().join("failing-secret-tool");
+        std::fs::write(&failing_tool, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&failing_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fallback_set_secret("slack", "xoxb-headless", &failing_tool, &secrets_file).unwrap();
+        assert_eq!(fallback_secret("slack", &failing_tool, &secrets_file).as_deref(), Some("xoxb-headless"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secrets_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        fallback_forget("slack", &failing_tool, &secrets_file);
+        assert_eq!(fallback_secret("slack", &failing_tool, &secrets_file), None);
+
+        // When secret-tool works, it stores/looks up/clears via secret-tool without keeping secrets in secrets.json.
+        let store_dir = dir.path().join("tool-store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let log = dir.path().join("secret-tool.log");
+        let fake_tool = dir.path().join("secret-tool");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{log}\"\nsub=\"$1\"\nshift\nacct=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    account) acct=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$sub\" in\n  store) cat > \"{store}/$acct\" ;;\n  lookup) [ -f \"{store}/$acct\" ] && cat \"{store}/$acct\" ;;\n  clear) rm -f \"{store}/$acct\" ;;\n  *) exit 1 ;;\nesac\n",
+            log = log.display(),
+            store = store_dir.display(),
+        );
+        std::fs::write(&fake_tool, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Seed a stale file entry to ensure secret-tool store clears it.
+        file_set_secret(&secrets_file, "linear", "stale").unwrap();
+        fallback_set_secret("linear", "lin_api_keyring", &fake_tool, &secrets_file).unwrap();
+        assert_eq!(file_secret(&secrets_file, "linear"), None);
+        assert_eq!(fallback_secret("linear", &fake_tool, &secrets_file).as_deref(), Some("lin_api_keyring"));
+        fallback_forget("linear", &fake_tool, &secrets_file);
+        assert_eq!(fallback_secret("linear", &fake_tool, &secrets_file), None);
+
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("store --label=kiln service kiln account linear"), "{logged}");
+        assert!(logged.contains("lookup service kiln account linear"), "{logged}");
+        assert!(logged.contains("clear service kiln account linear"), "{logged}");
+        assert!(!logged.contains("lin_api_keyring"), "secret leaked in argv: {logged}");
+    }
 }
 
 #[cfg(test)]
 mod shim_tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn save(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                // SAFETY: caller holds ENV_LOCK for the test's lifetime.
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
     /// File, dedupe and cap issues, and open a PR, against a fake `gh` and a local remote.
     #[test]
     fn standing_issue_flow_against_fake_gh() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::save(&["PATH", "KILN_DATA"]);
         let tmp = std::env::temp_dir().join(format!("kiln-int-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let (bin, repo, data, bare) = (tmp.join("bin"), tmp.join("repo"), tmp.join("data"), tmp.join("bare.git"));
@@ -629,5 +956,22 @@ mod shim_tests {
         let pushed = std::process::Command::new("git").args(["branch", "--list", "kiln/fix-x"]).current_dir(&bare).output().unwrap();
         assert!(String::from_utf8_lossy(&pushed.stdout).contains("kiln/fix-x"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn secret_env_var_precedence_and_kiln_data_path() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::save(&["KILN_DATA", "KILN_SECRET_LINEAR"]);
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: protected by ENV_LOCK across env-mutating tests.
+        unsafe {
+            std::env::set_var("KILN_DATA", dir.path());
+            std::env::set_var("KILN_SECRET_LINEAR", "lin_api_env_override");
+        }
+        assert_eq!(secrets_path(), dir.path().join("secrets.json"));
+        assert_eq!(secret("linear").as_deref(), Some("lin_api_env_override"));
+
+        unsafe { std::env::set_var("KILN_SECRET_LINEAR", "") };
+        assert_eq!(secret("linear"), None);
     }
 }

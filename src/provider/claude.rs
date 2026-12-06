@@ -132,7 +132,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
                             "request":{"subtype":"interrupt"}})).await?;
                     }
-                    Cmd::StopProc(key) => {
+                    Cmd::StopProc(key) | Cmd::StopLane(key) => {
                         // A subagent lane is keyed by its tool call; stop_task wants the task id.
                         let task = tasks.iter().find(|(_, v)| **v == key).map(|(k, _)| k.clone()).unwrap_or(key);
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-stop-{seq}"),

@@ -35,7 +35,7 @@ pub enum Drive {
 
 pub const MARK: &str = "GOAL MET";
 const LOOP_MAX: u32 = 10;
-const GOAL_BUDGET: u32 = 8;
+pub const GOAL_BUDGET: u32 = 8;
 
 impl Drive {
     pub fn paused(&self) -> bool {

@@ -41,11 +41,13 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("commit", "c", "<message>", "commit the changes"),
     ("push", "", "", "push the branch"),
     ("pr", "", "", "push and open a pull request"),
+    ("worktrees", "wt", "", "inspect, merge and prune room worktrees"),
     ("bili", "", "on|off", "route through billion-context"),
     ("stop", "", "", "stop the current turn"),
     ("rename", "", "<title>", "rename this room"),
     ("close", "x", "", "archive this room (⌘W); /archived brings it back"),
     ("archived", "", "", "reopen an archived room (⌘E)"),
+    ("search", "find", "[query]", "search active and archived transcripts"),
     ("delete", "", "", "delete this room and its history for good"),
     ("day", "", "", "light theme"),
     ("scene", "", "[dusk|peaks|dunes|aurora|sea|mix]", "landscape: toggle, pin one, or one per room"),
@@ -66,6 +68,7 @@ pub enum Kind {
     Palette,
     Import,
     Archived,
+    Search,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +85,8 @@ pub enum Act {
     Import(usize),
     /// Bring an archived room back.
     Restore(u64),
+    /// Jump to a matched block in a room or lane (restoring if archived).
+    SearchHit { thread_id: u64, seq: usize, archived: bool, parent: Option<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -224,7 +229,7 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
         return Vec::new();
     }
     let mut rows = Vec::new();
-    let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Slash { 64 } else { 72 }).max(20);
+    let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Slash { 64 } else if m.kind == Kind::Search { 88 } else { 72 }).max(20);
     let r = Rect::new(bounds.x + 1, anchor_y - h, w, h);
     let (bg, edge) = surface(pal);
     let base = Style::new().bg(bg).fg(pal.ink);
@@ -300,7 +305,13 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     }
     m.top = m.top.min(n.saturating_sub(lh));
     if n == 0 {
-        let empty = if m.kind == Kind::Model && m.tab == 0 && m.query.is_empty() { "nothing starred yet · ctrl-s on any model stars it" } else { "nothing matches" };
+        let empty = if m.kind == Kind::Model && m.tab == 0 && m.query.is_empty() {
+            "nothing starred yet · ctrl-s on any model stars it"
+        } else if m.kind == Kind::Search && m.query.trim().is_empty() {
+            "type to search active and archived transcripts"
+        } else {
+            "nothing matches"
+        };
         buf.set_string(inner.x, y, empty, base.fg(pal.dim));
     }
     let sel_bg = mix(pal.ground, pal.ink, 0.16);
@@ -480,7 +491,7 @@ fn draw_models(buf: &mut Buffer, bounds: Rect, m: &mut Menu, v: &Data, pal: &Pal
     hits
 }
 
-fn fit(s: &str, w: usize) -> String {
+pub(crate) fn fit(s: &str, w: usize) -> String {
     if s.width() <= w {
         return s.to_string();
     }
@@ -520,6 +531,9 @@ mod tests {
     fn aliases_resolve() {
         assert_eq!(command("m"), Some("model"));
         assert_eq!(command("x"), Some("close"));
+        assert_eq!(command("search"), Some("search"));
+        assert_eq!(command("find"), Some("search"));
+        assert_eq!(command("wt"), Some("worktrees"));
         assert_eq!(command("nope"), None);
     }
 }

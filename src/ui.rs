@@ -174,6 +174,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let right = match (side_view, panel.and_then(|p| p.1)) {
             (true, _) if matches!(app.view, View::Diff { .. }) => column(f, b, app, &pal, None, Body::Diff, true),
             (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
+            (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
             (false, None) => column(f, b, app, &pal, None, Body::Launcher(left), true),
@@ -186,6 +187,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let body = match app.view {
             View::Usage { .. } => Body::Usage,
             View::Todo { .. } => Body::Todo,
+            View::Worktrees { .. } => Body::Worktrees,
             _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
             View::Diff { .. } => Body::Diff,
@@ -860,6 +862,7 @@ enum Body {
     Diff,
     Usage,
     Todo,
+    Worktrees,
     Launcher(usize),
     Empty,
 }
@@ -962,6 +965,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             app.body_h = body_r.height;
             draw_todo(buf, body_r, app, pal);
         }
+        Body::Worktrees => {
+            app.body_h = body_r.height;
+            draw_worktrees(buf, body_r, app, pal);
+        }
         Body::Launcher(root) => {
             let hh = draw_launcher(buf, body_r, app, root, pal);
             app.hits.extend(hh);
@@ -1060,7 +1067,7 @@ fn sheet_has_work(app: &App) -> bool {
     app.threads.iter().any(|t| t.meta.parent == Some(id) && (t.meta.lane.is_none() || t.busy))
 }
 
-fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let i = app.focus;
     let root = app.root_of(i);
     let root_id = app.threads[root].meta.id;
@@ -1205,8 +1212,8 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let s = &app.threads[j];
             let mark = if s.busy { "◌" } else if s.stopped { "■" } else if s.failed || s.meta.done == Some(false) { "✕" } else { "✓" };
             let row = line(&format!("{mark} {}", s.meta.title), base.fg(if s.busy { pal.ink } else { pal.dim }), Some(Hit::Focus(j)));
-            if s.busy && row != u16::MAX && matches!(t.meta.kind, crate::provider::Kind::Claude) {
-                extra.push((stop_at(row), Hit::StopProc(root, s.meta.lane.clone().unwrap_or_default())));
+            if s.busy && row != u16::MAX && matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex) {
+                extra.push((stop_at(row), Hit::StopLane(root, s.meta.lane.clone().unwrap_or_default())));
             }
         }
         line("", base, None);
@@ -1243,7 +1250,7 @@ fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 }
 
 /// The empty panel: what can open beside this room, and the lanes it has.
-fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
+pub(crate) fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -> Vec<(Rect, Hit)> {
     if !app.dock_details {
         return draw_open_list(buf, r, app, root, pal);
     }
@@ -1456,14 +1463,14 @@ fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, pal: &Pal) -
             } else {
                 ("✓", dim.fg(pal.ok))
             };
-            // Claude stops one subagent by its task; codex lanes have no per-child stop here.
-            let stoppable = (l.busy || l.starting) && matches!(t.meta.kind, crate::provider::Kind::Claude);
+            // Claude stops one subagent by its task; codex interrupts that child thread's turn.
+            let stoppable = (l.busy || l.starting) && matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex);
             let stop = if stoppable { "  ■ stop" } else { "" };
             let right = format!("{}  {}{stop}", l.meta.model.clone().unwrap_or_default(), clock(l.since.elapsed().as_secs()));
             row(buf, y, m, ms, &l.meta.title, right.trim());
             hits.push((Rect::new(x, y, w, 1), Hit::Focus(j)));
             if stoppable {
-                hits.push((Rect::new(x + w - 6, y, 6, 1), Hit::StopProc(root, l.meta.lane.clone().unwrap_or_default())));
+                hits.push((Rect::new(x + w - 6, y, 6, 1), Hit::StopLane(root, l.meta.lane.clone().unwrap_or_default())));
             }
             y += 1;
         }
@@ -1685,6 +1692,23 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             app.hits.push((button, Hit::Type((*draft).into())));
         }
     }
+    if let Some(target) = t.jump_block {
+        if target < t.blocks.len() {
+            match &t.blocks[target] {
+                Block::Thinking(_) => {
+                    t.open.insert(target);
+                }
+                Block::Tool { .. } => {
+                    let mut a = target;
+                    while a > 0 && matches!(t.blocks[a - 1], Block::Tool { .. }) {
+                        a -= 1;
+                    }
+                    t.open.insert(a);
+                }
+                _ => {}
+            }
+        }
+    }
     // Finished tool runs and thoughts fold to one line each; a click opens them.
     let plan = fold_plan(t);
     for (k, f) in plan.iter().enumerate() {
@@ -1718,6 +1742,17 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         }
         let h_last = bottom(t, n - 1);
         t.tail = (n, h_last, width);
+        if let Some(target) = t.jump_block.take() {
+            let target = target.min(n - 1);
+            let below = if target + 1 < n { bottom(t, target + 1) } else { 0 } + if live { 2 } else { 0 };
+            let streaming = t.busy && target + 1 == n;
+            let target_h = t.height(target, width, streaming, |b| render_fold(b, &plan[target], width, pal, hue, spine), |s| md::render(s, width as usize, pal))
+                + gap_before(&t.blocks, target);
+            let target_scroll = (below + target_h).saturating_sub(view);
+            t.scroll = target_scroll;
+            t.shown = target_scroll as f32;
+            t.newer = 0;
+        }
     }
     let want = t.scroll.max(t.shown.ceil() as usize) + view;
     let mut acc = if live { 2 } else { 0 };
@@ -1978,33 +2013,18 @@ fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
                 k += 1;
             }
             Block::Tool { .. } => {
-                // A run: tool calls, with the notices between them ("auto-allowed …").
                 let a = k;
-                let mut last_tool = k;
-                while k < n && matches!(t.blocks[k], Block::Tool { .. } | Block::Notice(_)) {
-                    if matches!(t.blocks[k], Block::Tool { .. }) {
-                        last_tool = k;
-                    }
+                while k < n && matches!(t.blocks[k], Block::Tool { .. }) {
                     k += 1;
                 }
-                // Trailing notices stay outside the run.
-                k = last_tool + 1;
-                let tools: Vec<usize> = (a..k).filter(|&j| matches!(t.blocks[j], Block::Tool { .. })).collect();
-                // Still going: nothing but notices after it while the agent works.
-                let live = t.busy && t.blocks[k..].iter().all(|b| matches!(b, Block::Notice(_)));
-                // While live, the newest few steps (and anything running) stay in view.
-                const KEEP: usize = 3;
-                let mut end = if live { tools.get(tools.len().saturating_sub(KEEP)).copied().unwrap_or(a) } else { k };
-                if let Some(r) = (a..k).find(|&j| matches!(t.blocks[j], Block::Tool { state: ToolState::Running, .. })) {
-                    end = end.min(r);
-                }
-                let folded: Vec<usize> = tools.iter().copied().filter(|&j| j < end).collect();
-                if folded.len() >= 3 {
+                let run = &t.blocks[a..k];
+                let running = run.iter().any(|b| matches!(b, Block::Tool { state: ToolState::Running, .. }));
+                if run.len() >= 3 && !running && !(t.busy && k == n) {
                     let mut counts: Vec<(String, usize)> = Vec::new();
                     let mut failed = 0;
-                    for &j in &folded {
-                        if let Block::Tool { title, state, .. } = &t.blocks[j] {
-                            let v = tool_verb(title).split_whitespace().next().unwrap_or("").to_string();
+                    for b in run {
+                        if let Block::Tool { title, state, .. } = b {
+                            let v = tool_verb(title);
                             match counts.iter_mut().find(|c| c.0 == v) {
                                 Some(c) => c.1 += 1,
                                 None => counts.push((v, 1)),
@@ -2015,8 +2035,8 @@ fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
                     counts.sort_by(|x, y| y.1.cmp(&x.1));
                     let summary = counts.iter().map(|(v, c)| if *c > 1 { format!("{v} {c}") } else { v.clone() }).collect::<Vec<_>>().join(" · ");
                     let o = open(a);
-                    plan[a] = Fold::Head { n: folded.len(), summary, failed, open: o };
-                    for p in plan.iter_mut().take(end).skip(a + 1) {
+                    plan[a] = Fold::Head { n: run.len(), summary, failed, open: o };
+                    for p in plan.iter_mut().take(k).skip(a + 1) {
                         *p = if o { Fold::Show } else { Fold::Hide };
                     }
                 }
@@ -2131,24 +2151,17 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
                 let v = tool_verb(title);
                 let running = matches!(state, ToolState::Running);
                 let vst = Style::new().fg(if running { pal.ink } else { mix(pal.ink, pal.dim, 0.45) });
-                let d = one_line(detail, 400);
-                let d = d.trim();
-                // Agents often title a shell call with the command itself: say it once.
-                let stem = v.trim_end_matches('…').trim();
-                let same = !d.is_empty() && (d.eq_ignore_ascii_case(stem) || (stem.len() > 6 && d.to_lowercase().contains(&stem.to_lowercase())));
-                let mut out = if same {
-                    vec![Line::from(Span::styled(fit(d, w), vst))]
-                } else {
-                    let room = w.saturating_sub(v.width() + 2);
-                    vec![Line::from(vec![
-                        Span::styled(v.clone(), vst),
-                        Span::raw("  "),
-                        Span::styled(fit(d, room), Style::new().fg(pal.dim)),
-                    ])]
-                };
+                let room = w.saturating_sub(v.width() + 2);
+                let mut out = vec![Line::from(vec![
+                    Span::styled(v.clone(), vst),
+                    Span::raw("  "),
+                    Span::styled(fit(one_line(detail, 400).trim(), room), Style::new().fg(pal.dim)),
+                ])];
+                let is_bash = matches!(title.as_str(), "run" | "bash" | "Bash");
                 let keep = match state {
                     ToolState::Failed => 8,
-                    ToolState::Ok if title == "run" || title == "bash" => 2,
+                    ToolState::Running if is_bash => 6,
+                    ToolState::Ok if is_bash => 2,
                     _ => 0,
                 };
                 let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -2288,6 +2301,7 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let copy: &[&str] = match name.as_str() {
             "claude" => &["Sign in with your Claude account.", "An eligible subscription covers Claude Code; API billing is separate."],
             "codex" => &["Sign in with your ChatGPT account.", "Your plan must include Codex; API-key billing is separate."],
+            "agy" => &["Sign in with your Google account.", "Uses your Antigravity CLI login or GEMINI_API_KEY."],
             "opencode" => &["Connect a provider inside OpenCode.", "Login methods depend on that provider."],
             _ => &["kiln reuses this agent's own login.", "Finish its setup outside kiln first."],
         };
@@ -2665,6 +2679,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
         match app.view {
             View::Diff { .. } => ("Δ", "Changes".to_string()),
             View::Todo { .. } => ("☐", "Todos".to_string()),
+            View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
             _ => ("$", "Usage".to_string()),
         }
     } else if let Some(j) = lane {
@@ -2858,7 +2873,8 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     if r.height > 0 && mx > r.x + 38 {
         app.hits.push((Rect::new(mx, r.y, mode.width() as u16, 1), Hit::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
     }
-    let View::Diff { text, scroll, cache, .. } = &mut app.view else { return };
+    let mut jump = app.diff_jump.take();
+    let View::Diff { text, scroll, cache, sel, confirm, .. } = &mut app.view else { return };
     if r.height == 0 {
         return;
     }
@@ -2923,17 +2939,82 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         *cache = Some((w, lines));
     }
     let lines = &cache.as_ref().unwrap().1;
+    let targets = crate::app::diff_targets(text);
     // Jump once the real diff is in (it arrives after the first draw).
-    if app.diff_jump.is_some() && text.starts_with("diff ") {
-        let p = app.diff_jump.take().unwrap_or_default();
-        let tail = format!(" b/{p}");
-        if let Some(k) = text.lines().position(|l| l.starts_with("diff ") && l.ends_with(&tail)) {
-            *scroll = k;
+    if let Some(p) = jump.take() {
+        if text.starts_with("diff ") {
+            let tail = format!(" b/{p}");
+            if let Some(ti) = targets.iter().position(|t| {
+                t.kind == crate::app::DiffKind::File
+                    && (t.path == p || text.lines().nth(t.line).is_some_and(|l| l.ends_with(&tail)))
+            }) {
+                *sel = ti;
+                *scroll = targets[ti].line;
+            } else if let Some(k) = text.lines().position(|l| l.starts_with("diff ") && l.ends_with(&tail)) {
+                *scroll = k;
+            }
+        } else {
+            jump = Some(p);
+        }
+    }
+    *sel = (*sel).min(targets.len().saturating_sub(1));
+    let selected = targets.get(*sel).cloned();
+    let confirm = *confirm;
+    let mut line_owner = vec![None; lines.len()];
+    for (idx, t) in targets.iter().enumerate() {
+        for slot in line_owner.iter_mut().take(t.end_line.min(lines.len())).skip(t.line) {
+            *slot = Some(idx);
         }
     }
     *scroll = (*scroll).min(lines.len().saturating_sub(body.height as usize));
+    let mut hits: Vec<(Rect, Hit)> = Vec::new();
     for (k, l) in lines.iter().skip(*scroll).take(body.height as usize).enumerate() {
-        buf.set_line(body.x + 2, body.y + k as u16, l, w);
+        let abs = *scroll + k;
+        let y = body.y + k as u16;
+        let row = Rect::new(body.x, y, body.width, 1);
+        let is_header = selected.as_ref().is_some_and(|t| t.line == abs);
+        let in_body = selected.as_ref().is_some_and(|t| abs > t.line && abs < t.end_line);
+        buf.set_line(body.x + 2, y, l, w);
+        if is_header {
+            let bg = if confirm { mix(pal.ground, pal.ember, 0.22) } else { pal.wall };
+            let mark = if confirm { pal.ember } else { pal.beacon };
+            buf.set_style(row, Style::new().bg(bg));
+            buf.set_string(body.x, y, "▌", Style::new().bg(bg).fg(mark));
+        } else if in_body {
+            let mark = if confirm { pal.ember } else { pal.dim };
+            buf.set_string(body.x, y, "│", Style::new().fg(mark));
+        }
+        if let Some(idx) = line_owner.get(abs).copied().flatten() {
+            hits.push((row, Hit::DiffSel(idx)));
+        }
+        if is_header {
+            let chips: Vec<(&str, Hit, Style)> = if confirm {
+                vec![
+                    (" y confirm ", Hit::DiffDiscard, Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD)),
+                    (" n cancel ", Hit::DiffCancel, Style::new().bg(pal.ground).fg(pal.ink)),
+                ]
+            } else {
+                vec![
+                    (" s stage ", Hit::DiffStage, Style::new().bg(pal.ground).fg(pal.ok)),
+                    (" x discard ", Hit::DiffDiscard, Style::new().bg(pal.ground).fg(pal.ember)),
+                    (" ↵ quote ", Hit::DiffQuote, Style::new().bg(pal.ground).fg(pal.beacon)),
+                ]
+            };
+            let total_w: u16 = chips.iter().map(|(s, _, _)| s.width() as u16 + 1).sum();
+            let mut cx = body.right().saturating_sub(total_w + 1);
+            if cx >= body.x + 28 {
+                for (lbl, hit, st) in chips {
+                    let cw = lbl.width() as u16;
+                    buf.set_string(cx, y, lbl, st);
+                    hits.push((Rect::new(cx, y, cw, 1), hit));
+                    cx += cw + 1;
+                }
+            }
+        }
+    }
+    app.hits.extend(hits);
+    if jump.is_some() {
+        app.diff_jump = jump;
     }
 }
 
@@ -3025,6 +3106,228 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let tw = (if rw > 0 { rx } else { del_x }).saturating_sub(body.x + 6) as usize;
         buf.set_string(body.x + 5, y, fit(&t.text, tw), ink);
         app.hits.push((Rect::new(body.x + 4, y, (tw as u16).max(1), 1), Hit::TodoSel(n)));
+    }
+}
+
+/// Worktree manager: inspect, merge, and prune leftover room worktrees.
+fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::app::WorktreeOwner;
+    if r.height < 2 || r.width < 16 {
+        return;
+    }
+    let View::Worktrees { items, sel, scroll, confirm_remove, busy, error, .. } = &mut app.view else { return };
+    let hs = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
+    buf.set_string(r.x + 2, r.y, "worktrees", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+
+    let count = items.as_ref().map_or(0, Vec::len);
+    let clean_orphans = items
+        .as_ref()
+        .map_or(0, |l| l.iter().filter(|it| matches!(it.owner, WorktreeOwner::Orphaned) && !it.wt.dirty && it.wt.ahead == 0).count());
+    let summary = if *busy {
+        "working…".to_string()
+    } else if items.is_none() {
+        "loading…".to_string()
+    } else {
+        format!("{count}")
+    };
+    buf.set_string(r.x + 13, r.y, &summary, hs);
+
+    // Header actions on the right: Prune orphaned (when available) + Refresh.
+    let mut rx = r.right().saturating_sub(1);
+    let refresh_lbl = " ↻ refresh ";
+    let rw = refresh_lbl.width() as u16;
+    if rx >= r.x + 24 + rw {
+        rx -= rw;
+        buf.set_string(rx, r.y, refresh_lbl, hs.fg(pal.ink));
+        app.hits.push((Rect::new(rx, r.y, rw, 1), Hit::WorktreeRefresh));
+    }
+    if clean_orphans > 0 {
+        let prune_lbl = format!(" prune {clean_orphans} orphaned ");
+        let pw = prune_lbl.width() as u16;
+        if rx >= r.x + 24 + pw + 1 {
+            rx -= pw + 1;
+            buf.set_string(rx, r.y, &prune_lbl, hs.fg(pal.beacon));
+            app.hits.push((Rect::new(rx, r.y, pw, 1), Hit::WorktreePruneOrphaned));
+        }
+    }
+
+    let mut body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    if let Some(err) = error.as_ref() {
+        if body.height >= 2 {
+            buf.set_string(body.x + 2, body.y, fit(&format!("! {err}"), body.width as usize - 4), Style::new().fg(pal.ember));
+            body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+        }
+    }
+    if let Some(confirm_path) = confirm_remove.as_ref() {
+        if body.height >= 2 {
+            let matching_idx = items.as_ref().and_then(|l| l.iter().position(|it| &it.wt.path == confirm_path));
+            let label = matching_idx
+                .and_then(|idx| items.as_ref()?.get(idx))
+                .map(|it| {
+                    let b = it.wt.branch.as_deref().unwrap_or("worktree");
+                    let why = match (it.wt.dirty, it.wt.ahead > 0) {
+                        (true, true) => "dirty + unmerged",
+                        (true, false) => "dirty",
+                        (false, true) => "unmerged",
+                        (false, false) => "active",
+                    };
+                    format!("⚠ Force remove {why} {b}?")
+                })
+                .unwrap_or_else(|| "⚠ Force remove worktree?".into());
+            let confirm_btn = " [Confirm force remove] ";
+            let cancel_btn = " [Cancel] ";
+            let bw = (confirm_btn.width() + cancel_btn.width() + 2) as u16;
+            let bar_style = Style::new().bg(pal.wall).fg(pal.ember).add_modifier(Modifier::BOLD);
+            buf.set_string(body.x, body.y, " ".repeat(body.width as usize), bar_style);
+            buf.set_string(body.x + 2, body.y, fit(&label, body.width.saturating_sub(bw + 4) as usize), bar_style);
+            if body.width > bw + 6 {
+                let cx = body.right().saturating_sub(cancel_btn.width() as u16 + 1);
+                buf.set_string(cx, body.y, cancel_btn, Style::new().bg(pal.wall).fg(pal.dim));
+                app.hits.push((Rect::new(cx, body.y, cancel_btn.width() as u16, 1), Hit::WorktreeCancelConfirm));
+                if let Some(idx) = matching_idx {
+                    let fx = cx.saturating_sub(confirm_btn.width() as u16 + 1);
+                    buf.set_string(fx, body.y, confirm_btn, Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD));
+                    app.hits.push((Rect::new(fx, body.y, confirm_btn.width() as u16, 1), Hit::WorktreeRemove(idx, true)));
+                }
+            }
+            body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+        }
+    }
+
+    let dim = Style::new().fg(pal.dim);
+    let Some(list) = items.as_ref() else {
+        if body.height >= 2 {
+            buf.set_string(body.x + 3, body.y + 1, "loading worktrees…", dim);
+        }
+        return;
+    };
+    if list.is_empty() {
+        let lines = [
+            "no kiln worktrees.",
+            "",
+            "start a room in its own worktree with /new wt, or pick",
+            "\"New room in its own worktree\" from ctrl-k.",
+        ];
+        for (k, l) in lines.iter().enumerate() {
+            if (k as u16) + 1 < body.height {
+                buf.set_string(body.x + 3, body.y + 1 + k as u16, fit(l, body.width as usize - 4), if k == 0 { Style::new().fg(pal.ink) } else { dim });
+            }
+        }
+        return;
+    }
+
+    *sel = (*sel).min(list.len().saturating_sub(1));
+    let footer_h = u16::from(body.height >= 4);
+    let view = body.height.saturating_sub(1 + footer_h) as usize;
+    if *sel < *scroll {
+        *scroll = *sel;
+    } else if *sel >= *scroll + view {
+        *scroll = *sel + 1 - view;
+    }
+    *scroll = (*scroll).min(list.len().saturating_sub(view));
+    let (sel_i, scroll_i) = (*sel, *scroll);
+    let confirm_path = confirm_remove.clone();
+    let w = body.width as usize;
+
+    for (n, item) in list.iter().enumerate().skip(scroll_i).take(view) {
+        let y = body.y + 1 + (n - scroll_i) as u16;
+        let on = n == sel_i;
+        let row_bg = if on { pal.wall } else { pal.ground };
+        let base = Style::new().bg(row_bg);
+        buf.set_string(body.x, y, " ".repeat(w), base);
+        if on {
+            buf.set_string(body.x, y, "▌", base.fg(pal.beacon));
+        }
+
+        let dot_color = match &item.owner {
+            WorktreeOwner::Active { busy: true, .. } => pal.signal,
+            WorktreeOwner::Active { .. } => pal.ok,
+            WorktreeOwner::Archived { .. } => pal.beacon,
+            WorktreeOwner::Orphaned => pal.ember,
+        };
+        buf.set_string(body.x + 2, y, "●", base.fg(dot_color));
+
+        // Right-aligned inline action chips.
+        let mut right_x = body.right().saturating_sub(1);
+        let confirming_this = confirm_path.as_ref().is_some_and(|p| p == &item.wt.path);
+        let rem_lbl = if confirming_this { " [confirm!] " } else { " [remove] " };
+        let rem_w = rem_lbl.width() as u16;
+        if right_x > body.x + 28 + rem_w {
+            right_x -= rem_w;
+            let rem_st = if confirming_this {
+                Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD)
+            } else {
+                base.fg(if item.wt.dirty || item.wt.ahead > 0 { pal.ember } else { pal.dim })
+            };
+            buf.set_string(right_x, y, rem_lbl, rem_st);
+            app.hits.push((Rect::new(right_x, y, rem_w, 1), Hit::WorktreeRemove(n, confirming_this)));
+        }
+        if item.wt.branch.is_some() {
+            let merge_lbl = " [merge] ";
+            let mw = merge_lbl.width() as u16;
+            if right_x > body.x + 28 + mw {
+                right_x -= mw;
+                buf.set_string(right_x, y, merge_lbl, base.fg(if on { pal.ink } else { pal.dim }));
+                app.hits.push((Rect::new(right_x, y, mw, 1), Hit::WorktreeMerge(n)));
+            }
+        }
+        if !matches!(item.owner, WorktreeOwner::Orphaned) {
+            let focus_lbl = match item.owner {
+                WorktreeOwner::Archived { .. } => " [restore] ",
+                _ => " [focus] ",
+            };
+            let fw = focus_lbl.width() as u16;
+            if right_x > body.x + 28 + fw {
+                right_x -= fw;
+                buf.set_string(right_x, y, focus_lbl, base.fg(if on { pal.beacon } else { pal.dim }));
+                app.hits.push((Rect::new(right_x, y, fw, 1), Hit::WorktreeFocus(n)));
+            }
+        }
+
+        // Left: branch, owner, and git status badges.
+        let branch = item.wt.branch.as_deref().unwrap_or("(detached)");
+        let owner_text = match &item.owner {
+            WorktreeOwner::Active { title, agent, busy: true, .. } => format!("active: {title} · {agent} (running)"),
+            WorktreeOwner::Active { title, agent, .. } => format!("active: {title} · {agent}"),
+            WorktreeOwner::Archived { title, agent, .. } => format!("archived: {title} · {agent}"),
+            WorktreeOwner::Orphaned => "orphaned".to_string(),
+        };
+        let mut status_parts = Vec::new();
+        if item.wt.prunable || !item.wt.path.exists() {
+            status_parts.push("missing".to_string());
+        } else if item.wt.dirty {
+            status_parts.push("dirty".to_string());
+        }
+        if item.wt.ahead > 0 {
+            status_parts.push(format!("+{}", item.wt.ahead));
+        }
+        if item.wt.behind > 0 {
+            status_parts.push(format!("-{}", item.wt.behind));
+        }
+        if status_parts.is_empty() {
+            status_parts.push("clean".to_string());
+        }
+        let status = status_parts.join(" ");
+
+        let avail = right_x.saturating_sub(body.x + 5) as usize;
+        let line = format!("{branch}  ·  {owner_text}  ·  {status}");
+        let st = if on { base.fg(pal.ink).add_modifier(Modifier::BOLD) } else { base.fg(pal.ink) };
+        buf.set_string(body.x + 4, y, fit(&line, avail), st);
+        app.hits.push((Rect::new(body.x + 1, y, right_x.saturating_sub(body.x + 1).max(1), 1), Hit::WorktreeSel(n)));
+    }
+
+    if footer_h > 0 {
+        if let Some(item) = list.get(sel_i) {
+            let fy = body.bottom() - 1;
+            let sha = item.wt.head.get(..7).unwrap_or(&item.wt.head);
+            let detail = if sha.is_empty() {
+                item.wt.path.display().to_string()
+            } else {
+                format!("{}  ({sha})", item.wt.path.display())
+            };
+            buf.set_string(body.x + 2, fy, fit(&detail, body.width.saturating_sub(4) as usize), dim);
+        }
     }
 }
 
@@ -3371,14 +3674,36 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                 ("⇄", "This project / all", key(KeyCode::Tab, none)),
             ];
         }
-        View::Diff { turn, .. } => {
+        View::Diff { turn, confirm, .. } => {
             left = vec![
                 ("←", "Back", key(KeyCode::Esc, none)),
-                ("⟲", if *turn { "Show all uncommitted" } else { "Show this turn" }, key(KeyCode::Char('d'), ctrl)),
+                ("⟲", if *turn { "All changes" } else { "This turn" }, key(KeyCode::Char('d'), ctrl)),
+                ("+", "Stage", Hit::DiffStage),
+                ("−", "Unstage", Hit::DiffUnstage),
+                ("×", if *confirm { "Confirm discard" } else { "Discard" }, Hit::DiffDiscard),
+                ("↩", "Quote", Hit::DiffQuote),
                 ("✓", "Commit", Hit::Type("/commit ".into())),
                 ("↑", "Push", run("push")),
                 ("⇡", "Pull request", run("pr")),
             ];
+        }
+        View::Worktrees { sel, confirm_remove, .. } => {
+            let sel = *sel;
+            if confirm_remove.is_some() {
+                left = vec![
+                    ("✓", "Confirm force remove", Hit::WorktreeRemove(sel, true)),
+                    ("×", "Cancel", Hit::WorktreeCancelConfirm),
+                ];
+            } else {
+                left = vec![
+                    ("←", "Back", key(KeyCode::Esc, none)),
+                    ("↵", "Focus", Hit::WorktreeFocus(sel)),
+                    ("⇄", "Merge", Hit::WorktreeMerge(sel)),
+                    ("×", "Remove", Hit::WorktreeRemove(sel, false)),
+                    ("✂", "Prune orphaned", Hit::WorktreePruneOrphaned),
+                    ("↻", "Refresh", Hit::WorktreeRefresh),
+                ];
+            }
         }
         View::Chat if app.launcher => {
             left = vec![("←", "Close", key(KeyCode::Esc, none))];
@@ -3670,34 +3995,6 @@ fn tail(s: &str, w: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn tool_runs_fold_across_notices_and_while_live() {
-        use crate::app::{Block, Thread, ToolState};
-        let tool = |s| Block::Tool { id: String::new(), title: "rg -n x src/".into(), detail: String::new(), state: s, output: String::new() };
-        let mut blocks = vec![Block::User("go".into())];
-        for _ in 0..8 {
-            blocks.push(tool(ToolState::Ok));
-            blocks.push(Block::Notice("auto-allowed · agent wants to rg".into()));
-        }
-        // Finished: all eight fold into the first, notices included.
-        let mut t = Thread::for_test(blocks.clone());
-        let plan = fold_plan(&t);
-        assert!(matches!(plan[1], Fold::Head { n: 8, .. }));
-        assert!(plan[2..16].iter().all(|f| matches!(f, Fold::Hide)));
-        assert!(matches!(plan[16], Fold::Show), "a trailing notice stays outside");
-        // Still working with one running: the newest steps stay in view.
-        blocks.push(tool(ToolState::Running));
-        t = Thread::for_test(blocks);
-        t.busy = true;
-        let plan = fold_plan(&t);
-        assert!(matches!(plan[1], Fold::Head { n: 6, .. }), "{:?}", plan[1].sig());
-        assert!(matches!(plan[17], Fold::Show));
-        assert!(matches!(plan[13], Fold::Show));
-        // Opening it shows every step.
-        t.open.insert(1);
-        assert!(fold_plan(&t)[2..13].iter().all(|f| matches!(f, Fold::Show)));
-    }
-
     use super::*;
 
     #[test]
@@ -3716,6 +4013,107 @@ mod tests {
         assert_eq!(tool_verb("bash"), "bash");
         assert_eq!(tool_verb("kiln.agent_start"), "agent start");
         assert_eq!(tool_verb("toolsearch"), "load tool");
+    }
+
+    #[test]
+    fn running_bash_block_renders_live_output_tail() {
+        let pal = Pal::night();
+        let b = Block::Tool {
+            id: "t1".into(),
+            title: "Bash".into(),
+            detail: "cargo test".into(),
+            state: ToolState::Running,
+            output: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\n".into(),
+        };
+        let lines = render_block(&b, 80, &pal, pal.beacon, true);
+        let text: String = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("line 7") && text.contains("line 2"), "{text}");
+        assert!(!text.contains("line 1"), "should keep only last 6 lines: {text}");
+    }
+
+    #[tokio::test]
+    async fn draw_pane_scrolls_to_jumped_block() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("/tmp"), tx, None);
+        let blocks: Vec<Block> = (0..30)
+            .map(|k| Block::Assistant(if k == 2 { "UNIQUE_NEEDLE_TARGET".into() } else { format!("message row {k}") }))
+            .collect();
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Scroll Test".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+        };
+        app.threads.push(crate::app::Thread::new(meta, blocks, true));
+        app.welcome = false;
+        app.focus = 0;
+        app.jump_to_block(0, 2);
+
+        let area = Rect::new(0, 0, 100, 12);
+        let mut buf = Buffer::empty(area);
+        draw_pane(&mut buf, area, &mut app, 0, true, Tabs::Chip, &Pal::night());
+
+        assert_eq!(app.threads[0].jump_block, None);
+        assert!(app.threads[0].scroll > 0);
+        let rendered: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("UNIQUE_NEEDLE_TARGET"), "rendered buffer did not show jumped block:\n{rendered}");
+    }
+
+    #[tokio::test]
+    async fn draw_diff_registers_selection_and_action_hits() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("."), tx, None);
+        app.welcome = false;
+        let diff = "\
+diff --git a/foo.rs b/foo.rs
+index 111..222 100644
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,2 +1,3 @@
+ a
++b
+ c";
+        app.view = View::Diff {
+            tid: 1,
+            text: diff.into(),
+            scroll: 0,
+            cache: None,
+            turn: false,
+            sel: 1,
+            confirm: false,
+        };
+        let area = Rect::new(0, 0, 100, 16);
+        let mut buf = Buffer::empty(area);
+        draw_diff(&mut buf, area, &mut app, &pal);
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffSel(0))));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffSel(1))));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffStage)));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffDiscard)));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffQuote)));
     }
 }
 

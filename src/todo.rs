@@ -253,7 +253,7 @@ fn agent_tools() -> Value {
             "service":{"type":"string","enum":["github","linear","slack","mcp"]},
             "team":{"type":"string","description":"set, linear: the team key, e.g. ENG."},
             "channel":{"type":"string","description":"set, slack: e.g. #eng."},
-            "server":{"type":"string","description":"set, mcp: the server's name; toggles it for claude rooms."}},
+            "server":{"type":"string","description":"set, mcp: the server's name; toggles it for agent rooms."}},
           "required":["action"]}}
     ])
 }

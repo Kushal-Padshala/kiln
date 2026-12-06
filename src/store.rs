@@ -1,11 +1,28 @@
 //! SQLite persistence for threads and their transcripts.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, Connection, types::Value};
 
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
+
+/// A transcript search match returned from the store or live in-memory threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub thread_id: u64,
+    pub seq: usize,
+    pub block_kind: String,
+    pub title: String,
+    pub kind: String,
+    pub archived: bool,
+    pub parent: Option<u64>,
+    pub lane: Option<String>,
+    pub parent_title: Option<String>,
+    pub snippet: String,
+    pub updated: u64,
+}
 
 /// Where kiln keeps its database and worktrees (`$KILN_DATA` overrides).
 pub fn data_dir() -> PathBuf {
@@ -248,6 +265,21 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Archived rooms with their working directory and branch, for worktree matching.
+    pub fn archived_worktrees(&self) -> anyhow::Result<Vec<(u64, String, String, PathBuf, Option<String>)>> {
+        let mut q = self.db.prepare("SELECT id,title,kind,cwd,wt_branch FROM threads WHERE parent IS NULL AND archived=1 ORDER BY updated DESC LIMIT 200")?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, String>(2)?,
+                PathBuf::from(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(&format!(
             "WITH top AS ({top})
@@ -361,6 +393,251 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
         Ok(blocks)
     }
+
+    /// Full-text substring search across active and archived room transcripts.
+    pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_excluding(query, &[], limit)
+    }
+
+    /// Substring search across persisted transcripts, skipping threads already searched in memory.
+    pub(crate) fn search_excluding(&self, query: &str, exclude_threads: &[u64], limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        let q = query.trim();
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(q));
+        let use_sql_exclude = !exclude_threads.is_empty() && exclude_threads.len() <= 500;
+        let exclude_set: HashSet<u64> = if use_sql_exclude {
+            HashSet::new()
+        } else {
+            exclude_threads.iter().copied().collect()
+        };
+        let mut sql = String::from(
+            "SELECT
+                b.thread,
+                b.seq,
+                COALESCE(b.kind, ''),
+                COALESCE(b.a, ''),
+                COALESCE(b.b, ''),
+                COALESCE(b.c, ''),
+                COALESCE(t.title, ''),
+                COALESCE(t.kind, 'claude'),
+                (COALESCE(t.archived, 0) != 0 OR COALESCE(p.archived, 0) != 0) AS is_archived,
+                t.parent,
+                t.lane,
+                p.title,
+                COALESCE(t.updated, 0)
+             FROM blocks b
+             JOIN threads t ON t.id = b.thread
+             LEFT JOIN threads p ON p.id = t.parent
+             WHERE (
+                COALESCE(b.a, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(b.b, '') LIKE ?1 ESCAPE '\\'
+                OR (
+                    CASE
+                        WHEN b.kind = 'tool' AND instr(COALESCE(b.c, ''), char(10)) > 0
+                        THEN substr(b.c, instr(b.c, char(10)) + 1)
+                        ELSE COALESCE(b.c, '')
+                    END
+                ) LIKE ?1 ESCAPE '\\'
+             )",
+        );
+        let mut bind: Vec<Value> = vec![Value::Text(pattern)];
+        if use_sql_exclude {
+            sql.push_str(" AND b.thread NOT IN (");
+            for (idx, id) in exclude_threads.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                bind.push(Value::Integer(*id as i64));
+            }
+            sql.push(')');
+        }
+        let sql_limit = if exclude_set.is_empty() { limit } else { limit.saturating_add(exclude_set.len().saturating_mul(8)) };
+        sql.push_str(" ORDER BY is_archived ASC, COALESCE(t.updated, 0) DESC, b.seq DESC LIMIT ?");
+        bind.push(Value::Integer(sql_limit as i64));
+
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let thread_id = r.get::<_, i64>(0)?.max(0) as u64;
+            let seq = r.get::<_, i64>(1)?.max(0) as usize;
+            let block_kind: String = r.get(2)?;
+            let a: String = r.get(3)?;
+            let b: String = r.get(4)?;
+            let c: String = r.get(5)?;
+            let title: String = r.get(6)?;
+            let kind: String = r.get(7)?;
+            let archived = r.get::<_, i64>(8)? != 0;
+            let parent = r.get::<_, Option<i64>>(9)?.map(|id| id.max(0) as u64);
+            let lane: Option<String> = r.get(10)?;
+            let parent_title: Option<String> = r.get(11)?;
+            let updated = r.get::<_, i64>(12)?.max(0) as u64;
+            let output = if block_kind == "tool" {
+                c.split_once('\n').map_or(c.as_str(), |(_, out)| out)
+            } else {
+                c.as_str()
+            };
+            let snippet = block_snippet(&block_kind, &a, &b, output, q);
+            Ok(SearchHit {
+                thread_id,
+                seq,
+                block_kind,
+                title,
+                kind,
+                archived,
+                parent,
+                lane,
+                parent_title,
+                snippet,
+                updated,
+            })
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let hit = row?;
+            if exclude_set.contains(&hit.thread_id) {
+                continue;
+            }
+            hits.push(hit);
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn escape_like(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 4);
+    for c in q.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle.as_bytes();
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn matching_line<'a>(text: &'a str, query: &str) -> Option<&'a str> {
+    text.lines().find(|l| contains_ci(l, query))
+}
+
+/// Build a single-line preview snippet centered around the matching text.
+pub(crate) fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let q = query.trim();
+    let bounded: String;
+    let src = if text.len() > 4096 {
+        // Keep snippet construction O(1) even on large tool outputs.
+        let mut take = String::new();
+        for c in text.chars().take(2048) {
+            take.push(c);
+        }
+        bounded = take;
+        bounded.as_str()
+    } else {
+        text
+    };
+    let mut clean = String::with_capacity(src.len().min(512));
+    let mut prev_space = true;
+    for ch in src.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                clean.push(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_space = false;
+        }
+    }
+    let clean = clean.trim_end();
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        return clean.to_string();
+    }
+    let q_low: Vec<char> = q.to_lowercase().chars().collect();
+    let hit_pos = if q_low.is_empty() {
+        None
+    } else {
+        (0..chars.len()).find(|&i| {
+            let mut qi = 0usize;
+            for &c in &chars[i..] {
+                for lc in c.to_lowercase() {
+                    if qi >= q_low.len() || lc != q_low[qi] {
+                        return false;
+                    }
+                    qi += 1;
+                }
+                if qi == q_low.len() {
+                    return true;
+                }
+            }
+            false
+        })
+    };
+    let start = match hit_pos {
+        Some(pos) if pos > max_chars / 3 => {
+            let mut s = pos.saturating_sub(max_chars / 3);
+            if s + max_chars > chars.len() {
+                s = chars.len().saturating_sub(max_chars);
+            }
+            s
+        }
+        _ => 0,
+    };
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+pub(crate) fn block_snippet(kind: &str, a: &str, b: &str, output: &str, query: &str) -> String {
+    let q = query.trim();
+    if kind == "tool" {
+        if contains_ci(output, q) {
+            let line = matching_line(output, q).unwrap_or(output);
+            let sn = make_snippet(line, q, 64);
+            return if a.is_empty() { sn } else { format!("{a}: {sn}") };
+        }
+        if contains_ci(b, q) {
+            let line = matching_line(b, q).unwrap_or(b);
+            let sn = make_snippet(line, q, 64);
+            return if a.is_empty() { sn } else { format!("{a} {sn}") };
+        }
+        let line = matching_line(a, q).unwrap_or(a);
+        return make_snippet(line, q, 72);
+    }
+    let text = if contains_ci(a, q) {
+        a
+    } else if contains_ci(b, q) {
+        b
+    } else {
+        output
+    };
+    let line = matching_line(text, q).unwrap_or(text);
+    make_snippet(line, q, 72)
 }
 
 #[cfg(test)]
@@ -377,6 +654,48 @@ mod tests {
         assert!(!store.adopt_recipe("alpha", 1, "B", "old evidence").unwrap());
         assert_eq!(store.recipe("alpha").unwrap(), Some(("A".into(), "two".into(), 2)));
         assert_eq!(store.recipe("beta").unwrap(), None);
+    }
+
+    #[test]
+    fn archived_worktrees_returns_cwd_and_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("arch.db")).unwrap();
+        let wt_dir = dir.path().join("wt-archived");
+        let m = ThreadMeta {
+            id: 11,
+            title: "old room".into(),
+            kind: Kind::Claude,
+            model: None,
+            cwd: wt_dir.clone(),
+            branch: Some("kiln/t11".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+        };
+        store.save(&m, &[], None).unwrap();
+        assert!(store.archived_worktrees().unwrap().is_empty());
+        store.set_archived(11, true).unwrap();
+        let rows = store.archived_worktrees().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 11);
+        assert_eq!(rows[0].1, "old room");
+        assert_eq!(rows[0].3, wt_dir);
+        assert_eq!(rows[0].4.as_deref(), Some("kiln/t11"));
     }
 
     #[test]
@@ -462,5 +781,137 @@ mod tests {
         s.save(&m, &live, Some(live.len())).unwrap();
         assert_eq!(s.blocks(7).unwrap().len(), 2);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn test_meta(id: u64, title: &str, parent: Option<u64>, lane: Option<&str>) -> ThreadMeta {
+        ThreadMeta {
+            id,
+            title: title.into(),
+            kind: Kind::Claude,
+            model: None,
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent,
+            lane: lane.map(str::to_string),
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+        }
+    }
+
+    #[test]
+    fn search_active_archived_lanes_and_like_escaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::at(dir.path().join("search.db")).unwrap();
+
+        let active = test_meta(1, "Auth Fix", None, None);
+        let active_blocks = vec![
+            Block::User("Check 100% coverage and snake_case".into()),
+            Block::Tool {
+                id: "t1".into(),
+                title: "Bash".into(),
+                detail: "cargo test foo_bar".into(),
+                state: ToolState::Failed,
+                output: "line one\nassertion failed at C:\\src\\auth.rs".into(),
+            },
+            Block::Tool {
+                id: "t2".into(),
+                title: "Read".into(),
+                detail: "src/lib.rs".into(),
+                state: ToolState::Ok,
+                output: String::new(),
+            },
+            Block::Assistant("Updated oauth session refresh".into()),
+        ];
+        s.save(&active, &active_blocks, Some(0)).unwrap();
+
+        let archived_room = test_meta(2, "Old Migration", None, None);
+        let archived_blocks = vec![
+            Block::User("migrate database".into()),
+            Block::Assistant("Finished 1000 rows and snakeXcase".into()),
+        ];
+        s.save(&archived_room, &archived_blocks, Some(0)).unwrap();
+        s.set_archived(2, true).unwrap();
+
+        // Lane hanging off archived room 2 inherits its archived state.
+        let archived_lane = test_meta(3, "Research lane", Some(2), Some("task-1"));
+        let lane_blocks = vec![
+            Block::Thinking("Inspecting oauth fallback path".into()),
+        ];
+        s.save(&archived_lane, &lane_blocks, Some(0)).unwrap();
+
+        // Active side chat lane off active room 1.
+        let active_lane = test_meta(4, "Side Chat", Some(1), None);
+        let side_blocks = vec![
+            Block::Assistant("Consider oauth PKCE flow".into()),
+        ];
+        s.save(&active_lane, &side_blocks, Some(0)).unwrap();
+
+        // Empty / whitespace queries return nothing.
+        assert!(s.search("", 20).unwrap().is_empty());
+        assert!(s.search("   ", 20).unwrap().is_empty());
+
+        // Case-insensitive search across active room, active lane, and archived lane.
+        let hits = s.search("OAUTH", 20).unwrap();
+        assert_eq!(hits.len(), 3);
+        let active_hits: Vec<&SearchHit> = hits.iter().filter(|h| !h.archived).collect();
+        let arch_hits: Vec<&SearchHit> = hits.iter().filter(|h| h.archived).collect();
+        assert_eq!(active_hits.len(), 2);
+        assert_eq!(arch_hits.len(), 1);
+        assert_eq!(arch_hits[0].thread_id, 3);
+        assert_eq!(arch_hits[0].parent, Some(2));
+        assert_eq!(arch_hits[0].lane.as_deref(), Some("task-1"));
+        assert_eq!(arch_hits[0].parent_title.as_deref(), Some("Old Migration"));
+        assert!(arch_hits[0].snippet.contains("oauth"));
+
+        // Escaping `%` must NOT match `1000`.
+        let pct = s.search("100%", 20).unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].thread_id, 1);
+        assert_eq!(pct[0].seq, 0);
+
+        // Escaping `_` must NOT match `snakeXcase`.
+        let under = s.search("snake_case", 20).unwrap();
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].thread_id, 1);
+
+        // Escaping `\` matches literal backslash in tool output.
+        let slash = s.search("C:\\src\\auth.rs", 20).unwrap();
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].thread_id, 1);
+        assert_eq!(slash[0].seq, 1);
+        assert!(slash[0].snippet.contains("Bash:"));
+
+        // Tool status prefix ("ok"/"failed") in `c` must NOT cause false matches.
+        let status = s.search("failed", 20).unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].seq, 1);
+        assert!(s.search("ok", 20).unwrap().is_empty());
+
+        // Archived top-level room hit returns archived=true.
+        let mig = s.search("migrate", 20).unwrap();
+        assert_eq!(mig.len(), 1);
+        assert_eq!(mig[0].thread_id, 2);
+        assert!(mig[0].archived);
+        assert_eq!(mig[0].title, "Old Migration");
+
+        // Limit and exclusion work.
+        assert_eq!(s.search("oauth", 2).unwrap().len(), 2);
+        let excl = s.search_excluding("oauth", &[1, 4], 20).unwrap();
+        assert_eq!(excl.len(), 1);
+        assert_eq!(excl[0].thread_id, 3);
     }
 }

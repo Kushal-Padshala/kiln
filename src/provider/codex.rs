@@ -25,16 +25,11 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
         ("on-request", "workspace-write")
     };
     let mut args = vec!["app-server".to_string()];
-    // kiln's todo/reminder tools as an extra MCP server (TOML values via -c).
-    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
-        let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
-        let arr = a.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
-        let envs = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect::<Vec<_>>().join(",");
-        for kv in [format!("mcp_servers.kiln.command={}", q(&exe)), format!("mcp_servers.kiln.args=[{arr}]"), format!("mcp_servers.kiln.env={{{envs}}}"), "mcp_servers.kiln.default_tools_approval_mode=\"approve\"".to_string(), "mcp_servers.kiln.tool_timeout_sec=900".to_string()] {
-            args.push("-c".into());
-            args.push(kv);
-        }
-    }
+    // kiln's todo/reminder tools and any user-enabled MCP servers (TOML values via -c).
+    args.extend(super::codex_mcp_flags(
+        crate::todo::server(&spec.cwd, &spec.link),
+        &crate::integrations::enabled_mcp(),
+    ));
     // kiln is the harness: codex's shell tools are switched off and kiln's own tools (MCP) do the work.
     let own_tools = !spec.native && !spec.python && !spec.orchestrate && !spec.link.is_empty();
     if own_tools {
@@ -69,8 +64,10 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let mut model = spec.model.clone();
     let mut effort = spec.effort.clone();
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
-    // Child threads (spawned subagents) reporting on this connection, by thread id.
-    let mut lanes: std::collections::HashSet<String> = Default::default();
+    // Child threads (spawned subagents) reporting on this connection: thread id -> active turn id.
+    let mut lanes: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut stopped_lanes: std::collections::HashSet<String> = Default::default();
+    let mut stop_fallback_ids: std::collections::HashSet<i64> = Default::default();
     // Command items not yet completed: item id → (process key, command, announced as background).
     let mut open_cmds: std::collections::HashMap<String, (String, String, bool)> = Default::default();
 
@@ -111,6 +108,15 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                                 "params":{"threadId":t,"processId":process}})).await?;
                         }
                     }
+                    Cmd::StopLane(key) => {
+                        next_id += 1;
+                        if let Some((msg, fallback)) = stop_lane(next_id, &key, &mut lanes, &mut stopped_lanes, &emit) {
+                            if fallback {
+                                stop_fallback_ids.insert(next_id);
+                            }
+                            p.send(&msg).await?;
+                        }
+                    }
                 }
             }
             line = p.lines.recv() => {
@@ -118,6 +124,11 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
 
                 // Responses to our own requests.
                 if v.get("method").is_none() {
+                    if let Some(id) = v["id"].as_i64() {
+                        if stop_fallback_ids.remove(&id) && v.get("error").is_some() {
+                            continue;
+                        }
+                    }
                     if let Some(err) = v.get("error") {
                         // A thread with no turns has nothing saved to resume; start a fresh one.
                         if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
@@ -228,7 +239,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         }
                     }
                 }
-                route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes);
+                route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes, &mut stopped_lanes);
             }
         }
     }
@@ -263,6 +274,41 @@ fn approval(method: &str, p: &Value) -> Option<(String, String)> {
     }
 }
 
+/// Build the JSON-RPC stop request for a child thread (if known) and mark its lane stopped.
+/// Uses `turn/interrupt` when an active `turnId` is known, falling back to `thread/archive`.
+fn stop_lane(
+    id: i64,
+    key: &str,
+    lanes: &mut std::collections::HashMap<String, Option<String>>,
+    stopped_lanes: &mut std::collections::HashSet<String>,
+    emit: &Emitter,
+) -> Option<(Value, bool)> {
+    stopped_lanes.insert(key.to_string());
+    let req = if let Some(active_turn) = lanes.get_mut(key) {
+        if let Some(tid) = active_turn.take() {
+            Some((
+                json!({"jsonrpc":"2.0","id":id,"method":"turn/interrupt",
+                    "params":{"threadId":key,"turnId":tid}}),
+                false,
+            ))
+        } else {
+            Some((
+                json!({"jsonrpc":"2.0","id":id,"method":"thread/archive",
+                    "params":{"threadId":key}}),
+                true,
+            ))
+        }
+    } else {
+        None
+    };
+    emit.send(AgentEvent::LaneDone {
+        key: key.to_string(),
+        ok: false,
+        summary: "stopped".into(),
+    });
+    req
+}
+
 /// Send a notification to the room, or to a subagent's lane when it names
 /// another thread: a child's `turn/completed` must never end the parent turn.
 fn route(
@@ -271,14 +317,16 @@ fn route(
     emit: &Emitter,
     turn_id: &mut Option<String>,
     main: Option<&str>,
-    lanes: &mut std::collections::HashSet<String>,
+    lanes: &mut std::collections::HashMap<String, Option<String>>,
+    stopped_lanes: &mut std::collections::HashSet<String>,
 ) {
     // Spawned agents appear as collabAgentToolCall items on the parent.
     if matches!(method, "item/started" | "item/completed") && p["item"]["type"] == "collabAgentToolCall" {
         let it = &p["item"];
         for r in it["receiverThreadIds"].as_array().into_iter().flatten() {
             let Some(key) = r.as_str() else { continue };
-            if it["tool"] == "spawnAgent" && lanes.insert(key.to_string()) {
+            if it["tool"] == "spawnAgent" && !lanes.contains_key(key) {
+                lanes.insert(key.to_string(), None);
                 let prompt = it["prompt"].as_str().unwrap_or("").to_string();
                 emit.send(AgentEvent::LaneStart {
                     key: key.into(),
@@ -289,8 +337,13 @@ fn route(
             }
             if let Some(st) = it["agentsStates"][key]["status"].as_str() {
                 if matches!(st, "completed" | "errored" | "interrupted" | "shutdown" | "notFound") {
-                    let summary = it["agentsStates"][key]["message"].as_str().unwrap_or("").to_string();
-                    emit.send(AgentEvent::LaneDone { key: key.into(), ok: st == "completed", summary });
+                    if let Some(slot) = lanes.get_mut(key) {
+                        *slot = None;
+                    }
+                    if !stopped_lanes.contains(key) {
+                        let summary = it["agentsStates"][key]["message"].as_str().unwrap_or("").to_string();
+                        emit.send(AgentEvent::LaneDone { key: key.into(), ok: st == "completed", summary });
+                    }
                 }
             }
         }
@@ -299,17 +352,32 @@ fn route(
     let tid = p["threadId"].as_str();
     match (tid, main) {
         (Some(t), Some(m)) if t != m => {
-            if lanes.insert(t.to_string()) {
+            if !lanes.contains_key(t) {
+                lanes.insert(t.to_string(), None);
                 emit.send(AgentEvent::LaneStart {
                     key: t.into(), title: "subagent".into(), agent: "codex".into(), prompt: String::new(),
                 });
             }
+            if method == "turn/started" {
+                stopped_lanes.remove(t);
+            } else if stopped_lanes.contains(t) {
+                if method == "turn/completed" {
+                    if let Some(slot) = lanes.get_mut(t) {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
             if method == "turn/completed" {
-                let ok = p["turn"]["status"] != "failed";
+                if let Some(slot) = lanes.get_mut(t) {
+                    *slot = None;
+                }
+                let ok = !matches!(p["turn"]["status"].as_str(), Some("failed" | "interrupted"));
                 emit.send(AgentEvent::LaneDone { key: t.into(), ok, summary: String::new() });
                 return;
             }
-            notification(method, p, &LaneSink(emit, t.to_string()), &mut None);
+            let child_turn = lanes.get_mut(t).expect("lane inserted above");
+            notification(method, p, &LaneSink(emit, t.to_string()), child_turn);
         }
         _ => notification(method, p, &Direct(emit), turn_id),
     }
@@ -478,4 +546,199 @@ fn global_skills() -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(crate::event::Msg::Agent(_, ev)) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn tracks_child_turn_ids_without_touching_parent_turn() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let mut parent_turn = None;
+        let mut lanes: HashMap<String, Option<String>> = HashMap::new();
+        let mut stopped: HashSet<String> = HashSet::new();
+
+        route(
+            "turn/started",
+            &json!({"threadId": "main-1", "turn": {"id": "turn-main"}}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        route(
+            "item/started",
+            &json!({
+                "threadId": "main-1",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "tool": "spawnAgent",
+                    "prompt": "check codex tests",
+                    "model": "o3",
+                    "receiverThreadIds": ["child-1"]
+                }
+            }),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        assert_eq!(lanes.get("child-1"), Some(&None));
+
+        route(
+            "turn/started",
+            &json!({"threadId": "child-1", "turn": {"id": "turn-child-1"}}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        assert_eq!(parent_turn.as_deref(), Some("turn-main"));
+        assert_eq!(lanes.get("child-1").and_then(|v| v.as_deref()), Some("turn-child-1"));
+
+        route(
+            "turn/completed",
+            &json!({"threadId": "child-1", "turn": {"id": "turn-child-1", "status": "completed"}}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        assert_eq!(parent_turn.as_deref(), Some("turn-main"));
+        assert_eq!(lanes.get("child-1"), Some(&None));
+
+        let evs = drain(&mut rx);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneStart { key, .. } if key == "child-1")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::LaneDone { key, ok: true, .. } if key == "child-1")));
+        assert!(!evs.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })));
+    }
+
+    #[test]
+    fn stop_lane_sends_turn_interrupt_for_active_child_turn() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let mut parent_turn = Some("turn-main".to_string());
+        let mut lanes: HashMap<String, Option<String>> = HashMap::new();
+        let mut stopped: HashSet<String> = HashSet::new();
+
+        for (method, params) in [
+            (
+                "item/started",
+                json!({
+                    "threadId": "main-1",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "prompt": "task a",
+                        "receiverThreadIds": ["child-a", "child-b"]
+                    }
+                }),
+            ),
+            ("turn/started", json!({"threadId": "child-a", "turn": {"id": "turn-a"}})),
+            ("turn/started", json!({"threadId": "child-b", "turn": {"id": "turn-b"}})),
+        ] {
+            route(method, &params, &emit, &mut parent_turn, Some("main-1"), &mut lanes, &mut stopped);
+        }
+        let _ = drain(&mut rx);
+
+        let (payload, fallback) = stop_lane(42, "child-a", &mut lanes, &mut stopped, &emit).expect("stop payload");
+        assert!(!fallback);
+        assert_eq!(
+            payload,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "turn/interrupt",
+                "params": {
+                    "threadId": "child-a",
+                    "turnId": "turn-a"
+                }
+            })
+        );
+        assert_eq!(lanes.get("child-a"), Some(&None));
+        assert_eq!(lanes.get("child-b").and_then(|v| v.as_deref()), Some("turn-b"));
+        assert_eq!(parent_turn.as_deref(), Some("turn-main"));
+
+        let evs = drain(&mut rx);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], AgentEvent::LaneDone { key, ok: false, summary } if key == "child-a" && summary == "stopped"));
+
+        // Late notifications and completion for the stopped child do not duplicate LaneDone or affect parent.
+        route(
+            "item/agentMessage/delta",
+            &json!({"threadId": "child-a", "delta": "late"}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        route(
+            "turn/completed",
+            &json!({"threadId": "child-a", "turn": {"id": "turn-a", "status": "interrupted"}}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        route(
+            "item/completed",
+            &json!({
+                "threadId": "main-1",
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "tool": "spawnAgent",
+                    "receiverThreadIds": ["child-a"],
+                    "agentsStates": {"child-a": {"status": "interrupted", "message": "cancelled"}}
+                }
+            }),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(parent_turn.as_deref(), Some("turn-main"));
+    }
+
+    #[test]
+    fn stop_lane_falls_back_to_thread_archive_without_active_turn() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let mut lanes: HashMap<String, Option<String>> = HashMap::from([("child-idle".into(), None)]);
+        let mut stopped: HashSet<String> = HashSet::new();
+
+        let (payload, fallback) = stop_lane(99, "child-idle", &mut lanes, &mut stopped, &emit).expect("fallback payload");
+        assert!(fallback);
+        assert_eq!(
+            payload,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "thread/archive",
+                "params": {
+                    "threadId": "child-idle"
+                }
+            })
+        );
+        let evs = drain(&mut rx);
+        assert!(matches!(evs.as_slice(), [AgentEvent::LaneDone { key, ok: false, summary }] if key == "child-idle" && summary == "stopped"));
+    }
 }

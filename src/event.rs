@@ -113,6 +113,8 @@ pub enum Cmd {
     Answer { token: Value, value: Value },
     /// Stop a background command by the key from `ProcStart`.
     StopProc(String),
+    /// Stop a running subagent lane by the key from `LaneStart`.
+    StopLane(String),
 }
 
 /// Everything the main loop can receive besides terminal input.
@@ -128,11 +130,17 @@ pub enum Msg {
     Live(ThreadId, bool, String),
     Usage(Vec<crate::usage::Row>, i64),
     Imports(Vec<crate::import::Found>),
+    Worktrees(Result<Vec<crate::git::Worktree>, String>),
+    WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.
     Check(ThreadId, u64, bool, String),
     /// A request from `kiln mcp` over the room socket (agent_start / agent_status).
     Delegate(serde_json::Value, tokio::sync::oneshot::Sender<serde_json::Value>),
+    /// Live stdout/stderr chunk from a running `kiln` bash tool call.
+    ToolChunk { room: ThreadId, key: String, detail: String, chunk: String },
+    /// A running `kiln` bash tool call finished.
+    ToolDone { room: ThreadId, key: String },
     /// A line for the person from background work (connection checks).
     Note(String),
     /// A fresh snapshot of GitHub / Linear / Slack / MCP connections.

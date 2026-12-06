@@ -20,12 +20,8 @@ enum Purpose {
 }
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
-    // kiln's todo/reminder tools, offered to the agent as a stdio MCP server.
-    let mcp = match crate::todo::server(&spec.cwd, &spec.link) {
-        Some((exe, a, env)) => json!([{"name":"kiln","command":exe,"args":a,
-            "env":env.into_iter().map(|(k, v)| json!({"name":k,"value":v})).collect::<Vec<_>>()}]),
-        None => json!([]),
-    };
+    // kiln's todo/reminder tools and any user-enabled MCP servers, offered to the agent.
+    let mcp = super::acp_mcp_servers(crate::todo::server(&spec.cwd, &spec.link), &crate::integrations::enabled_mcp());
     let (client, program, args): (String, String, Vec<String>) = match &spec.kind {
         Kind::Agy => ("antigravity".into(), "agy".into(), vec!["acp".into()]),
         Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
@@ -112,7 +108,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
                         }
                     }
-                    Cmd::SetEffort(_) | Cmd::StopProc(_) => {}
+                    Cmd::SetEffort(_) | Cmd::StopProc(_) | Cmd::StopLane(_) => {}
                     Cmd::SetModel(m) => {
                         if let Some(s) = &session {
                             let req = send_req(&mut pending, "session/set_config_option",
