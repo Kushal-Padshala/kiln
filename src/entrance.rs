@@ -340,4 +340,36 @@ mod tests {
         assert!(mouth[0] > mouth[2] + 0.2, "{mouth:?}");
         assert!(!c.sparks.is_empty());
     }
+
+    /// Renders the lit kiln for the README logo:
+    /// `KILN_LOGO=dir cargo test --release logo -- --ignored`, then `assets/logo.py dir`.
+    /// Writes `night.rgba` / `day.rgba` (u32 w, u32 h, then RGBA bytes, alpha = coverage)
+    /// and `night.sparks` / `day.sparks` (x y r g b a per line, in pixels).
+    #[test]
+    #[ignore]
+    fn logo() {
+        let Ok(dir) = std::env::var("KILN_LOGO") else { return };
+        let s = 10.0;
+        // Headroom over the chimney for the embers in flight.
+        let top = 22.0;
+        let clock = std::env::var("KILN_LOGO_CLOCK").ok().and_then(|c| c.parse().ok()).unwrap_or(2.1);
+        let (cols, rows) = ((W * s) as u16, ((H + top) * s / 2.0) as u16);
+        for (name, night) in [("night", true), ("day", false)] {
+            let mut c = Canvas::new(cols, rows);
+            let f = Frame { t: DURATION, clock, ox: 0.0, oy: top * s, s, night, alpha: 1.0, stars: 0.0, earth: 1.0 };
+            paint(&mut c, &f);
+            let mut out = Vec::with_capacity(8 + c.w * c.h * 4);
+            out.extend((c.w as u32).to_le_bytes());
+            out.extend((c.h as u32).to_le_bytes());
+            for (p, &a) in c.px.iter().zip(&c.cover) {
+                // Pixels blend over black: undo that so edges keep their colour.
+                let k = if a > 0.0 { 1.0 / a } else { 0.0 };
+                out.extend(p.iter().map(|v| ((v * k).clamp(0.0, 1.0) * 255.0).round() as u8));
+                out.push((a.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            std::fs::write(format!("{dir}/{name}.rgba"), out).unwrap();
+            let sparks: String = c.sparks.iter().map(|p| format!("{} {} {} {} {} {}\n", p.x / 2.0, p.y / 2.0, p.color[0], p.color[1], p.color[2], p.a)).collect();
+            std::fs::write(format!("{dir}/{name}.sparks"), sparks).unwrap();
+        }
+    }
 }

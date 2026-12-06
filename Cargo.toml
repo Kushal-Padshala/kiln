@@ -2,6 +2,10 @@
 name = "kiln"
 version = "0.1.0"
 edition = "2024"
+description = "Every coding agent you're signed in to, in one terminal"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/ratnam1510/kiln"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
