@@ -1978,18 +1978,33 @@ fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
                 k += 1;
             }
             Block::Tool { .. } => {
+                // A run: tool calls, with the notices between them ("auto-allowed …").
                 let a = k;
-                while k < n && matches!(t.blocks[k], Block::Tool { .. }) {
+                let mut last_tool = k;
+                while k < n && matches!(t.blocks[k], Block::Tool { .. } | Block::Notice(_)) {
+                    if matches!(t.blocks[k], Block::Tool { .. }) {
+                        last_tool = k;
+                    }
                     k += 1;
                 }
-                let run = &t.blocks[a..k];
-                let running = run.iter().any(|b| matches!(b, Block::Tool { state: ToolState::Running, .. }));
-                if run.len() >= 3 && !running && !(t.busy && k == n) {
+                // Trailing notices stay outside the run.
+                k = last_tool + 1;
+                let tools: Vec<usize> = (a..k).filter(|&j| matches!(t.blocks[j], Block::Tool { .. })).collect();
+                // Still going: nothing but notices after it while the agent works.
+                let live = t.busy && t.blocks[k..].iter().all(|b| matches!(b, Block::Notice(_)));
+                // While live, the newest few steps (and anything running) stay in view.
+                const KEEP: usize = 3;
+                let mut end = if live { tools.get(tools.len().saturating_sub(KEEP)).copied().unwrap_or(a) } else { k };
+                if let Some(r) = (a..k).find(|&j| matches!(t.blocks[j], Block::Tool { state: ToolState::Running, .. })) {
+                    end = end.min(r);
+                }
+                let folded: Vec<usize> = tools.iter().copied().filter(|&j| j < end).collect();
+                if folded.len() >= 3 {
                     let mut counts: Vec<(String, usize)> = Vec::new();
                     let mut failed = 0;
-                    for b in run {
-                        if let Block::Tool { title, state, .. } = b {
-                            let v = tool_verb(title);
+                    for &j in &folded {
+                        if let Block::Tool { title, state, .. } = &t.blocks[j] {
+                            let v = tool_verb(title).split_whitespace().next().unwrap_or("").to_string();
                             match counts.iter_mut().find(|c| c.0 == v) {
                                 Some(c) => c.1 += 1,
                                 None => counts.push((v, 1)),
@@ -2000,8 +2015,8 @@ fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
                     counts.sort_by(|x, y| y.1.cmp(&x.1));
                     let summary = counts.iter().map(|(v, c)| if *c > 1 { format!("{v} {c}") } else { v.clone() }).collect::<Vec<_>>().join(" · ");
                     let o = open(a);
-                    plan[a] = Fold::Head { n: run.len(), summary, failed, open: o };
-                    for p in plan.iter_mut().take(k).skip(a + 1) {
+                    plan[a] = Fold::Head { n: folded.len(), summary, failed, open: o };
+                    for p in plan.iter_mut().take(end).skip(a + 1) {
                         *p = if o { Fold::Show } else { Fold::Hide };
                     }
                 }
@@ -2116,12 +2131,21 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
                 let v = tool_verb(title);
                 let running = matches!(state, ToolState::Running);
                 let vst = Style::new().fg(if running { pal.ink } else { mix(pal.ink, pal.dim, 0.45) });
-                let room = w.saturating_sub(v.width() + 2);
-                let mut out = vec![Line::from(vec![
-                    Span::styled(v.clone(), vst),
-                    Span::raw("  "),
-                    Span::styled(fit(one_line(detail, 400).trim(), room), Style::new().fg(pal.dim)),
-                ])];
+                let d = one_line(detail, 400);
+                let d = d.trim();
+                // Agents often title a shell call with the command itself: say it once.
+                let stem = v.trim_end_matches('…').trim();
+                let same = !d.is_empty() && (d.eq_ignore_ascii_case(stem) || (stem.len() > 6 && d.to_lowercase().contains(&stem.to_lowercase())));
+                let mut out = if same {
+                    vec![Line::from(Span::styled(fit(d, w), vst))]
+                } else {
+                    let room = w.saturating_sub(v.width() + 2);
+                    vec![Line::from(vec![
+                        Span::styled(v.clone(), vst),
+                        Span::raw("  "),
+                        Span::styled(fit(d, room), Style::new().fg(pal.dim)),
+                    ])]
+                };
                 let keep = match state {
                     ToolState::Failed => 8,
                     ToolState::Ok if title == "run" || title == "bash" => 2,
@@ -3646,6 +3670,34 @@ fn tail(s: &str, w: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_runs_fold_across_notices_and_while_live() {
+        use crate::app::{Block, Thread, ToolState};
+        let tool = |s| Block::Tool { id: String::new(), title: "rg -n x src/".into(), detail: String::new(), state: s, output: String::new() };
+        let mut blocks = vec![Block::User("go".into())];
+        for _ in 0..8 {
+            blocks.push(tool(ToolState::Ok));
+            blocks.push(Block::Notice("auto-allowed · agent wants to rg".into()));
+        }
+        // Finished: all eight fold into the first, notices included.
+        let mut t = Thread::for_test(blocks.clone());
+        let plan = fold_plan(&t);
+        assert!(matches!(plan[1], Fold::Head { n: 8, .. }));
+        assert!(plan[2..16].iter().all(|f| matches!(f, Fold::Hide)));
+        assert!(matches!(plan[16], Fold::Show), "a trailing notice stays outside");
+        // Still working with one running: the newest steps stay in view.
+        blocks.push(tool(ToolState::Running));
+        t = Thread::for_test(blocks);
+        t.busy = true;
+        let plan = fold_plan(&t);
+        assert!(matches!(plan[1], Fold::Head { n: 6, .. }), "{:?}", plan[1].sig());
+        assert!(matches!(plan[17], Fold::Show));
+        assert!(matches!(plan[13], Fold::Show));
+        // Opening it shows every step.
+        t.open.insert(1);
+        assert!(fold_plan(&t)[2..13].iter().all(|f| matches!(f, Fold::Show)));
+    }
+
     use super::*;
 
     #[test]

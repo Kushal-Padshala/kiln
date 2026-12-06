@@ -439,6 +439,17 @@ impl Thread {
         self.dirty_from = self.dirty_from.min(n);
     }
 
+    /// A bare loaded thread for tests.
+    #[cfg(test)]
+    pub fn for_test(blocks: Vec<Block>) -> Thread {
+        let meta = ThreadMeta {
+            id: 1, title: "t".into(), kind: Kind::Claude, model: None, cwd: PathBuf::from("/tmp"), branch: None, session: None,
+            bili: false, effort: None, spend: 0.0, prior: 0.0, tokens: 0, parent: None, lane: None, done: None, stopped: false,
+            delegate: true, auto: false, orchestrate: false, python: false, native: false, drive: None, standing: None, helper: false,
+        };
+        Thread::new(meta, blocks, true)
+    }
+
     /// Block `i` now folds as `sig`: re-render it if that changed (not a content change: nothing to save).
     pub fn refold(&mut self, i: usize, sig: u64) {
         if self.fold_sig.len() < self.blocks.len() {
