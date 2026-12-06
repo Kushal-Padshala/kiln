@@ -779,6 +779,9 @@ pub struct OpenDoc {
     pub at_page: Option<usize>,
     /// Laid-out lines for (width, pages laid out): the lines and where each page starts.
     pub cache: Option<(u16, usize, Vec<Line<'static>>, Vec<usize>)>,
+    /// A PDF, and PDFium isn't installed: the panel asks before fetching it.
+    pub needs_engine: bool,
+    pub installing: bool,
 }
 
 pub struct Comparison {
@@ -2189,7 +2192,7 @@ impl App {
         let serial = self.docs.serial;
         self.docs.live.store(serial, std::sync::atomic::Ordering::Relaxed);
         let rel = path.strip_prefix(&self.docs.root).map(|r| r.display().to_string()).unwrap_or_else(|_| path.display().to_string());
-        self.docs.open = Some(OpenDoc { path: path.clone(), rel, title: String::new(), total: None, pages: Vec::new(), err: None, scroll: 0, at_page: page.map(|p| p.saturating_sub(1)), cache: None });
+        self.docs.open = Some(OpenDoc { path: path.clone(), rel, title: String::new(), total: None, pages: Vec::new(), err: None, scroll: 0, at_page: page.map(|p| p.saturating_sub(1)), cache: None, needs_engine: false, installing: false });
         let out = self.out.clone();
         let live = self.docs.live.clone();
         // A newer document stops this one's loader at its next page.
@@ -2201,6 +2204,16 @@ impl App {
             return false;
         }
         let page = self.body_h.saturating_sub(3).max(1) as isize;
+        if let Some(o) = self.docs.open.as_mut().filter(|o| o.needs_engine && k.code == KeyCode::Enter) {
+            // The person said yes: fetch PDFium once, then the document opens.
+            if !o.installing {
+                o.installing = true;
+                o.err = None;
+                let (out, serial) = (self.out.clone(), self.docs.serial);
+                crate::doc::install_engine(move |l| out.send(Msg::Doc(serial, l)).is_ok());
+            }
+            return true;
+        }
         if let Some(o) = &mut self.docs.open {
             let now = o.cache.as_ref().map_or(0, |c| c.3.iter().rposition(|&s| s <= o.scroll).unwrap_or(0));
             match k.code {
@@ -3627,7 +3640,16 @@ impl App {
                                     o.pages.push(md);
                                 }
                             }
-                            crate::doc::Load::Failed(e) => o.err = Some(e),
+                            crate::doc::Load::Failed(e) => {
+                                o.installing = false;
+                                o.err = Some(e);
+                            }
+                            crate::doc::Load::NeedsEngine => o.needs_engine = true,
+                            crate::doc::Load::EngineReady => {
+                                let (path, page) = (o.path.clone(), o.at_page.map(|p| p + 1));
+                                self.open_doc(path, page);
+                                self.say("PDFium is installed; PDFs read from now on");
+                            }
                         }
                     }
                 }

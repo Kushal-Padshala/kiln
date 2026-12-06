@@ -3188,7 +3188,7 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             Some(t) if t > 1 => format!("p {page_now}/{t}"),
             _ => String::new(),
         };
-        if o.err.is_none() && o.total.is_none_or(|t| o.pages.len() < t) {
+        if o.err.is_none() && !o.needs_engine && o.total.is_none_or(|t| o.pages.len() < t) {
             right = if o.total.is_some() { format!("{right} · reading {}/{}", o.pages.len(), o.total.unwrap_or(0)) } else { "opening…".to_string() };
         }
         let title = if o.title.is_empty() { o.rel.clone() } else { o.title.clone() };
@@ -3196,6 +3196,30 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(r.x + 3, r.y, fit(&title, w.saturating_sub(rw + 5)), hs.fg(pal.ink).add_modifier(Modifier::BOLD));
         if rw < w {
             buf.set_string(r.right() - rw as u16, r.y, &right, hs);
+        }
+        if o.needs_engine {
+            let lines: Vec<(String, Style)> = vec![
+                ("Reading PDFs needs PDFium".to_string(), Style::new().fg(pal.ink).bg(pal.ground).add_modifier(Modifier::BOLD)),
+                (String::new(), dim),
+                ("Google's PDF engine, the one inside Chrome.".to_string(), dim),
+                ("kiln fetches one pinned build (about 4 MB) from".to_string(), dim),
+                ("github.com/bblanchon/pdfium-binaries, checks its".to_string(), dim),
+                ("SHA-256 and keeps it in kiln's data folder.".to_string(), dim),
+                (String::new(), dim),
+                (if o.installing { "downloading…".to_string() } else { "enter  download it now      esc  not now".to_string() }, Style::new().fg(pal.beacon).bg(pal.ground)),
+            ];
+            for (k, (l, st)) in lines.iter().enumerate() {
+                if (k as u16) + 1 < body.height {
+                    buf.set_string(body.x + 3, body.y + 1 + k as u16, fit(l, w.saturating_sub(4)), *st);
+                }
+            }
+            if let Some(e) = &o.err {
+                buf.set_string(body.x + 3, body.y + 10, fit(e, w.saturating_sub(4)), Style::new().fg(pal.ember).bg(pal.ground));
+            }
+            if !o.installing {
+                app.hits.push((Rect::new(body.x + 3, body.y + 8, 22, 1), Hit::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))));
+            }
+            return;
         }
         if let Some(e) = &o.err {
             buf.set_string(body.x + 2, body.y + 1, fit(e, w.saturating_sub(4)), Style::new().fg(pal.ember).bg(pal.ground));

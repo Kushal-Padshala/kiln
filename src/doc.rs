@@ -33,7 +33,7 @@ impl Kind {
             Kind::Text => "text",
         }
     }
-    /// Read through mupdf (paged), rather than as a text file.
+    /// Read in pages (PDFium or a format reader), rather than as a text file.
     fn paged(self) -> bool {
         matches!(self, Kind::Pdf | Kind::Book | Kind::Office)
     }
@@ -43,8 +43,8 @@ pub fn kind_of(p: &Path) -> Option<Kind> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "pdf" => Kind::Pdf,
-        "epub" | "mobi" | "fb2" | "xps" | "oxps" | "cbz" | "html" | "htm" | "xhtml" => Kind::Book,
-        "docx" | "pptx" | "xlsx" => Kind::Office,
+        "epub" | "html" | "htm" | "xhtml" => Kind::Book,
+        "docx" | "pptx" | "xlsx" | "xlsm" | "xls" | "ods" => Kind::Office,
         "md" | "markdown" | "mdx" => Kind::Markdown,
         "txt" | "rst" | "org" | "tex" | "adoc" => Kind::Text,
         _ => return None,
@@ -125,48 +125,90 @@ pub enum Load {
     Meta { title: String, pages: usize },
     Page(usize, String),
     Failed(String),
+    /// A PDF, and PDFium isn't installed: the person decides whether to fetch it.
+    NeedsEngine,
+    /// PDFium arrived; open the document again.
+    EngineReady,
 }
 
 fn stem(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A document opened for reading, page by page.
+pub enum Opened {
+    Pdf(crate::docpdf::Pdf),
+    Pages(crate::docfmt::Pages),
+}
+
+impl Opened {
+    pub fn len(&self) -> usize {
+        match self {
+            Opened::Pdf(p) => p.pages,
+            Opened::Pages(p) => p.pages.len(),
+        }
+    }
+    pub fn page(&self, i: usize) -> String {
+        match self {
+            Opened::Pdf(p) => p.page(i),
+            Opened::Pages(p) => p.pages.get(i).cloned().unwrap_or_default(),
+        }
+    }
+    fn title(&self) -> Option<String> {
+        match self {
+            Opened::Pdf(p) => p.title.clone(),
+            Opened::Pages(p) => p.title.clone(),
+        }
+    }
+}
+
+/// Open any document kiln reads. A PDF without PDFium installed: `Err(pdfium::MISSING)`.
+pub fn open(path: &Path) -> Result<(String, Opened), String> {
+    let kind = kind_of(path).ok_or_else(|| format!("{} isn't a document kiln reads (pdf, epub, docx, pptx, xlsx, html, md, txt…); read it as a file instead", path.display()))?;
+    let opened = match kind {
+        Kind::Pdf => Opened::Pdf(crate::docpdf::Pdf::open(path)?),
+        Kind::Book | Kind::Office => Opened::Pages(crate::docfmt::open(path)?),
+        Kind::Markdown | Kind::Text => {
+            let b = std::fs::read(path).map_err(|e| format!("can't read {} ({e})", path.display()))?;
+            let text = String::from_utf8_lossy(&b).into_owned();
+            let body = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) { plain_md(&text) } else { text };
+            Opened::Pages(crate::docfmt::Pages { title: None, pages: vec![body] })
+        }
+    };
+    let title = opened.title().unwrap_or_else(|| stem(path));
+    Ok((title, opened))
+}
+
 /// Reads `path` in the background, page by page; `send` returns false to stop.
 pub fn load(path: PathBuf, send: impl Fn(Load) -> bool + Send + 'static) {
-    std::thread::spawn(move || {
-        let Some(kind) = kind_of(&path) else {
-            send(Load::Failed(format!("{} isn't a document kiln reads", path.display())));
-            return;
-        };
-        if !kind.paged() {
-            match std::fs::read(&path) {
-                Ok(b) => {
-                    let text = String::from_utf8_lossy(&b).into_owned();
-                    let body = if kind == Kind::Text && path.extension().is_some_and(|e| e == "txt") { plain_md(&text) } else { text };
-                    if send(Load::Meta { title: stem(&path), pages: 1 }) {
-                        send(Load::Page(0, body));
-                    }
-                }
-                Err(e) => {
-                    send(Load::Failed(format!("can't read {} ({e})", path.display())));
-                }
+    std::thread::spawn(move || match open(&path) {
+        Ok((title, doc)) => {
+            if !send(Load::Meta { title, pages: doc.len() }) {
+                return;
             }
-            return;
-        }
-        match crate::docpdf::Pdf::open(&path) {
-            Ok(pdf) => {
-                if !send(Load::Meta { title: pdf.title.clone().unwrap_or_else(|| stem(&path)), pages: pdf.pages }) {
+            for i in 0..doc.len() {
+                if !send(Load::Page(i, doc.page(i))) {
                     return;
                 }
-                for i in 0..pdf.pages {
-                    if !send(Load::Page(i, pdf.page(i))) {
-                        return;
-                    }
-                }
             }
-            Err(e) => {
-                send(Load::Failed(e));
-            }
+        }
+        Err(e) if e == crate::pdfium::MISSING => {
+            send(Load::NeedsEngine);
+        }
+        Err(e) => {
+            send(Load::Failed(e));
+        }
+    });
+}
+
+/// Fetch PDFium in the background, then say so.
+pub fn install_engine(send: impl Fn(Load) -> bool + Send + 'static) {
+    std::thread::spawn(move || match crate::pdfium::install() {
+        Ok(()) => {
+            send(Load::EngineReady);
+        }
+        Err(e) => {
+            send(Load::Failed(e));
         }
     });
 }
@@ -218,25 +260,31 @@ pub fn read_for_agent(path: &Path, pages: Option<&str>) -> Result<String, String
             text
         });
     }
-    let pdf = crate::docpdf::Pdf::open(path)?;
-    let total = pdf.pages;
+    let (title, doc) = open(path).map_err(|e| {
+        if e == crate::pdfium::MISSING {
+            format!("{e} It isn't installed yet. Ask the user whether to download it; if they agree, call doc_read again with setup: true.")
+        } else {
+            e
+        }
+    })?;
+    let total = doc.len();
     let (a, b) = match pages {
         Some(p) => parse_pages(p, total).ok_or_else(|| format!("pages {p:?} don't fit a {total}-page document; use e.g. \"3\" or \"2-6\""))?,
         None => (1, total),
     };
-    let title = pdf.title.clone().unwrap_or_else(|| stem(path));
+    let unit = if matches!(kind, Kind::Pdf) { "page" } else { "part" };
     let mut out = String::new();
     let mut last = a.saturating_sub(1);
     for n in a..=b {
-        let md = pdf.page(n - 1);
+        let md = doc.page(n - 1);
         if !out.is_empty() && out.len() + md.len() > BUDGET {
             break;
         }
-        out.push_str(&format!("\n\n--- page {n} ---\n\n"));
+        out.push_str(&format!("\n\n--- {unit} {n} ---\n\n"));
         out.push_str(&md);
         last = n;
     }
-    let mut head = format!("{title} · {} · {total} page{} · pages {a}–{last}", kind.name(), if total == 1 { "" } else { "s" });
+    let mut head = format!("{title} · {} · {total} {unit}{} · {unit}s {a}–{last}", kind.name(), if total == 1 { "" } else { "s" });
     if last < b {
         head.push_str(&format!(" (stopped at the size limit; call doc_read with pages \"{}-{b}\" for the rest)", last + 1));
     }
@@ -263,7 +311,8 @@ pub fn schemas() -> Value {
         {"name":"doc_read","description":"Read a document as Markdown: PDFs (papers, specs, books), epub, docx, pptx, xlsx, html, md, txt. Headings, lists, tables and code come through; figures show as markers. Long documents come back in parts: pass `pages` for the rest. Leave out `path` to read the document the user has open in kiln's Docs panel right now (when they say 'this paper', 'this doc').",
          "inputSchema":{"type":"object","properties":{
             "path":{"type":"string","description":"File path, relative to the project or absolute."},
-            "pages":{"type":"string","description":"Optional 1-based pages, e.g. \"3\", \"2-6\", \"10-\"."}}}},
+            "pages":{"type":"string","description":"Optional 1-based pages, e.g. \"3\", \"2-6\", \"10-\"."},
+            "setup":{"type":"boolean","description":"Download PDFium (the PDF engine, one time, about 4 MB) first. Only after the user agreed to it."}}}},
     ])
 }
 
@@ -305,6 +354,9 @@ pub fn call(root: &Path, name: &str, a: &Value, viewing: impl FnOnce() -> Result
                     PathBuf::from(open.trim())
                 }
             };
+            if a.get("setup").and_then(|v| v.as_bool()).unwrap_or(false) {
+                crate::pdfium::install()?;
+            }
             read_for_agent(&path, a.get("pages").and_then(|v| v.as_str()))
         }
         _ => Err(format!("unknown tool {name}")),

@@ -8,6 +8,8 @@ mod app;
 mod connect;
 mod doc;
 mod docpdf;
+mod docfmt;
+mod pdfium;
 mod drive;
 mod integrations;
 mod entrance;

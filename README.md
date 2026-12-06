@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-c2410f" alt="AGPL-3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-c2410f" alt="MIT"></a>
   <img src="https://img.shields.io/badge/rust-2024-b06a4c" alt="Rust 2024">
 </p>
 
@@ -56,4 +56,4 @@ Everything is clickable too. Right-click a room to fork, archive or delete it.
 
 The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, full access, Python mode, orchestrator mode, standing agents, loops, compare, commands, and how the renderer stays smooth.
 
-<sub>Licensed under the [AGPL-3.0](LICENSE). Document reading uses [MuPDF](https://mupdf.com) (AGPL) and page-layout code adapted from [leaf](https://github.com/DeepanshuMishraa/leaf) (MIT, © Deepanshu Mishra).</sub>
+<sub>[MIT](LICENSE). PDFs are read with [PDFium](https://pdfium.googlesource.com/pdfium/) (BSD/Apache, fetched once on first use) and page-layout code adapted from [leaf](https://github.com/DeepanshuMishraa/leaf) (MIT, © Deepanshu Mishra).</sub>

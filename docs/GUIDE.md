@@ -243,9 +243,16 @@ needed:
 - `doc_open`: show a document in the panel at a page ("open the attention
   paper at section 3")
 
-PDF, epub and office files are read with [MuPDF](https://mupdf.com). The page
-layout analysis (body and heading sizes, running headers, lists, tables, code)
-is adapted from [leaf](https://github.com/DeepanshuMishraa/leaf) (MIT).
+PDFs are read with [PDFium](https://pdfium.googlesource.com/pdfium/), Google's
+PDF engine. kiln doesn't ship it: the first PDF you open asks before fetching
+one pinned build (about 4 MB) from
+[pdfium-binaries](https://github.com/bblanchon/pdfium-binaries), checks its
+SHA-256 and keeps it in kiln's data folder. An agent asks you the same way
+before it calls `doc_read` with `setup: true`. `KILN_PDFIUM=/path/to/libpdfium`
+uses one you already have. The page layout analysis (body and heading sizes,
+running headers, lists, tables, code) is adapted from
+[leaf](https://github.com/DeepanshuMishraa/leaf) (MIT). EPUB, Word, PowerPoint,
+spreadsheets and HTML are read in pure Rust.
 
 ## kiln is the harness
 

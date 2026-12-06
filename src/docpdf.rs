@@ -1,16 +1,41 @@
-//! PDF and EPUB pages as Markdown: text blocks become paragraphs, headings,
-//! lists, tables and code; images and drawings become figure markers.
+//! PDF pages as Markdown: text becomes paragraphs, headings, lists, tables and
+//! code; images and drawings become figure markers.
 //!
 //! The layout analysis here is taken from leaf (https://github.com/DeepanshuMishraa/leaf,
-//! src/pdf.rs), MIT License, Copyright (c) 2026 Deepanshu Mishra. kiln keeps the text
-//! side and shows figures as markers instead of pixels.
+//! src/pdf.rs), MIT License, Copyright (c) 2026 Deepanshu Mishra. leaf reads pages with
+//! MuPDF; kiln reads them with PDFium (see `read_page`), keeps the text side, and shows
+//! figures as markers instead of pixels.
+//!
+//! leaf's license, for the parts taken from it:
+//!
+//! > MIT License
+//! >
+//! > Copyright (c) 2026 Deepanshu Mishra
+//! >
+//! > Permission is hereby granted, free of charge, to any person obtaining a copy
+//! > of this software and associated documentation files (the "Software"), to deal
+//! > in the Software without restriction, including without limitation the rights
+//! > to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//! > copies of the Software, and to permit persons to whom the Software is
+//! > furnished to do so, subject to the following conditions:
+//! >
+//! > The above copyright notice and this permission notice shall be included in all
+//! > copies or substantial portions of the Software.
+//! >
+//! > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//! > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//! > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! > AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//! > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//! > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//! > SOFTWARE.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use mupdf::{Document, MetadataName, TextPageFlags, text_page::TextBlockType};
+use pdfium_render::prelude::*;
 use regex::Regex;
 
 /// comes as separate lines with the same `top`.
@@ -60,20 +85,6 @@ pub struct Layout {
 
 /// Images smaller than this (in PDF points) are icons, bullets or rules, not content.
 const MIN_IMAGE_SIZE: f32 = 40.0;
-/// Embedded images are scaled down to this width; terminals never show more.
-const MAX_IMAGE_PIXELS_WIDE: u32 = 800;
-/// Widest an image is drawn, in pixels: a full text column on a large high-density screen.
-const MAX_RENDER_PIXELS_WIDE: u32 = 3000;
-/// Share (in percent) of mupdf's cache kept after reading a page: enough for
-/// the fonts the next page likely shares, not the whole book's.
-const PAGE_CACHE_SHARE: u32 = 50;
-/// Pages read before a PDF opened from a file is opened afresh. mupdf keeps
-/// every object it has parsed until the document closes, so a search through
-/// a whole book would otherwise hold all of them; opening a huge book takes
-/// a fifth of a second, so this is rare.
-const REOPEN_AFTER: usize = 512;
-/// Markdown of this many pages is kept; the ones furthest from the reader go first.
-const CACHED_PAGES: usize = 64;
 /// Pages read to learn the layout, spread evenly through the document.
 const SAMPLE_PAGES: usize = 24;
 /// Shapes in a vector drawing; thinner paths are rules, underlines and borders.
@@ -384,7 +395,7 @@ fn wraps(prev: &Line, next: &Line, spacing: Spacing) -> bool {
     delta > 0.0 && delta <= pitch_at(spacing, next.size) * if continues { 1.6 } else { 1.15 }
 }
 
-/// mupdf can put a heading and its body in one block; split where the font size changes.
+/// A block can hold a heading and its body; split where the font size changes.
 fn split_by_size(lines: Vec<Line>) -> Vec<Vec<Line>> {
     let mut groups: Vec<Vec<Line>> = Vec::new();
     for line in lines {
@@ -396,7 +407,7 @@ fn split_by_size(lines: Vec<Line>) -> Vec<Vec<Line>> {
     groups
 }
 
-/// mupdf can put two paragraphs in one block; split where the gap between lines is wider than a line.
+/// A block can hold two paragraphs; split where the gap between lines is wider than a line.
 fn split_by_gap(lines: Vec<Line>, spacing: Spacing) -> Vec<Vec<Line>> {
     let mut groups: Vec<Vec<Line>> = Vec::new();
     for line in lines {
@@ -1053,114 +1064,170 @@ fn sample_pages(total: usize, count: usize) -> Vec<usize> {
     (0..count).map(|i| i * total / count).collect()
 }
 
-/// Reads one page into blocks; images and drawings become figure markers.
-fn read_page(document: &Document, i: usize) -> Result<Vec<Block>, mupdf::Error> {
-    let page = document.load_page(i as i32)?;
-    let bounds = page.bounds()?;
-    let (width, height) = ((bounds.x1 - bounds.x0).max(1.0), (bounds.y1 - bounds.y0).max(1.0));
-    let text_page = page.to_text_page(TextPageFlags::PRESERVE_IMAGES)?;
-    enum Raw {
-        Text(Vec<Line>),
-        Image(f32, f32),
-    }
-    let mut raw: Vec<(f32, Raw)> = Vec::new();
-    for block in text_page.blocks() {
-        let b = block.bounds();
-        match block.r#type() {
-            TextBlockType::Text => {
-                let mut lines = Vec::new();
-                for line in block.lines() {
-                    let mut text = String::new();
-                    let (mut mono, mut all) = (0usize, 0usize);
-                    let mut style: Option<(f32, String, bool, bool)> = None;
-                    for c in line.chars() {
-                        let Some(ch) = c.char() else { continue };
-                        text.push(ch);
-                        if ch.is_whitespace() {
-                            continue;
-                        }
-                        all += 1;
-                        if let Some(font) = c.font() {
-                            if font.is_monospaced() || MONO_FONT_NAME.is_match(font.name()) {
-                                mono += 1;
-                            }
-                            if style.is_none() {
-                                style = Some((c.size(), font.name().to_owned(), font.is_bold(), font.is_italic()));
-                            }
-                        }
-                    }
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let (size, name, bold, italic) = style.unwrap_or((0.0, String::new(), false, false));
-                    let lb = line.bounds();
-                    lines.push(Line {
-                        text,
-                        size: round_half(size),
-                        bold: bold || BOLD_FONT_NAME.is_match(&name),
-                        italic: italic || ITALIC_FONT_NAME.is_match(&name),
-                        top: lb.y0 - bounds.y0,
-                        left: (lb.x0 - bounds.x0) / width,
-                        right: (lb.x1 - bounds.x0) / width,
-                        mono: all > 0 && mono as f32 >= all as f32 * MONO_SHARE,
-                    });
-                }
-                if let Some(first) = lines.first() {
-                    raw.push((first.top, Raw::Text(lines)));
-                }
-            }
-            TextBlockType::Image => raw.push((b.y0 - bounds.y0, Raw::Image(b.x1 - b.x0, b.y1 - b.y0))),
-            _ => {}
+/// A run of characters on one line in one style, as PDFium hands them over.
+struct Run {
+    text: String,
+    size: f32,
+    font: String,
+    bold: bool,
+    italic: bool,
+    mono: usize,
+    all: usize,
+    top: f32,
+    left: f32,
+    right: f32,
+    baseline: f32,
+    bottom: f32,
+}
+
+impl Run {
+    fn line(self, width: f32) -> Line {
+        Line {
+            size: round_half(self.size),
+            bold: self.bold || BOLD_FONT_NAME.is_match(&self.font),
+            italic: self.italic || ITALIC_FONT_NAME.is_match(&self.font),
+            top: self.top,
+            left: self.left / width,
+            right: self.right / width,
+            mono: self.all > 0 && self.mono as f32 >= self.all as f32 * MONO_SHARE,
+            text: self.text,
         }
     }
-    // Labels inside a vector drawing go with the drawing, not the text.
-    let paths: Vec<Region> = page
-        .drawings()?
-        .iter()
-        .map(|d| Region { x0: d.rect.x0 - bounds.x0, y0: d.rect.y0 - bounds.y0, x1: d.rect.x1 - bounds.x0, y1: d.rect.y1 - bounds.y0 })
-        .collect();
-    let all_lines: Vec<Line> = raw
-        .iter()
-        .flat_map(|(_, r)| match r {
-            Raw::Text(lines) => lines.clone(),
-            Raw::Image(..) => Vec::new(),
-        })
-        .collect();
+}
+
+/// Image and vector-path boxes on a page (top-down points), looking inside forms.
+fn shapes(objects: PdfPageObjectsIterator, height: f32, images: &mut Vec<Region>, paths: &mut Vec<Region>, depth: usize) {
+    for object in objects {
+        let kind = object.object_type();
+        if kind == PdfPageObjectType::XObjectForm {
+            if let Some(form) = object.as_x_object_form_object() {
+                if depth < 4 {
+                    shapes(form.iter(), height, images, paths, depth + 1);
+                }
+            }
+            continue;
+        }
+        if kind != PdfPageObjectType::Image && kind != PdfPageObjectType::Path {
+            continue;
+        }
+        let Ok(q) = object.bounds() else { continue };
+        let r = q.to_rect();
+        let region = Region { x0: r.left().value, y0: height - r.top().value, x1: r.right().value, y1: height - r.bottom().value };
+        if kind == PdfPageObjectType::Image { images.push(region) } else { paths.push(region) }
+    }
+}
+
+/// Reads one page into blocks, the way leaf's MuPDF reader does: each visual line is a
+/// block, its runs split where a wide gap sets cells apart; images and drawings become
+/// figure markers. Characters come in content order, so columns stay whole.
+fn read_page(document: &PdfDocument, i: usize) -> Result<Vec<Block>, PdfiumError> {
+    let page = document.pages().get(i as PdfPageIndex)?;
+    let (width, height) = (page.width().value.max(1.0), page.height().value.max(1.0));
+    let text = page.text()?;
+    let mut rows: Vec<(f32, Vec<Run>)> = Vec::new();
+    let mut row: Vec<Run> = Vec::new();
+    let mut pending_space = false;
+    let flush_row = |row: &mut Vec<Run>, rows: &mut Vec<(f32, Vec<Run>)>| {
+        row.retain(|r| !r.text.trim().is_empty());
+        if let Some(first) = row.first() {
+            rows.push((first.top, std::mem::take(row)));
+        }
+        row.clear();
+    };
+    for ch in text.chars().iter() {
+        let Some(c) = ch.unicode_char() else { continue };
+        // PDFium's own line breaks split inline maths from its line; where a line
+        // really ends is decided below, from where the next character sits.
+        if c == '\n' || c == '\r' {
+            pending_space = true;
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        // PDFium marks a hyphen that breaks a word at the line end with U+0002.
+        let c = if c == '\u{2}' { '-' } else { c };
+        // Rotated text (an arXiv stamp down the margin, axis labels) isn't body text.
+        if ch.angle_radians().is_ok_and(|a| a.abs() > 0.1 && (a - std::f32::consts::TAU).abs() > 0.1) {
+            continue;
+        }
+        let Ok(b) = ch.loose_bounds() else { continue };
+        let size = ch.scaled_font_size().value.max(1.0);
+        let (left, right, top, bottom) = (b.left().value, b.right().value, height - b.top().value, height - b.bottom().value);
+        let baseline = ch.origin_y().map(|y| height - y.value).unwrap_or(height - b.bottom().value);
+        let font = ch.font_name();
+        let bold = ch.font_weight().is_some_and(|w| matches!(w, PdfFontWeight::Weight600 | PdfFontWeight::Weight700Bold | PdfFontWeight::Weight800 | PdfFontWeight::Weight900)) || ch.font_is_bold_reenforced();
+        let italic = ch.font_is_italic();
+        let mono = ch.font_is_fixed_pitch() || MONO_FONT_NAME.is_match(&font);
+        // A new line: the baseline moved by more than a superscript does, or the text ran back left.
+        if let Some(last) = row.last() {
+            // Inline maths (a root, a fraction, sub- and superscripts) sits off the
+            // baseline but overlaps the line's height; the next line doesn't.
+            let overlap = bottom.min(last.bottom) - top.max(last.top);
+            let moved = (baseline - last.baseline).abs() > last.size.max(size) * 0.6 && overlap < (bottom - top).min(last.bottom - last.top) * 0.3;
+            let back = left < last.right - last.size.max(size) * 2.0;
+            if moved || back {
+                flush_row(&mut row, &mut rows);
+                pending_space = false;
+            }
+        }
+        // Cells and columns are set apart by a wide gap; otherwise the line goes on.
+        let gap = row.last().map(|r| left - r.right).unwrap_or(f32::MAX);
+        match row.last_mut() {
+            Some(r) if gap <= r.size.max(size) * 1.2 => {
+                if pending_space || gap > size * 0.15 {
+                    r.text.push(' ');
+                }
+                r.text.push(c);
+                r.right = r.right.max(right);
+                r.top = r.top.min(top);
+                r.bottom = r.bottom.max(bottom);
+                r.all += 1;
+                r.mono += mono as usize;
+            }
+            _ => row.push(Run { text: c.to_string(), size, font, bold, italic, mono: mono as usize, all: 1, top, left, right, baseline, bottom }),
+        }
+        pending_space = false;
+    }
+    flush_row(&mut row, &mut rows);
+
+    let (mut images, mut paths) = (Vec::new(), Vec::new());
+    shapes(page.objects().iter(), height, &mut images, &mut paths, 0);
+    let all_lines: Vec<Line> = rows.iter().flat_map(|(_, runs)| runs.iter().map(|r| Line { text: r.text.clone(), size: r.size, bold: false, italic: false, top: r.top, left: r.left / width, right: r.right / width, mono: false })).collect();
     let regions = figure_regions(&paths, &all_lines, width, height);
     let in_figure = |line: &Line| regions.iter().any(|r| r.holds_middle_of(Region::of_line(line, width)));
     let mut placed: Vec<(f32, Block)> = Vec::new();
-    let mut image_index = 0;
-    for (top, block) in raw {
-        match block {
-            Raw::Text(lines) => {
-                let lines: Vec<Line> = lines.into_iter().filter(|l| !in_figure(l)).collect();
-                if let Some(first) = lines.first() {
-                    placed.push((first.top, Block::Text(lines)));
-                }
-            }
-            Raw::Image(w, h) => {
-                image_index += 1;
-                if w >= MIN_IMAGE_SIZE && h >= MIN_IMAGE_SIZE {
-                    placed.push((top, Block::Image(format!("p{}-{image_index}", i + 1))));
-                }
-            }
+    for (top, runs) in rows {
+        let lines: Vec<Line> = runs.into_iter().map(|r| r.line(width)).filter(|l| !in_figure(l)).collect();
+        if !lines.is_empty() {
+            placed.push((top, Block::Text(lines)));
         }
     }
-    for (n, region) in regions.into_iter().enumerate() {
-        let at = placed.iter().position(|(top, _)| *top >= region.y0).unwrap_or(placed.len());
-        placed.insert(at, (region.y0, Block::Image(format!("p{}-drawing-{}", i + 1, n + 1))));
+    let mut figures: Vec<(f32, String)> = Vec::new();
+    for (n, r) in images.iter().enumerate() {
+        if r.width() >= MIN_IMAGE_SIZE && r.height() >= MIN_IMAGE_SIZE && !regions.iter().any(|g| g.overlaps(*r)) {
+            figures.push((r.y0, format!("p{}-{}", i + 1, n + 1)));
+        }
+    }
+    for (n, region) in regions.iter().enumerate() {
+        figures.push((region.y0, format!("p{}-drawing-{}", i + 1, n + 1)));
+    }
+    for (top, id) in figures {
+        let at = placed.iter().position(|(t, _)| *t >= top).unwrap_or(placed.len());
+        placed.insert(at, (top, Block::Image(id)));
     }
     Ok(placed.into_iter().map(|(_, b)| b).collect())
 }
 
 /// One malformed page must not lose the whole document: note it and keep going.
-fn safe_read_page(document: &Document, i: usize) -> Vec<Block> {
+fn safe_read_page(document: &PdfDocument, i: usize) -> Vec<Block> {
     read_page(document, i).unwrap_or_else(|e| vec![Block::Note(format!("Page {} could not be read ({e}).", i + 1))])
 }
 
-/// An open PDF or EPUB: its typography is learned up front, pages are read on demand.
+/// An open PDF: its typography is learned up front, pages are read on demand.
 pub struct Pdf {
-    document: Document,
+    document: PdfDocument<'static>,
     layout: Layout,
     pub title: Option<String>,
     pub pages: usize,
@@ -1169,12 +1236,12 @@ pub struct Pdf {
 impl Pdf {
     pub fn open(path: &Path) -> Result<Pdf, String> {
         std::fs::File::open(path).map_err(|e| format!("can't read {} ({e})", path.display()))?;
-        mupdf::Context::get().disable_icc();
-        let document = Document::open(path).map_err(|e| format!("can't open {} ({e}); it may be encrypted or damaged", path.display()))?;
-        let pages = document.page_count().map_err(|e| e.to_string())?.max(0) as usize;
+        let engine = crate::pdfium::engine()?;
+        let document = engine.load_pdf_from_file(path, None).map_err(|e| format!("can't open {} ({e}); it may be encrypted or damaged", path.display()))?;
+        let pages = document.pages().len().max(0) as usize;
         let sample: Vec<Vec<Block>> = sample_pages(pages, SAMPLE_PAGES).into_iter().map(|i| safe_read_page(&document, i)).collect();
         let layout = analyze(&sample);
-        let title = document.metadata(MetadataName::Title).ok().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        let title = document.metadata().get(PdfDocumentMetadataTagType::Title).map(|t| t.value().trim().to_owned()).filter(|t| !t.is_empty());
         let mut pdf = Pdf { document, layout, title, pages };
         // kiln: no title in the metadata (most papers): the biggest heading on the first page.
         if pdf.title.is_none() && pages > 0 {
@@ -1185,8 +1252,14 @@ impl Pdf {
 
     /// Page `i` (0-based) as Markdown.
     pub fn page(&self, i: usize) -> String {
-        render(&[safe_read_page(&self.document, i)], &self.layout)
+        uncenter(&render(&[safe_read_page(&self.document, i)], &self.layout))
     }
+}
+
+/// leaf wraps centered text in `<div align="center">` for its own viewer; kiln's
+/// Markdown (and an agent) reads it plain.
+fn uncenter(md: &str) -> String {
+    md.replace("<div align=\"center\">\n", "").replace("\n</div>", "")
 }
 
 /// The top-level heading of a page's Markdown: fewest #s, first on ties.
