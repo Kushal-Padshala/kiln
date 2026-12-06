@@ -1529,6 +1529,122 @@ impl App {
 
     /// `/agent every 30m <job>`: a new room on the focused agent that wakes on schedule.
     /// `/agent run|pause|resume|stop` act on the focused standing room.
+    /// /connect: GitHub (through gh), Linear and Slack keys (keychain), and the
+    /// person's own MCP servers. Checks run in the background.
+    fn connect_cmd(&mut self, args: &[&str]) {
+        use crate::integrations as int;
+        let out = self.out.clone();
+        let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        match args {
+            ["linear", "team", key] => {
+                let key = key.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let msg = match int::secret("linear").ok_or("connect Linear first: /connect linear <key>".to_string()).and_then(|k| int::linear_check(&k)) {
+                        Ok((_, teams)) => match teams.into_iter().find(|(_, k)| k.eq_ignore_ascii_case(&key)) {
+                            Some((id, k)) => {
+                                let mut c = int::config();
+                                c.linear_team = Some((id, k.clone()));
+                                int::save_config(&c);
+                                format!("Linear issues will go to team {k}")
+                            }
+                            None => format!("no Linear team with key {key}"),
+                        },
+                        Err(e) => e,
+                    };
+                    let _ = out.send(Msg::Note(msg));
+                });
+            }
+            ["linear", "off"] | ["slack", "off"] => {
+                int::forget(args[0]);
+                self.say(format!("{} disconnected; its key is gone from the keychain", args[0]));
+            }
+            ["linear", key] => {
+                let key = key.to_string();
+                self.say("checking the Linear key…");
+                tokio::task::spawn_blocking(move || {
+                    let msg = match int::linear_check(&key) {
+                        Ok((who, teams)) => match int::set_secret("linear", &key) {
+                            Ok(()) => {
+                                let mut c = int::config();
+                                if teams.len() == 1 {
+                                    c.linear_team = Some(teams[0].clone());
+                                }
+                                int::save_config(&c);
+                                let names: Vec<String> = teams.iter().map(|t| t.1.clone()).collect();
+                                let pick = if teams.len() > 1 { format!(" · pick a team: /connect linear team <{}>", names.join("|")) } else { String::new() };
+                                format!("Linear connected as {who} (key saved in your keychain){pick}")
+                            }
+                            Err(e) => format!("couldn't save to the keychain: {e}"),
+                        },
+                        Err(e) => format!("that Linear key didn't work: {e}"),
+                    };
+                    let _ = out.send(Msg::Note(msg));
+                });
+            }
+            ["slack", "channel", ch] => {
+                let mut c = int::config();
+                c.slack_channel = Some(ch.to_string());
+                int::save_config(&c);
+                self.say(format!("Slack posts go to {ch}"));
+            }
+            ["slack", secret] => {
+                let secret = secret.to_string();
+                self.say("checking Slack…");
+                tokio::task::spawn_blocking(move || {
+                    let msg = match int::slack_check(&secret).and_then(|what| int::set_secret("slack", &secret).map(|_| what)) {
+                        Ok(what) => format!("Slack connected: {what} (saved in your keychain){}", if secret.starts_with("xoxb-") && int::config().slack_channel.is_none() { " · choose where: /connect slack channel #name" } else { "" }),
+                        Err(e) => format!("Slack didn't connect: {e}"),
+                    };
+                    let _ = out.send(Msg::Note(msg));
+                });
+            }
+            ["mcp", name] => {
+                let known = int::user_mcp().iter().any(|(k, _)| k == name);
+                if !known {
+                    return self.say(format!("no MCP server called {name} in ~/.claude.json"));
+                }
+                let mut c = int::config();
+                let on = if let Some(p) = c.mcp_on.iter().position(|k| k == name) {
+                    c.mcp_on.remove(p);
+                    false
+                } else {
+                    c.mcp_on.push(name.to_string());
+                    true
+                };
+                int::save_config(&c);
+                self.say(format!("{name} {} for claude rooms (from each room's next start)", if on { "on" } else { "off" }));
+            }
+            _ => {
+                self.say("checking connections…");
+                tokio::task::spawn_blocking(move || {
+                    let accts = int::gh_accounts();
+                    let gh = if accts.is_empty() {
+                        "GitHub   not signed in · run: gh auth login --web".to_string()
+                    } else {
+                        match int::gh_who(&cwd) {
+                            Some((repo, a)) => format!("GitHub   {repo} as {a} (signed in: {})", accts.join(", ")),
+                            None => format!("GitHub   signed in: {} (this folder has no GitHub remote)", accts.join(", ")),
+                        }
+                    };
+                    let c = int::config();
+                    let lin = match (int::secret("linear").is_some(), &c.linear_team) {
+                        (true, Some((_, k))) => format!("Linear   connected · team {k}"),
+                        (true, None) => "Linear   connected · pick a team: /connect linear team <KEY>".into(),
+                        _ => "Linear   off · /connect linear <personal API key from Linear settings › API>".into(),
+                    };
+                    let sl = match int::secret("slack") {
+                        Some(s) if s.starts_with("https://") => "Slack    connected (incoming webhook)".to_string(),
+                        Some(_) => format!("Slack    connected (bot) · channel {}", c.slack_channel.as_deref().unwrap_or("not set")),
+                        None => "Slack    off · /connect slack <incoming-webhook URL or xoxb bot token>".into(),
+                    };
+                    let mcp: Vec<String> = int::user_mcp().into_iter().map(|(k, _)| format!("{}{k}", if c.mcp_on.contains(&k) { "● " } else { "○ " })).collect();
+                    let mcp = if mcp.is_empty() { "MCP      none found in ~/.claude.json".to_string() } else { format!("MCP      {} · toggle: /connect mcp <name>", mcp.join("  ")) };
+                    let _ = out.send(Msg::Note(format!("{gh}\n{lin}\n{sl}\n{mcp}")));
+                });
+            }
+        }
+    }
+
     fn standing_cmd(&mut self, args: &[&str]) {
         let i = self.root_of(self.focus);
         let here = self.threads.get(i).is_some_and(|t| t.meta.standing.is_some());
@@ -1544,6 +1660,23 @@ impl App {
                 self.save(i);
                 self.say(if w == "pause" { "paused; it won't run until you resume it" } else { "resumed" });
             }
+            Some("autopilot") if here => {
+                let in_wt = self.threads[i].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
+                if !in_wt {
+                    return self.say("autopilot needs the agent in its own worktree; start one with /agent fixer");
+                }
+                let on = {
+                    let s = self.threads[i].meta.standing.as_mut().unwrap();
+                    s.autopilot = !s.autopilot;
+                    s.autopilot
+                };
+                self.save(i);
+                self.say(if on {
+                    "autopilot on: edits in its worktree, runs checks, files issues (deduped, 2 a day) and opens kiln/* pull requests without asking. Merging, pushing other branches, deletes and other commands still ask."
+                } else {
+                    "autopilot off: it asks before every change again"
+                });
+            }
             Some("stop") if here => {
                 self.threads[i].meta.standing = None;
                 self.save(i);
@@ -1551,7 +1684,11 @@ impl App {
             }
             _ => {
                 let mut rest: Vec<&str> = args.to_vec();
-                let mut every = 3600;
+                let fixer = rest.first() == Some(&"fixer");
+                if fixer {
+                    rest.remove(0);
+                }
+                let mut every = if fixer { 7200 } else { 3600 };
                 if rest.first() == Some(&"every") {
                     rest.remove(0);
                 }
@@ -1563,17 +1700,33 @@ impl App {
                 if kind.is_some() {
                     rest.remove(0);
                 }
-                let brief = rest.join(" ");
+                let mut brief = rest.join(" ");
+                if fixer {
+                    let extra = if brief.trim().is_empty() { String::new() } else { format!(" Focus: {brief}.") };
+                    brief = format!("Find and fix real problems in this repo.{extra} Each run: run the project's tests/lint and look at github_ci for red runs; read the new commits. Pick at most one mechanically proven problem (a failing test, a lint error, a red CI job). Check github_issues so you don't duplicate one, then github_issue_create with a fingerprint (e.g. the failing test's name). Fix it on a new branch (git switch -c kiln/fix-<short-name>), run the check until it passes, commit, and github_pr with 'Fixes #N'. Then post a card asking the person to review the pull request. A problem you only suspect from reading code goes in a card first; never file it. Never merge. If everything passes, reply NOTHING.");
+                }
                 if brief.trim().is_empty() {
                     return self.say("say what it should watch: /agent every 30m check CI on main and tell me when it breaks");
                 }
                 let kind = kind.or_else(|| self.threads.get(i).map(|t| t.meta.kind.clone())).unwrap_or_else(|| self.default_kind());
                 let cwd = self.threads.get(i).map(|t| t.meta.cwd.clone());
-                let j = self.new_thread(kind, None, false, false, cwd);
+                let j = self.new_thread(kind, None, fixer, false, cwd);
+                let public = fixer && {
+                    let dir = self.threads[j].meta.cwd.clone();
+                    crate::integrations::origin(&dir).is_some_and(|r| crate::integrations::repo_public(&dir, &r))
+                };
                 let t = &mut self.threads[j];
-                t.meta.title = format!("⟳ {}", provider::one_line(&brief, 34));
+                t.meta.title = if fixer { "⟳ fixer".to_string() } else { format!("⟳ {}", provider::one_line(&brief, 34)) };
                 t.renamed = true;
-                t.meta.standing = Some(crate::standing::Standing::new(brief, every, crate::todo::now()));
+                let mut st = crate::standing::Standing::new(brief, every, crate::todo::now());
+                st.public = public;
+                t.meta.standing = Some(st);
+                if fixer {
+                    t.push(Block::Notice(format!(
+                        "fixer · works in its own worktree on kiln/* branches · asks before each change until you turn on autopilot (/agent autopilot){}",
+                        if public { " · this repo is public, so issues are shown to you before filing" } else { "" }
+                    )));
+                }
                 t.push(Block::Notice(format!(
                     "standing agent · checks every {} · at most 12 runs a day · asks before it acts · brings you a card only when it needs a decision",
                     crate::standing::span(every)
@@ -1712,19 +1865,48 @@ impl App {
             o.remove("room");
         }
         let root = self.root_of(i);
-        if crate::tools::read_only(&name) || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
+        let standing = self.threads[root].meta.standing.clone();
+        let cmd = args["command"].as_str().unwrap_or("").to_string();
+        if standing.is_some() && name == "bash" && crate::integrations::forbidden_bash(&cmd) {
+            let _ = reply.send(json!({"error": "Standing agents don't push or call gh themselves. Commit, then use github_pr (it pushes your kiln/* branch) or github_issue_create."}));
+            return;
+        }
+        let integ = crate::integrations::NAMES.contains(&name.as_str());
+        let autopilot = standing.as_ref().is_some_and(|s| s.autopilot) && self.threads[root].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
+        let pilot_ok = autopilot
+            && match name.as_str() {
+                "write" | "edit" => crate::tools::inside(&self.threads[i].meta.cwd, args["path"].as_str().unwrap_or("/")),
+                "bash" => crate::integrations::autopilot_bash(&cmd),
+                "github_issue_create" => !standing.as_ref().is_some_and(|s| s.public),
+                "github_pr" | "linear_create" | "slack_post" => true,
+                _ => false,
+            };
+        if crate::tools::read_only(&name) || crate::integrations::read_only(&name) || pilot_ok || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
+            if pilot_ok && !crate::tools::read_only(&name) {
+                let line = crate::tools::preview(&name, &args);
+                self.threads[i].push(Block::Notice(format!("autopilot · {name} · {}", provider::one_line(&line, 80))));
+            }
             return self.run_tool(room, name, args, reply);
         }
         let n = self.next_py;
         self.next_py += 1;
         let who = self.threads[i].meta.kind.name().to_string();
         let what = match name.as_str() {
+            "github_issue_create" => "open a GitHub issue",
+            "github_pr" => "push its kiln branch and open a pull request",
+            "linear_create" => "create a Linear issue",
+            "slack_post" => "post to Slack",
             "bash" => "run a command",
             "write" => "write a file",
             "edit" => "edit a file",
             _ => "use a tool",
         };
-        let detail = crate::tools::preview(&name, &args);
+        let detail = if integ {
+            let f = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            [f("title"), f("text"), f("body"), f("description")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n").chars().take(1500).collect()
+        } else {
+            crate::tools::preview(&name, &args)
+        };
         self.tool_wait.insert(n, (room, name.clone(), args, reply));
         self.threads[i].approvals.push_back(ApprovalReq {
             token: json!({"kiln_tool": n}),
@@ -1761,8 +1943,14 @@ impl App {
             return;
         };
         let cwd = self.threads[i].meta.cwd.clone();
+        let standing = self.threads[self.root_of(i)].meta.standing.is_some();
         tokio::task::spawn_blocking(move || {
-            let r = match crate::tools::run(&name, &args, &cwd) {
+            let out = if crate::integrations::NAMES.contains(&name.as_str()) {
+                crate::integrations::call(&name, &args, &cwd, standing)
+            } else {
+                crate::tools::run(&name, &args, &cwd)
+            };
+            let r = match out {
                 Ok(text) => serde_json::json!({"text": text}),
                 Err(e) => serde_json::json!({"error": e}),
             };
@@ -1985,6 +2173,10 @@ impl App {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
+            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::integrations::NAMES.contains(&o)) => {
+                self.tool_call(&req, reply);
+                self.dirty = true;
+            }
             Msg::Delegate(req, reply) if req["op"] == "python" => {
                 self.python_cell(&req, reply);
                 self.dirty = true;
@@ -1999,6 +2191,15 @@ impl App {
                 if let Some(i) = self.idx(id) {
                     self.goal_checked(i, ok, out);
                 }
+            }
+            Msg::Note(text) => {
+                // Multi-line status lands in the room; one line (or no room) flashes.
+                let f = self.focus;
+                match self.threads.get_mut(f) {
+                    Some(t) if text.contains('\n') => t.push(Block::Notice(text)),
+                    _ => self.say(text.replace('\n', " · ")),
+                }
+                self.dirty = true;
             }
             Msg::GitDone(id, res) => {
                 if let Some(i) = self.idx(id) {
@@ -4517,7 +4718,9 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.hist = None;
-        self.history.push(text.clone());
+        if !crate::integrations::secretish(&text) {
+            self.history.push(text.clone());
+        }
         if let Some(id) = self.replying.take() {
             if !text.starts_with('/') {
                 self.answer_card(id, &text);
@@ -4857,6 +5060,7 @@ impl App {
         let rest = line[cmd.len()..].trim().to_string();
         match menu::command(cmd).unwrap_or(cmd) {
             "agent" => self.standing_cmd(&args),
+            "connect" => self.connect_cmd(&args),
             "new" => {
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);

@@ -7,6 +7,7 @@
 mod app;
 mod connect;
 mod drive;
+mod integrations;
 mod scene;
 mod event;
 mod git;

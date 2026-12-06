@@ -599,6 +599,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         (todo_lbl, Hit::Run("todo".into())),
         (format!(" $ {spend:.2} spent "), Hit::Run("cost".into())),
         (" ↧ import ".into(), Hit::Run("import".into())),
+        (" ⚭ connect ".into(), Hit::Run("connect".into())),
         ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
     ];
     let mut fx = x;
@@ -2082,6 +2083,15 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                 app.hits.push((slab, Hit::Connect(app.connection_cursor)));
             }
         }
+    }
+    // Onboarding offers the outside tools too: one row, opens /connect.
+    if app.connection.is_none() && r.height > 16 {
+        let cy = r.bottom() - 3;
+        let lbl = "＋ Connect GitHub · Linear · Slack · your MCP servers";
+        let row = Rect::new(x, cy, w, 1);
+        put(buf, row, lbl, base.fg(pal.dim));
+        put(buf, Rect::new(x + w.saturating_sub(10), cy, 10, 1), "optional →", base.fg(pal.dim));
+        app.hits.push((row, Hit::Run("connect".into())));
     }
     let foot = if app.connection.is_some() { "esc all agents" } else if !app.threads.is_empty() { "esc back to your rooms" } else { "↑↓ choose · enter start · / commands · ctrl-c quit" };
     let fy = r.bottom() - 1;

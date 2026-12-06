@@ -133,4 +133,6 @@ pub enum Msg {
     Check(ThreadId, u64, bool, String),
     /// A request from `kiln mcp` over the room socket (agent_start / agent_status).
     Delegate(serde_json::Value, tokio::sync::oneshot::Sender<serde_json::Value>),
+    /// A line for the person from background work (connection checks).
+    Note(String),
 }

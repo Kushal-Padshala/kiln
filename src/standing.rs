@@ -24,11 +24,18 @@ pub struct Standing {
     /// What the last run came to, one line ("nothing new", "posted a card").
     #[serde(default)]
     pub note: String,
+    /// Set only by the person (never by an agent): file issues, edit its own
+    /// worktree, run checks and open kiln/* pull requests without asking.
+    #[serde(default)]
+    pub autopilot: bool,
+    /// The repo is public, so filing is shown to the person first even on autopilot.
+    #[serde(default)]
+    pub public: bool,
 }
 
 impl Standing {
     pub fn new(brief: String, every: i64, now: i64) -> Standing {
-        Standing { brief, every: every.max(60), budget: 12, runs_today: 0, day: -1, next: now, last: 0, paused: false, note: String::new() }
+        Standing { brief, every: every.max(60), budget: 12, runs_today: 0, day: -1, next: now, last: 0, paused: false, note: String::new(), autopilot: false, public: false }
     }
 
     /// Start a run now if the budget allows: counts it and schedules the next one.

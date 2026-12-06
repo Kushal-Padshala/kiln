@@ -294,6 +294,37 @@ You can also use **+ new → ⟳ a standing agent** in the sidebar.
 
 Any agent can post a card, not only standing ones, through kiln's `card` tool.
 
+## Fixer agents and connections
+
+`/agent fixer` starts a standing agent in its own git worktree that runs every 2 hours. On each run it:
+
+1. runs the tests and lint and checks GitHub CI
+2. picks one problem it can prove, such as a failing test, a lint error or a red CI run
+3. searches open issues, then files one with a fingerprint so the same problem is never filed twice
+4. fixes it on a `kiln/fix-*` branch
+5. opens a pull request
+6. brings you a card asking you to review it
+
+If nothing is wrong, it replies NOTHING and leaves no trace.
+
+By default it asks before every change. `/agent autopilot`, which only you can turn on, lets it do these without asking:
+
+- edit files inside its worktree
+- run a fixed list of checks (`cargo test`, `npm test`, `pytest`, `git commit`, `git switch -c kiln/...`)
+- file issues, at most 2 a day per repo
+- open pull requests from `kiln/*` branches, at most 2 open at a time
+
+These always ask: merging (kiln never merges), pushing any other branch, force-pushing, deleting, writing outside the worktree, and any other command. The agent's own bash can't run `git push` or `gh`; publishing goes only through kiln's tools. On a public repo, filing an issue is shown to you first.
+
+`/connect`, or `⚭ connect` in the sidebar footer and on the welcome screen, shows and sets connections:
+
+- **GitHub** uses your signed-in `gh`. If several accounts are signed in, kiln picks the one that owns the repo for each call, and never switches your active account.
+- **Linear** takes a personal API key from Linear settings › API: `/connect linear <key>`, then `/connect linear team <KEY>`.
+- **Slack** takes an incoming-webhook URL or an `xoxb-` bot token: `/connect slack <url or token>`, plus `/connect slack channel #name` for a bot token.
+- **MCP servers** from `~/.claude.json` can be switched on for claude rooms with `/connect mcp <name>`.
+
+Keys live in the macOS keychain. Agents never see them: an agent asks kiln, kiln makes the call, and anything that looks like a token is removed from text before it is posted. Linear and Slack take keys rather than OAuth because a signed-in CLI running in the background can't complete a browser sign-in.
+
 ## Loops and goals
 
 Two ways to keep an agent working without you typing. Both are buttons

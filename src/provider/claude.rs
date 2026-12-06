@@ -68,7 +68,13 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
         let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
         args.push("--mcp-config".into());
-        args.push(json!({"mcpServers":{"kiln":{"type":"stdio","command":exe,"args":a,"env":env}}}).to_string());
+        let mut servers = serde_json::Map::new();
+        // The person's own MCP servers they switched on in /connect.
+        for (name, cfg) in crate::integrations::enabled_mcp() {
+            servers.insert(name, cfg);
+        }
+        servers.insert("kiln".into(), json!({"type":"stdio","command":exe,"args":a,"env":env}));
+        args.push(json!({ "mcpServers": servers }).to_string());
         args.push("--allowedTools".into());
         args.push(crate::todo::allowed().map(|t| format!("mcp__kiln__{t}")).collect::<Vec<_>>().join(","));
     }

@@ -62,6 +62,12 @@ pub fn preview(name: &str, a: &Value) -> String {
     }
 }
 
+/// The path stays inside `cwd` (no `..` escapes, no absolute paths elsewhere).
+pub fn inside(cwd: &Path, p: &str) -> bool {
+    let full = resolve(cwd, p);
+    !full.components().any(|c| matches!(c, std::path::Component::ParentDir)) && full.starts_with(cwd)
+}
+
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = p.trim();
     if let Some(rest) = p.strip_prefix("~/") {
