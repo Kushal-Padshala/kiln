@@ -229,7 +229,9 @@ fn agent_tools() -> Value {
         {"name":"agent_start","description":"Hand a task to another coding agent the user is signed in to (for example codex, claude, agy, opencode), running beside you in kiln as a side chat the user can watch. Use when the user asks you to have, ask or use another agent, or when a second opinion or parallel work from a different model helps. The user approves each hand-off in kiln. Returns an id at once. When the other agent finishes, kiln sends you its reply as a new message, so you can end your turn and carry on then; call agent_wait only if you need the answer before going on.",
          "inputSchema":{"type":"object","properties":{
             "agent":{"type":"string","description":"Which agent: codex, claude, agy, opencode, cursor, copilot, grok, or another the user set up."},
-            "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."}},
+            "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."},
+            "model":{"type":"string","description":"Optional model for it to run on, as the user named it (e.g. 'sonnet 5.5', 'opus', 'gpt-5.5-codex', 'gemini 3 pro'). kiln matches it to that agent's models and starts it on that model; if it doesn't match, the error lists the models to pick from. Always pass it when the user asked for a particular model. Omit for the agent's default."},
+            "effort":{"type":"string","description":"Optional reasoning level for that model (e.g. low, medium, high, xhigh), when the user asked for one."}},
           "required":["agent","task"]}},
         {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again, or end your turn: kiln sends the reply when it's ready. Optional.",
          "inputSchema":{"type":"object","properties":{
@@ -240,6 +242,7 @@ fn agent_tools() -> Value {
          "inputSchema":{"type":"object","properties":{
             "agent":{"type":"string","description":"Which agent; leave out for the same one as you."},
             "fork":{"type":"boolean","description":"Carry this conversation over (default false: a fresh chat)."},
+            "model":{"type":"string","description":"Optional model for the chat, as the user named it (e.g. 'sonnet 5.5'). Pass it whenever the user asked for one."},
             "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}},
         {"name":"card","description":"Put one decision in front of the user as a card in kiln's sidebar: a short yes/no question, up to four short facts, and what you recommend. They answer yes, no, later, or in their own words, and the answer comes back to you as a new message, so end your turn after posting. Use it instead of asking in plain text when you need their decision, especially on a scheduled check. Never use it to ask for permission to run tools: kiln asks for those itself.",
          "inputSchema":{"type":"object","properties":{

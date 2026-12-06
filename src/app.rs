@@ -3981,23 +3981,35 @@ impl App {
                 if live >= cap {
                     return json!({"error": format!("{cap} helpers are already running for this room; wait for one to finish")});
                 }
+                let wanted = a["model"].as_str().map(str::trim).filter(|m| !m.is_empty());
+                let model = match wanted.map(|w| self.resolve_model(&kind, w)) {
+                    None => None,
+                    Some(Ok(m)) => Some(m),
+                    Some(Err(e)) => return json!({"error": e}),
+                };
+                let effort = a["effort"].as_str().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
                 let n = self.next_deleg;
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
+                // "claude on claude-sonnet-5-5": who, and on what, everywhere it's shown.
+                let who = match &model {
+                    Some(m) => format!("{} on {m}", kind.name()),
+                    None => kind.name().to_string(),
+                };
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
                 // Choosing orchestrator mode is the person's consent to delegation.
                 if orch || self.trusted.contains(&(room, kind.name().to_string())) {
-                    self.threads[i].push(Block::Notice(format!("{asker} handed this to {}: {}", kind.name(), provider::one_line(&task, 80))));
+                    self.threads[i].push(Block::Notice(format!("{asker} handed this to {who}: {}", provider::one_line(&task, 80))));
                     self.delegate_answer(n, true);
                     return json!({"text": format!("Request {n} started ({} is allowed in this room). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())});
                 }
                 let t = &mut self.threads[i];
                 t.approvals.push_back(ApprovalReq {
                     token: json!({"kiln_delegate": n}),
-                    title: format!("{asker} wants {} to help", kind.name()),
+                    title: format!("{asker} wants {who} to help"),
                     detail: provider::one_line(&task, 400),
                     choices: vec![
-                        Choice { key: 'y', label: format!("let {} do it", kind.name()), value: json!(true) },
+                        Choice { key: 'y', label: format!("let {who} do it"), value: json!(true) },
                         Choice { key: 'a', label: format!("always let {} help here", kind.name()), value: json!("always") },
                         Choice { key: 'n', label: "deny".into(), value: json!(false) },
                     ],
@@ -4006,14 +4018,14 @@ impl App {
                 if self.auto_of(i) {
                     let req = self.threads[i].approvals.pop_back().unwrap();
                     self.auto_answer(i, req);
-                    return json!({"text": format!("Request {n}: {} is starting (this room has full access). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())});
+                    return json!({"text": format!("Request {n}: {who} is starting (this room has full access). kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.")});
                 }
                 if self.on_screen(i) {
                     self.deferred = false;
                 } else {
                     self.threads[i].unread = true;
                 }
-                json!({"text": format!("Request {n} sent: kiln is asking the user to let {} do this. kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.", kind.name())})
+                json!({"text": format!("Request {n} sent: kiln is asking the user to let {who} do this. kiln sends you its reply when it finishes, so you can end your turn; or call agent_wait with id {n} to wait for it now.")})
             }
             "side_chat" => {
                 if self.threads[i].delegated.is_some() {
@@ -4030,8 +4042,28 @@ impl App {
                 };
                 let fork = a["fork"].as_bool().unwrap_or(false);
                 let draft = a["message"].as_str().map(str::to_string);
+                // Check the model before opening anything, against the agent it will run on.
+                let lane_kind = with.clone().unwrap_or_else(|| self.threads[self.root_of(i)].meta.kind.clone());
+                let model = match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(w) => match self.resolve_model(&lane_kind, w) {
+                        Ok(m) => Some(m),
+                        Err(e) => return json!({"error": e}),
+                    },
+                    None => None,
+                };
                 match self.open_lane_at(i, fork, with, draft.clone(), false) {
                     Ok(j) => {
+                        if let Some(m) = model {
+                            // The lane's agent started on its default: restart it on this model.
+                            let t = &mut self.threads[j];
+                            t.meta.model = Some(m.clone());
+                            t.generation += 1;
+                            t.tx = None;
+                            t.starting = false;
+                            t.push(Block::Notice(format!("on {m}")));
+                            self.ensure_running(j);
+                            self.save(j);
+                        }
                         let t = &self.threads[j];
                         let what = if fork { "fork" } else { "side chat" };
                         let typed = if draft.is_some_and(|d| !d.trim().is_empty()) { " with the message typed in, ready for the user to send" } else { "" };
@@ -4156,6 +4188,37 @@ impl App {
         }
     }
 
+    /// Turn a model as a person or agent named it ("sonnet 5.5", "Opus", an exact id)
+    /// into the id `kind` runs with. Matches the agent's own model list when kiln has
+    /// one; otherwise passes a plausible id through (the CLI rejects a wrong one loudly).
+    fn resolve_model(&self, kind: &Kind, wanted: &str) -> Result<String, String> {
+        let norm = |s: &str| s.to_lowercase().replace(['.', '_', ' ', '/'], "-").split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+        let w = norm(wanted);
+        let tokens: Vec<&str> = w.split('-').filter(|t| *t != "claude").collect();
+        let list = self.catalog.get(kind.name()).cloned().unwrap_or_default();
+        if !list.is_empty() {
+            // Exact id or label first, then every word of the request in the id or label.
+            if let Some(m) = list.iter().find(|m| norm(&m.id) == w || norm(&m.label) == w) {
+                return Ok(m.id.clone());
+            }
+            let hits: Vec<&ModelInfo> = list.iter().filter(|m| {
+                let hay = format!("{}-{}", norm(&m.id), norm(&m.label));
+                tokens.iter().all(|t| hay.split('-').any(|h| h == *t || (t.len() > 3 && h.starts_with(t))))
+            }).collect();
+            // Several fit ("opus"): the list is newest first, take the first.
+            if let Some(m) = hits.first() {
+                return Ok(m.id.clone());
+            }
+            let names: Vec<String> = list.iter().map(|m| if m.label.is_empty() || m.label == m.id { m.id.clone() } else { format!("{} ({})", m.id, m.label) }).collect();
+            return Err(format!("{} has no model matching {wanted:?}. Pick one of: {}", kind.name(), names.join(", ")));
+        }
+        // No list yet: Claude names follow claude-<family>-<major>-<minor>.
+        if matches!(kind, Kind::Claude) && tokens.first().is_some_and(|f| ["opus", "sonnet", "haiku", "fable"].contains(f)) && tokens.len() > 1 {
+            return Ok(format!("claude-{}", tokens.join("-")));
+        }
+        Ok(if matches!(kind, Kind::Claude) && tokens.len() == 1 { tokens[0].to_string() } else { wanted.trim().to_string() })
+    }
+
     fn delegate_answer(&mut self, n: u64, yes: bool) {
         let Some(d) = self.delegs.get_mut(&n) else { return };
         if d.state != DState::Asking {
@@ -4167,7 +4230,7 @@ impl App {
             self.wake(room);
             return;
         }
-        let (room, kind, task) = (d.room, d.kind.clone(), d.task.clone());
+        let (room, kind, task, model, effort) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone());
         let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
         let root = self.root_of(src);
         let s = &self.threads[root];
@@ -4179,12 +4242,12 @@ impl App {
                 id,
                 title: format!("{} for {asker}", kind.name()),
                 kind,
-                model: None,
+                model: model.clone(),
                 cwd: s.meta.cwd.clone(),
                 branch: s.meta.branch.clone(),
                 session: None,
                 bili: s.meta.bili,
-                effort: None,
+                effort,
                 spend: 0.0,
                 prior: 0.0,
                 tokens: 0,
@@ -4206,7 +4269,8 @@ impl App {
         );
         t.delegated = Some(n);
         t.renamed = true;
-        t.push(Block::Notice(format!("{asker} asked for this · shares the room's folder")));
+        let on = model.as_ref().map(|m| format!(" · on {m}")).unwrap_or_default();
+        t.push(Block::Notice(format!("{asker} asked for this{on} · shares the room's folder")));
         self.threads.push(t);
         let i = self.threads.len() - 1;
         if let Some(d) = self.delegs.get_mut(&n) {
@@ -7204,6 +7268,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn handoff_models_resolve_to_the_agents_own_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let m = |id: &str, label: &str| ModelInfo { id: id.into(), label: label.into(), desc: String::new(), efforts: vec![], default_effort: None };
+        app.catalog.insert("claude".into(), vec![m("default", "Default (recommended)"), m("opus", "Opus 5.5"), m("sonnet", "Sonnet 5.5"), m("claude-sonnet-5", "Sonnet 5"), m("claude-opus-4-8", "Opus 4.8")]);
+        app.catalog.insert("codex".into(), vec![m("gpt-6.2-sol", "GPT-6.2-Sol"), m("gpt-6-luna", "GPT-6-Luna")]);
+        assert_eq!(app.resolve_model(&Kind::Claude, "Sonnet 5.5").unwrap(), "sonnet");
+        assert_eq!(app.resolve_model(&Kind::Claude, "claude-sonnet-5-5").unwrap(), "sonnet");
+        assert_eq!(app.resolve_model(&Kind::Claude, "sonnet 5").unwrap(), "claude-sonnet-5");
+        assert_eq!(app.resolve_model(&Kind::Claude, "opus 4.8").unwrap(), "claude-opus-4-8");
+        assert_eq!(app.resolve_model(&Kind::Codex, "gpt 6.2 sol").unwrap(), "gpt-6.2-sol");
+        let err = app.resolve_model(&Kind::Codex, "gemini").unwrap_err();
+        assert!(err.contains("gpt-6-luna"), "{err}");
+        // No list yet: a Claude family and version becomes its id.
+        app.catalog.clear();
+        assert_eq!(app.resolve_model(&Kind::Claude, "Sonnet 5.5").unwrap(), "claude-sonnet-5-5");
+    }
+
     fn test_app(cwd: PathBuf) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
         let (out, rx) = tokio::sync::mpsc::unbounded_channel();
         let prompts = crate::prompts::discover_in(&crate::prompts::project_dirs(&cwd), &[]);
@@ -8264,6 +8347,9 @@ struct Deleg {
     room: ThreadId,
     kind: Kind,
     task: String,
+    /// The model and reasoning level the asking agent chose (None: the agent's default).
+    model: Option<String>,
+    effort: Option<String>,
     state: DState,
     thread: Option<ThreadId>,
     text: String,
