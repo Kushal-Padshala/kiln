@@ -58,6 +58,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 }
             }
         }
+        if app.secret_for.is_some() {
+            draw_secret(f, area, app, &pal);
+        }
         if !crate::theme::truecolor() { downsample(f.buffer_mut(), area); }
         return;
     }
@@ -184,9 +187,54 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(c) = cursor {
         f.set_cursor_position(c);
     }
+    if app.secret_for.is_some() {
+        draw_secret(f, area, app, &pal);
+    }
     if !crate::theme::truecolor() {
         downsample(f.buffer_mut(), area);
     }
+}
+
+/// The hidden key field: a small sheet over whatever is on screen. Shows only a
+/// count of dots; the key itself is never drawn.
+fn draw_secret(f: &mut Frame, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(svc) = app.secret_for else { return };
+    let (what, where_) = crate::integrations::key_prompt(svc);
+    let title = if svc == "linear" { "Connect Linear" } else { "Connect Slack" };
+    let w = area.width.saturating_sub(4).min(62);
+    let h = 9u16.min(area.height);
+    let x = area.x + (area.width - w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 3;
+    let buf = f.buffer_mut();
+    let sheet = Style::new().bg(pal.wall).fg(pal.ink);
+    let r = Rect::new(x, y, w, h);
+    for yy in r.top()..r.bottom() {
+        for xx in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((xx, yy)) { c.reset(); c.set_style(sheet); }
+        }
+    }
+    let hue = pal.beacon;
+    buf.set_string(x, y, "━".repeat(w as usize), Style::new().fg(hue).bg(pal.wall));
+    let inner = w.saturating_sub(4);
+    let line = |buf: &mut Buffer, dy: u16, s: &str, st: Style| put(buf, Rect::new(x + 2, y + dy, inner, 1), s, st);
+    line(buf, 1, title, sheet.add_modifier(Modifier::BOLD));
+    line(buf, 2, &format!("Paste your {what}."), sheet.fg(pal.dim));
+    // The field: dots only, capped so a long token doesn't run off the sheet.
+    let field = Rect::new(x + 2, y + 4, inner, 1);
+    buf.set_style(field, Style::new().bg(pal.ground).fg(pal.ink));
+    let n = app.secret_buf.chars().count();
+    let dots = "•".repeat(n.min(inner.saturating_sub(6) as usize));
+    let shown = if n == 0 { "paste or type…".to_string() } else { dots };
+    buf.set_string(x + 3, y + 4, "› ", Style::new().fg(hue).bg(pal.ground).add_modifier(Modifier::BOLD));
+    buf.set_string(x + 5, y + 4, &shown, Style::new().fg(if n == 0 { pal.dim } else { pal.ink }).bg(pal.ground));
+    let cx = (x + 5 + if n == 0 { 0 } else { shown.chars().count() as u16 }).min(field.right().saturating_sub(1));
+    f.set_cursor_position((cx, y + 4));
+    let buf = f.buffer_mut();
+    line(buf, 5, &format!("Find it in {where_}"), sheet.fg(pal.dim));
+    line(buf, 6, "Saved in your macOS keychain. Agents never see it.", sheet.fg(pal.dim));
+    let keys = "enter connect · esc cancel";
+    line(buf, 7, keys, sheet.fg(pal.dim));
+    let _ = app;
 }
 
 /// Map 24-bit colours to the 256 palette for terminals without truecolor.
@@ -2084,14 +2132,34 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             }
         }
     }
-    // Onboarding offers the outside tools too: one row, opens /connect.
+    // Onboarding offers the outside tools too: one strip, each a chip you click
+    // (or ask any agent). Lit dot = connected; nothing here blocks starting.
     if app.connection.is_none() && r.height > 16 {
         let cy = r.bottom() - 3;
-        let lbl = "＋ Connect GitHub · Linear · Slack · your MCP servers";
-        let row = Rect::new(x, cy, w, 1);
-        put(buf, row, lbl, base.fg(pal.dim));
-        put(buf, Rect::new(x + w.saturating_sub(10), cy, 10, 1), "optional →", base.fg(pal.dim));
-        app.hits.push((row, Hit::Run("connect".into())));
+        buf.set_string(x, cy, "tools", base.fg(pal.dim).add_modifier(Modifier::BOLD));
+        let l = app.linked.clone();
+        let mut cx = x + 7;
+        for (svc, name) in [("github", "GitHub"), ("linear", "Linear"), ("slack", "Slack")] {
+            let (on, extra) = match (&l, svc) {
+                (None, _) => (None, String::new()),
+                (Some(l), "github") => (Some(!l.github.is_empty()), l.repo.as_ref().map(|r| r.1.clone()).or_else(|| l.github.first().cloned()).unwrap_or_default()),
+                (Some(l), "linear") => (Some(l.linear), l.linear_team.clone().unwrap_or_default()),
+                (Some(l), _) => (Some(l.slack.is_some()), String::new()),
+            };
+            let (dot, dc) = match on { Some(true) => ("●", pal.ok), Some(false) => ("○", pal.dim), None => ("·", pal.dim) };
+            let label = if extra.is_empty() { name.to_string() } else { format!("{name} {extra}") };
+            let cw = (label.width() + 3) as u16;
+            if cx + cw > x + w { break; }
+            buf.set_string(cx, cy, dot, base.fg(dc));
+            buf.set_string(cx + 2, cy, &label, base.fg(if on == Some(true) { pal.ink } else { pal.dim }));
+            app.hits.push((Rect::new(cx, cy, cw, 1), Hit::Link(svc)));
+            cx += cw + 2;
+        }
+        let tip = "or ask any agent";
+        let tw = tip.width() as u16;
+        if cx + tw + 2 <= x + w {
+            buf.set_string(x + w - tw, cy, tip, base.fg(pal.dim));
+        }
     }
     let foot = if app.connection.is_some() { "esc all agents" } else if !app.threads.is_empty() { "esc back to your rooms" } else { "↑↓ choose · enter start · / commands · ctrl-c quit" };
     let fy = r.bottom() - 1;

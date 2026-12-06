@@ -31,6 +31,8 @@ pub enum Hit {
     ConnectLogin,
     ConnectStart,
     ConnectDocs,
+    /// A row under "Your tools": connect GitHub, Linear or Slack.
+    Link(&'static str),
     ResizePane { x: u16, width: u16 },
     Compare,
     CancelCompare,
@@ -600,6 +602,12 @@ pub struct App {
     pub cards: Vec<crate::standing::Card>,
     /// The composer is answering this card in the person's own words.
     pub replying: Option<i64>,
+    /// GitHub / Linear / Slack / MCP, as last checked (None until the first check lands).
+    pub linked: Option<crate::integrations::Linked>,
+    /// A hidden field is open for this service's key ("linear" or "slack"). What's
+    /// typed goes to `secret_buf`, never the composer, history, drafts or an agent.
+    pub secret_for: Option<&'static str>,
+    pub secret_buf: String,
     pub cwd: PathBuf,
     start: Instant,
     pub dirty: bool,
@@ -800,9 +808,13 @@ impl App {
             check_serial: 0,
             cards: Vec::new(),
             replying: None,
+            linked: None,
+            secret_for: None,
+            secret_buf: String::new(),
         };
         app.cards = app.store.as_ref().and_then(|s| s.cards().ok()).unwrap_or_default();
         app.refresh_connections();
+        app.refresh_linked();
         app.ensure_loaded(app.focus);
         app.reload_todos();
         // Reminders that came due while kiln was closed: say so once, keep them lit.
@@ -834,6 +846,71 @@ impl App {
                 let status = crate::connect::probe(&name, ready).await;
                 let _ = out.send(Msg::Connection(serial, name, status));
             });
+        }
+        self.dirty = true;
+    }
+
+    /// Re-check GitHub / Linear / Slack / MCP in the background.
+    pub fn refresh_linked(&self) {
+        let (out, cwd) = (self.out.clone(), self.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(Msg::Linked(crate::integrations::linked(&cwd)));
+        });
+    }
+
+    /// Start connecting a service the way it connects: GitHub through gh's own
+    /// browser sign-in, Linear and Slack through a hidden key field.
+    pub fn start_link(&mut self, service: &str) -> Result<String, String> {
+        let l = self.linked.clone().unwrap_or_default();
+        match service {
+            "github" => {
+                if !l.github.is_empty() {
+                    return Ok(format!("GitHub is already connected as {}", l.github.join(", ")));
+                }
+                if !crate::provider::which("gh") {
+                    return Err("GitHub connects through the GitHub CLI, which isn't installed: brew install gh".into());
+                }
+                self.login_request = Some("github".into());
+                Ok("GitHub sign-in opened in the terminal; the person finishes it in their browser".into())
+            }
+            "linear" | "slack" => {
+                let svc: &'static str = if service == "linear" { "linear" } else { "slack" };
+                self.secret_for = Some(svc);
+                self.secret_buf.clear();
+                self.dirty = true;
+                let (what, _) = crate::integrations::key_prompt(svc);
+                Ok(format!("kiln opened a hidden field for the person's {what}; you never see the key"))
+            }
+            other => Err(format!("kiln connects github, linear, slack and MCP servers, not {other:?}")),
+        }
+    }
+
+    /// The hidden key field owns the keyboard while it's open.
+    fn secret_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => {
+                self.secret_for = None;
+                self.secret_buf.clear();
+                self.say("Not connected · nothing was saved");
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.secret_for = None;
+                self.secret_buf.clear();
+            }
+            KeyCode::Char('u') if ctrl => self.secret_buf.clear(),
+            KeyCode::Backspace => { self.secret_buf.pop(); }
+            KeyCode::Enter => {
+                let key = std::mem::take(&mut self.secret_buf);
+                let key = key.trim();
+                if let (Some(svc), false) = (self.secret_for.take(), key.is_empty()) {
+                    self.connect_cmd(&[svc, key]);
+                } else {
+                    self.say("Not connected · nothing was saved");
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_whitespace() => self.secret_buf.push(c),
+            _ => {}
         }
         self.dirty = true;
     }
@@ -1614,32 +1691,17 @@ impl App {
                 int::save_config(&c);
                 self.say(format!("{name} {} for claude rooms (from each room's next start)", if on { "on" } else { "off" }));
             }
+            // Bare service name: start connecting it (gh sign-in or the hidden key field).
+            [svc @ ("github" | "linear" | "slack")] => match self.start_link(svc) {
+                Ok(m) if *svc == "github" => self.say(m),
+                Ok(_) => {}
+                Err(e) => self.say(e),
+            },
             _ => {
                 self.say("checking connections…");
                 tokio::task::spawn_blocking(move || {
-                    let accts = int::gh_accounts();
-                    let gh = if accts.is_empty() {
-                        "GitHub   not signed in · run: gh auth login --web".to_string()
-                    } else {
-                        match int::gh_who(&cwd) {
-                            Some((repo, a)) => format!("GitHub   {repo} as {a} (signed in: {})", accts.join(", ")),
-                            None => format!("GitHub   signed in: {} (this folder has no GitHub remote)", accts.join(", ")),
-                        }
-                    };
-                    let c = int::config();
-                    let lin = match (int::secret("linear").is_some(), &c.linear_team) {
-                        (true, Some((_, k))) => format!("Linear   connected · team {k}"),
-                        (true, None) => "Linear   connected · pick a team: /connect linear team <KEY>".into(),
-                        _ => "Linear   off · /connect linear <personal API key from Linear settings › API>".into(),
-                    };
-                    let sl = match int::secret("slack") {
-                        Some(s) if s.starts_with("https://") => "Slack    connected (incoming webhook)".to_string(),
-                        Some(_) => format!("Slack    connected (bot) · channel {}", c.slack_channel.as_deref().unwrap_or("not set")),
-                        None => "Slack    off · /connect slack <incoming-webhook URL or xoxb bot token>".into(),
-                    };
-                    let mcp: Vec<String> = int::user_mcp().into_iter().map(|(k, _)| format!("{}{k}", if c.mcp_on.contains(&k) { "● " } else { "○ " })).collect();
-                    let mcp = if mcp.is_empty() { "MCP      none found in ~/.claude.json".to_string() } else { format!("MCP      {} · toggle: /connect mcp <name>", mcp.join("  ")) };
-                    let _ = out.send(Msg::Note(format!("{gh}\n{lin}\n{sl}\n{mcp}")));
+                    let text = int::linked(&cwd).describe();
+                    let _ = out.send(Msg::Note(format!("{text}\nTo connect one, ask any agent (\"connect Linear\") or type /connect linear.")));
                 });
             }
         }
@@ -2199,6 +2261,12 @@ impl App {
                     Some(t) if text.contains('\n') => t.push(Block::Notice(text)),
                     _ => self.say(text.replace('\n', " · ")),
                 }
+                // Notes come from /connect's background checks: re-read what's linked.
+                self.refresh_linked();
+                self.dirty = true;
+            }
+            Msg::Linked(l) => {
+                self.linked = Some(l);
                 self.dirty = true;
             }
             Msg::GitDone(id, res) => {
@@ -3280,6 +3348,49 @@ impl App {
                 };
                 json!({"done": false, "text": text})
             }
+            "connect" => {
+                let action = a["action"].as_str().unwrap_or("status").trim().to_lowercase();
+                let service = a["service"].as_str().unwrap_or("").trim().to_lowercase();
+                let field = |k: &str| a[k].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                if action != "status" && (self.threads[i].delegated.is_some() || self.threads[i].meta.lane.is_some()) {
+                    return json!({"error": "only a room's own agent can change connections"});
+                }
+                let fresh = self.linked.clone().unwrap_or_else(|| crate::integrations::linked(&self.cwd));
+                self.refresh_linked();
+                match (action.as_str(), service.as_str()) {
+                    ("status", _) => json!({"text": fresh.describe()}),
+                    ("connect", "mcp") | ("set", "mcp") => match field("server") {
+                        Some(name) if fresh.mcp.iter().any(|(k, _)| *k == name) => {
+                            self.connect_cmd(&["mcp", &name]);
+                            let on = crate::integrations::config().mcp_on.contains(&name);
+                            json!({"text": format!("{name} is now {} for claude rooms, from each room's next start.", if on { "on" } else { "off" })})
+                        }
+                        Some(name) => json!({"error": format!("no MCP server called {name}; the user's servers are: {}", fresh.mcp.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(", "))}),
+                        None => json!({"error": "say which server"}),
+                    },
+                    ("connect", s) => match self.start_link(s) {
+                        Ok(m) => {
+                            if !self.on_screen(i) { self.threads[i].unread = true; }
+                            json!({"text": format!("{m}. End your turn; kiln tells the user when it's connected.")})
+                        }
+                        Err(e) => json!({"error": e}),
+                    },
+                    ("set", "linear") => match field("team") {
+                        Some(t) => { self.connect_cmd(&["linear", "team", &t]); json!({"text": format!("Checking team {t}; kiln tells the user the result.")}) }
+                        None => json!({"error": "say which team key"}),
+                    },
+                    ("set", "slack") => match field("channel") {
+                        Some(c) => { self.connect_cmd(&["slack", "channel", &c]); json!({"text": format!("Slack posts now go to {c}.")}) }
+                        None => json!({"error": "say which channel"}),
+                    },
+                    ("disconnect", s @ ("linear" | "slack")) => {
+                        self.connect_cmd(&[s, "off"]);
+                        json!({"text": format!("{s} disconnected; its key is gone from the keychain.")})
+                    }
+                    ("disconnect", "github") => json!({"text": "kiln doesn't own the GitHub sign-in; the user can run `gh auth logout` to end it."}),
+                    _ => json!({"error": "action is status, connect, disconnect or set; service is github, linear, slack or mcp"}),
+                }
+            }
             "card" => {
                 if self.threads[i].delegated.is_some() || self.threads[i].meta.lane.is_some() {
                     return json!({"error": "only a room's own agent can bring the user a card"});
@@ -3724,6 +3835,10 @@ impl App {
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(s) if self.secret_for.is_some() => {
+                self.secret_buf.push_str(s.trim());
+                self.dirty = true;
+            }
             Event::Paste(s) => {
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
                 // Dragging files into the terminal pastes their paths; images become attachments.
@@ -3862,6 +3977,9 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if self.secret_for.is_some() {
+            return self.secret_key(k);
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         if self.welcome && k.code == KeyCode::Char('/') && !ctrl && !alt {
@@ -4829,6 +4947,20 @@ impl App {
                     self.slash(&format!("new {name}"));
                 }
             }
+            Hit::Link(svc) => {
+                let l = self.linked.clone().unwrap_or_default();
+                let done = match svc { "github" => !l.github.is_empty(), "linear" => l.linear, _ => l.slack.is_some() };
+                if done && svc != "github" {
+                    let line = l.describe().lines().find(|x| x.to_lowercase().starts_with(svc)).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.say(format!("{line} · to remove it, tell an agent \"disconnect {svc}\""));
+                } else {
+                    match self.start_link(svc) {
+                        Ok(m) if svc == "github" => self.say(m),
+                        Ok(_) => {}
+                        Err(e) => self.say(e),
+                    }
+                }
+            }
             Hit::ConnectDocs => {
                 if let Some(url) = self.connection.and_then(|i| self.installed.get(i)).and_then(|(name,_)| crate::connect::docs(name)) {
                     #[cfg(target_os = "macos")]
@@ -5631,6 +5763,8 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "grep" => "Grep",
         "glob" => "Glob",
         "ls" => "LS",
+        "connect" => "connections",
+        "card" => "card",
         _ => return (title, detail),
     };
     let detail = if bare == "agent_wait" { String::new() } else { detail };

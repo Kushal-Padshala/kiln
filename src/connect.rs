@@ -25,6 +25,8 @@ pub fn login(name: &str) -> Option<(&'static str, &'static [&'static str])> {
         "claude" => Some(("claude", &["auth", "login", "--claudeai"])),
         "codex" => Some(("codex", &["login"])),
         "opencode" => Some(("opencode", &["auth", "login"])),
+        // GitHub for issues and PRs: gh owns the browser sign-in and the token.
+        "github" => Some(("gh", &["auth", "login", "--web", "--git-protocol", "https"])),
         _ => None,
     }
 }

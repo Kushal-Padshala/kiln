@@ -384,6 +384,76 @@ fn slack_post(text: &str) -> Result<String, String> {
     if v["ok"].as_bool() == Some(true) { Ok(format!("posted to {ch}")) } else { Err(format!("Slack: {}", v["error"].as_str().unwrap_or("not ok"))) }
 }
 
+// ---------- status ----------
+
+/// What's connected, for the welcome rows, the `connect` tool and /connect.
+/// Built off the UI thread: `gh auth status` takes a moment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Linked {
+    /// Signed-in gh accounts.
+    pub github: Vec<String>,
+    /// This folder's repo and the account kiln uses for it.
+    pub repo: Option<(String, String)>,
+    pub linear: bool,
+    pub linear_team: Option<String>,
+    /// "webhook" or "bot".
+    pub slack: Option<&'static str>,
+    pub slack_channel: Option<String>,
+    /// The person's MCP servers and whether each is on in kiln.
+    pub mcp: Vec<(String, bool)>,
+}
+
+pub fn linked(cwd: &Path) -> Linked {
+    let c = config();
+    let github = gh_accounts();
+    let repo = if github.is_empty() { None } else { gh_who(cwd) };
+    Linked {
+        github,
+        repo,
+        linear: secret("linear").is_some(),
+        linear_team: c.linear_team.map(|t| t.1),
+        slack: secret("slack").map(|s| if s.starts_with("https://") { "webhook" } else { "bot" }),
+        slack_channel: c.slack_channel.clone(),
+        mcp: user_mcp().into_iter().map(|(k, _)| { let on = c.mcp_on.contains(&k); (k, on) }).collect(),
+    }
+}
+
+impl Linked {
+    /// One line per service, in words a person (or an agent relaying to one) can use.
+    pub fn describe(&self) -> String {
+        let gh = match (&self.repo, self.github.is_empty()) {
+            (_, true) => "GitHub   not connected".to_string(),
+            (Some((repo, a)), _) => format!("GitHub   connected · {repo} as {a}"),
+            (None, _) => format!("GitHub   connected as {} · this folder has no GitHub remote", self.github.join(", ")),
+        };
+        let lin = match (self.linear, &self.linear_team) {
+            (true, Some(k)) => format!("Linear   connected · team {k}"),
+            (true, None) => "Linear   connected · no team chosen yet".into(),
+            _ => "Linear   not connected".into(),
+        };
+        let sl = match self.slack {
+            Some("webhook") => "Slack    connected (incoming webhook)".to_string(),
+            Some(_) => format!("Slack    connected (bot) · channel {}", self.slack_channel.as_deref().unwrap_or("not set")),
+            None => "Slack    not connected".into(),
+        };
+        let mcp = if self.mcp.is_empty() {
+            "MCP      none found in ~/.claude.json".to_string()
+        } else {
+            let v: Vec<String> = self.mcp.iter().map(|(k, on)| format!("{}{k}", if *on { "● " } else { "○ " })).collect();
+            format!("MCP      {}", v.join("  "))
+        };
+        format!("{gh}\n{lin}\n{sl}\n{mcp}")
+    }
+}
+
+/// What the person pastes for a service, and where to get it.
+pub fn key_prompt(service: &str) -> (&'static str, &'static str) {
+    match service {
+        "linear" => ("Linear API key", "Linear › Settings › Security & access › Personal API keys"),
+        _ => ("Slack webhook URL or xoxb- bot token", "api.slack.com/apps › your app › Incoming Webhooks"),
+    }
+}
+
 // ---------- the user's own MCP servers ----------
 
 /// MCP servers from ~/.claude.json (name, config), for the Connect list.
@@ -483,6 +553,26 @@ mod tests {
     #[test]
     fn curl_config_quotes() {
         assert_eq!(quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+    }
+
+    #[test]
+    fn describes_connections_without_secrets() {
+        let off = Linked::default().describe();
+        assert!(off.contains("GitHub   not connected") && off.contains("Linear   not connected") && off.contains("Slack    not connected"));
+        let on = Linked {
+            github: vec!["octo".into()],
+            repo: Some(("octo/demo".into(), "octo".into())),
+            linear: true,
+            linear_team: Some("ENG".into()),
+            slack: Some("bot"),
+            slack_channel: Some("#eng".into()),
+            mcp: vec![("pencil".into(), true), ("bili".into(), false)],
+        }
+        .describe();
+        assert!(on.contains("octo/demo as octo"), "{on}");
+        assert!(on.contains("team ENG") && on.contains("channel #eng"), "{on}");
+        assert!(on.contains("● pencil") && on.contains("○ bili"), "{on}");
+        assert_eq!(key_prompt("linear").0, "Linear API key");
     }
 }
 

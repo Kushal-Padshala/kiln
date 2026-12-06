@@ -135,4 +135,6 @@ pub enum Msg {
     Delegate(serde_json::Value, tokio::sync::oneshot::Sender<serde_json::Value>),
     /// A line for the person from background work (connection checks).
     Note(String),
+    /// A fresh snapshot of GitHub / Linear / Slack / MCP connections.
+    Linked(crate::integrations::Linked),
 }

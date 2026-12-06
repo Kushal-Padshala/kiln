@@ -214,7 +214,7 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
 
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
-pub const AGENT_TOOLS: [&str; 4] = ["agent_start", "agent_wait", "side_chat", "card"];
+pub const AGENT_TOOLS: [&str; 5] = ["agent_start", "agent_wait", "side_chat", "card", "connect"];
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
 /// (unless the room has full access).
 pub const PY_TOOLS: [&str; 1] = ["python"];
@@ -246,7 +246,15 @@ fn agent_tools() -> Value {
             "question":{"type":"string","description":"One line, answerable yes or no."},
             "facts":{"type":"array","items":{"type":"string"},"description":"Up to four short facts the user needs to decide."},
             "recommend":{"type":"string","description":"What you'd do, in a few words."}},
-          "required":["question"]}}
+          "required":["question"]}},
+        {"name":"connect","description":"See or change which outside tools kiln is connected to: GitHub, Linear, Slack, and the user's own MCP servers. Use when the user asks to connect, link, hook up, sign in to, set up or disconnect one of them, or asks what's connected. Never ask the user for a key, token or webhook in chat and never handle one yourself: action connect makes kiln open a hidden field (Linear, Slack) or GitHub's own browser sign-in, and kiln tells the user when it worked. After connecting Linear with several teams, or a Slack bot, ask which team or channel and call again with it.",
+         "inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":["status","connect","disconnect","set"],"description":"status: what's connected. connect: start connecting a service. disconnect: forget its key. set: choose a Linear team or Slack channel, or switch an MCP server on/off."},
+            "service":{"type":"string","enum":["github","linear","slack","mcp"]},
+            "team":{"type":"string","description":"set, linear: the team key, e.g. ENG."},
+            "channel":{"type":"string","description":"set, slack: e.g. #eng."},
+            "server":{"type":"string","description":"set, mcp: the server's name; toggles it for claude rooms."}},
+          "required":["action"]}}
     ])
 }
 

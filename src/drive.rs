@@ -158,7 +158,9 @@ pub const KILN_HINT: &str = "You are running inside kiln, which lets the user wo
 they are signed in to (claude, codex, agy and others). Through the kiln tools you can hand a task to another agent \
 and get its answer back (agent_start; kiln sends you the reply when it finishes), and open a side chat or fork of this conversation on any \
 agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
-chat with another agent, use these tools; don't do that agent's part yourself.";
+chat with another agent, use these tools; don't do that agent's part yourself. \
+When the user wants to connect, set up or check GitHub, Linear, Slack or their MCP servers, use the connect tool: \
+kiln collects keys in a hidden field, so never ask for a key or token in chat.";
 
 /// kiln's own system prompt: kiln is the harness, the CLI only carries the model calls.
 pub fn system(cwd: &std::path::Path, model: &str, own_tools: bool) -> String {

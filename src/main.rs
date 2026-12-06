@@ -211,10 +211,15 @@ async fn run() -> anyhow::Result<()> {
                     terminal.resize(ratatui::layout::Rect::new(0, 0, width, height))?;
                     events = EventStream::new();
                     app.flash = None;
-                    if !status.is_ok_and(|s| s.success()) {
+                    let ok = status.as_ref().is_ok_and(|s| s.success());
+                    if !ok {
                         app.flash = Some(("Sign-in did not complete. Retry or check the provider CLI.".into(), Instant::now()));
                     }
                     app.refresh_connections();
+                    app.refresh_linked();
+                    if name == "github" && ok {
+                        app.flash = Some(("GitHub connected · agents can now file issues and open PRs".into(), Instant::now()));
+                    }
                     last_draw = Instant::now() - FRAME;
                     continue;
                 }
