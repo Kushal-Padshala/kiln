@@ -44,6 +44,8 @@ pub enum Hit {
     /// The side panel's + (its Open list) and × (close it).
     DockNew,
     DockClose,
+    /// Fold or unfold a tool run or a thought in a room.
+    Fold { room: usize, block: usize },
     ResizePane { x: u16, width: u16 },
     Compare,
     CancelCompare,
@@ -191,6 +193,12 @@ impl Trail {
 }
 
 pub struct Thread {
+    /// Finished tool runs and thinking fold to one line; these blocks are unfolded.
+    pub open: std::collections::HashSet<usize>,
+    /// ctrl-t: every fold in the room open.
+    pub open_all: bool,
+    /// How each block was last folded, so a change re-renders just that block.
+    fold_sig: Vec<u64>,
     /// Fresh room: the composer sits centred until the first message.
     pub hero: bool,
     /// When the composer started gliding down from the centre.
@@ -328,6 +336,7 @@ impl Thread {
         let n = blocks.len();
         Thread {
             hero: false, glide_at: None,
+            open: Default::default(), open_all: false, fold_sig: Vec::new(),
             generation: 0, handoff: None,
             meta,
             turns: blocks.iter().filter(|b| matches!(b, Block::User(_))).count(),
@@ -428,6 +437,17 @@ impl Thread {
         self.cache.truncate(n);
         self.heights.truncate(n);
         self.dirty_from = self.dirty_from.min(n);
+    }
+
+    /// Block `i` now folds as `sig`: re-render it if that changed (not a content change: nothing to save).
+    pub fn refold(&mut self, i: usize, sig: u64) {
+        if self.fold_sig.len() < self.blocks.len() {
+            self.fold_sig.resize(self.blocks.len(), 0);
+        }
+        if i < self.fold_sig.len() && self.fold_sig[i] != sig {
+            self.fold_sig[i] = sig;
+            self.vers[i] += 1;
+        }
     }
 
     fn touch(&mut self, i: usize) {
@@ -4572,6 +4592,14 @@ impl App {
                 self.cursor = s;
             }
             KeyCode::Char('j') if ctrl => self.insert('\n'),
+            KeyCode::Char('t') if ctrl => {
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.open_all = !t.open_all;
+                    t.open.clear();
+                    let msg = if t.open_all { "every step and thought open · ctrl-t folds them" } else { "steps and thoughts folded · click one to open it" };
+                    self.say(msg);
+                }
+            }
             KeyCode::Char('l') if ctrl => self.lane_step(),
             KeyCode::Char('y') if ctrl => self.copy_last(),
             KeyCode::Char('\\') if ctrl => self.toggle_panel(),
@@ -5472,6 +5500,17 @@ impl App {
             Hit::RoomAct(k) => self.room_act(k),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
             Hit::DockNew => self.open_dock(),
+            Hit::Fold { room, block } => {
+                if let Some(t) = self.threads.get_mut(room) {
+                    if t.open_all {
+                        // Folding one while all are open: open the rest individually.
+                        t.open_all = false;
+                        t.open = (0..t.blocks.len()).filter(|&k| k != block).collect();
+                    } else if !t.open.remove(&block) {
+                        t.open.insert(block);
+                    }
+                }
+            }
             Hit::DockClose => self.toggle_dock(),
             Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),

@@ -5,6 +5,7 @@ Prompt commands (first word):
   stream N R   N tokens at R tokens/s (R=0: as fast as possible)
   big [R]      ~50 KB markdown reply with code fences, R chunks/s (default: as fast as possible)
   tools K      K tool calls, then a short reply
+  work K       a long thought, K tool calls (mcp-style titles), a thought, a reply
   code         a short reply with two fenced code blocks
   plan         sends an ACP plan, advancing one step at a time
   ask          asks permission for a command, then replies with the answer
@@ -129,6 +130,19 @@ for line in sys.stdin:
                     got = o.get("optionId") or o.get("outcome", "?")
                     break
             chunk(sid, "answer: " + got)
+        elif cmd == "work":
+            def thought(t):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}}})
+            thought("I should map the project before changing anything. " * 6 + "\n\nStart with the entry point, then the store, then the UI layer.")
+            verbs = ["read", "read", "grep", "read", "ls", "glob"]
+            for i in range(int(text[1]) if len(text) > 1 else 8):
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": f"w{i}", "title": f"run mcp kiln {verbs[i % len(verbs)]}", "status": "completed",
+                    "rawInput": {"path": f"src/file{i}.rs"},
+                    "content": [{"type": "content", "content": {"type": "text", "text": "line\n" * 3}}]}}})
+            thought("The harness bridges MCP tools over a unix socket; the kernel holds python state between calls.")
+            chunk(sid, "Here is how it fits together.")
         elif cmd == "tools":
             for i in range(int(text[1]) if len(text) > 1 else 5):
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {

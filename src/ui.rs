@@ -205,6 +205,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if let Some(button) = app.hovered_control() {
         let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
+        // Sky half-blocks under a highlight would turn into bright bars: flatten them first.
+        flatten_sky(f.buffer_mut(), button);
         if app.menu.is_some() {
             f.buffer_mut().set_style(button, Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
         } else {
@@ -1579,8 +1581,17 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let open = app.todo_open(&project);
     let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
     let app_auto = app.auto_of(i);
+    let docked = app.dock_open();
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
+    // The side panel, always one click away (⌘\ or ctrl-\ too).
+    if t.meta.parent.is_none() && !matches!(mode, Tabs::Panel) {
+        if docked {
+            lead.push((" ◧ panel × ".into(), hs.fg(pal.ink), Hit::DockClose));
+        } else {
+            lead.push((" ◧ panel ".into(), hs.fg(pal.dim), Hit::DockNew));
+        }
+    }
     if t.busy && t.meta.lane.is_none() {
         lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
     }
@@ -1674,6 +1685,11 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             app.hits.push((button, Hit::Type((*draft).into())));
         }
     }
+    // Finished tool runs and thoughts fold to one line each; a click opens them.
+    let plan = fold_plan(t);
+    for (k, f) in plan.iter().enumerate() {
+        t.refold(k, f.sig());
+    }
     // The live dig line under the last block while the agent works.
     let live = t.busy || t.starting;
     let view = body.height as usize;
@@ -1686,7 +1702,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         let mut sum = 0;
         for k in (from..n).rev() {
             let streaming = t.busy && k + 1 == n;
-            sum += t.height(k, width, streaming, |b| render_block(b, width, pal, hue, spine), |s| md::render(s, width as usize, pal)) + gap_before(&t.blocks, k);
+            sum += t.height(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal)) + gap_before(&t.blocks, k);
         }
         sum
     };
@@ -1714,7 +1730,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         if matches!(t.blocks[top], Block::User(_)) {
             tn -= 1;
         }
-        let h = t.height(top, width, streaming, |b| render_block(b, width, pal, hue, spine), |s| md::render(s, width as usize, pal))
+        let h = t.height(top, width, streaming, |b| render_fold(b, &plan[top], width, pal, hue, spine), |s| md::render(s, width as usize, pal))
             + gap_before(&t.blocks, top);
         acc += h;
         vis.push((top, h));
@@ -1756,7 +1772,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         // Code blocks in replies copy on click: count runs of code lines.
         let reply = matches!(t.blocks[k], Block::Assistant(_));
         let label = if spine { spine_label(&t.blocks, k, &who, hue, pal) } else { None };
-        let lines = t.lines(k, width, streaming, |b| render_block(b, width, pal, hue, spine), |s| md::render(s, width as usize, pal));
+        let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
         let (j0, j1) = (start.saturating_sub(line_no).min(h), (end - line_no).min(h));
         for j in j0..j1 {
@@ -1772,6 +1788,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
                         buf.set_string((rx + g).saturating_sub(w + 2), y, text, *st);
                     }
                 }
+            }
+            if j == gap && plan[k].folds() {
+                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Fold { room: i, block: k }));
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
@@ -1872,6 +1891,11 @@ fn tool_verb(title: &str) -> String {
     let last = title.rsplit("__").next().unwrap_or(title);
     let last = last.rsplit('.').next().unwrap_or(last);
     let v = last.replace('_', " ");
+    // ACP agents title MCP calls "run mcp <server> <tool>": the tool is the verb.
+    let v = match v.strip_prefix("run mcp ").or_else(|| v.strip_prefix("mcp ")) {
+        Some(rest) => rest.split_once(' ').map_or(rest, |(_, tool)| tool).to_string(),
+        None => v,
+    };
     match v.as_str() {
         "toolsearch" => "load tool".into(),
         "sendmessage" => "message".into(),
@@ -1910,6 +1934,139 @@ fn spine_label(blocks: &[Block], k: usize, who: &str, hue: Color, pal: &Pal) -> 
         }
         Block::Notice(_) => Some(("·".into(), 0, Style::new().fg(pal.haze))),
         Block::Error(_) => Some(("error".into(), 0, Style::new().fg(pal.ember).add_modifier(Modifier::BOLD))),
+    }
+}
+
+/// How a block shows in the transcript.
+enum Fold {
+    Show,
+    /// Inside a folded run of tools: no lines.
+    Hide,
+    /// First of a run of finished tools: one summary line (and the run, when open).
+    Head { n: usize, summary: String, failed: usize, open: bool },
+    /// A finished thought: one line, or all of it when open.
+    Think { open: bool },
+}
+
+impl Fold {
+    fn sig(&self) -> u64 {
+        match self {
+            Fold::Show => 0,
+            Fold::Hide => 1,
+            Fold::Think { open } => 2 + *open as u64,
+            Fold::Head { n, failed, open, .. } => 4 + *open as u64 + ((*n as u64) << 8) + ((*failed as u64) << 32),
+        }
+    }
+    fn folds(&self) -> bool {
+        matches!(self, Fold::Head { .. } | Fold::Think { .. })
+    }
+}
+
+/// Runs of three or more finished tools fold into one line; so does every
+/// thought once the next thing arrives. What's still happening stays open.
+fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
+    let n = t.blocks.len();
+    let open = |k: usize| t.open_all || t.open.contains(&k);
+    let mut plan: Vec<Fold> = (0..n).map(|_| Fold::Show).collect();
+    let mut k = 0;
+    while k < n {
+        match &t.blocks[k] {
+            Block::Thinking(_) => {
+                if !(t.busy && k + 1 == n) {
+                    plan[k] = Fold::Think { open: open(k) };
+                }
+                k += 1;
+            }
+            Block::Tool { .. } => {
+                let a = k;
+                while k < n && matches!(t.blocks[k], Block::Tool { .. }) {
+                    k += 1;
+                }
+                let run = &t.blocks[a..k];
+                let running = run.iter().any(|b| matches!(b, Block::Tool { state: ToolState::Running, .. }));
+                if run.len() >= 3 && !running && !(t.busy && k == n) {
+                    let mut counts: Vec<(String, usize)> = Vec::new();
+                    let mut failed = 0;
+                    for b in run {
+                        if let Block::Tool { title, state, .. } = b {
+                            let v = tool_verb(title);
+                            match counts.iter_mut().find(|c| c.0 == v) {
+                                Some(c) => c.1 += 1,
+                                None => counts.push((v, 1)),
+                            }
+                            failed += usize::from(matches!(state, ToolState::Failed));
+                        }
+                    }
+                    counts.sort_by(|x, y| y.1.cmp(&x.1));
+                    let summary = counts.iter().map(|(v, c)| if *c > 1 { format!("{v} {c}") } else { v.clone() }).collect::<Vec<_>>().join(" · ");
+                    let o = open(a);
+                    plan[a] = Fold::Head { n: run.len(), summary, failed, open: o };
+                    for p in plan.iter_mut().take(k).skip(a + 1) {
+                        *p = if o { Fold::Show } else { Fold::Hide };
+                    }
+                }
+            }
+            _ => k += 1,
+        }
+    }
+    plan
+}
+
+fn render_fold(b: &Block, f: &Fold, width: u16, pal: &Pal, hue: Color, spine: bool) -> Vec<Line<'static>> {
+    let w = width as usize;
+    let lead = if spine { "" } else { "  " };
+    match f {
+        Fold::Show => render_block(b, width, pal, hue, spine),
+        Fold::Hide => Vec::new(),
+        Fold::Head { n, summary, failed, open } => {
+            let arrow = if *open { "▾" } else { "▸" };
+            let head = format!("{lead}{arrow} {n} steps  ");
+            let mut spans = vec![Span::styled(head.clone(), Style::new().fg(mix(pal.ink, pal.dim, 0.3)))];
+            let mut room = w.saturating_sub(head.width());
+            if *failed > 0 {
+                let f = format!("{failed} failed · ");
+                room = room.saturating_sub(f.width());
+                spans.push(Span::styled(f, Style::new().fg(pal.ember)));
+            }
+            let tail = if *open { "fold".to_string() } else { summary.clone() };
+            spans.push(Span::styled(fit(&tail, room), Style::new().fg(pal.dim)));
+            let mut out = vec![Line::from(spans)];
+            if *open {
+                out.extend(render_block(b, width, pal, hue, spine));
+            }
+            out
+        }
+        Fold::Think { open } => {
+            let Block::Thinking(text) = b else { return render_block(b, width, pal, hue, spine) };
+            let st = Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC);
+            let words = text.split_whitespace().count();
+            if !*open {
+                let flat = one_line(text, 100_000);
+                let tag = format!("  {words} words");
+                let room = w.saturating_sub(lead.width() + 2 + tag.width());
+                return vec![Line::from(vec![
+                    Span::styled(format!("{lead}▸ "), Style::new().fg(pal.dim)),
+                    Span::styled(fit(flat.trim(), room), st),
+                    Span::styled(tag, Style::new().fg(pal.haze)),
+                ])];
+            }
+            let mut out = vec![Line::from(vec![
+                Span::styled(format!("{lead}▾ "), Style::new().fg(pal.dim)),
+                Span::styled(format!("{words} words · fold"), Style::new().fg(pal.haze)),
+            ])];
+            for para in text.split('\n') {
+                if para.trim().is_empty() {
+                    out.push(Line::default());
+                    continue;
+                }
+                let spans = vec![Span::styled(para.trim_end().to_string(), st)];
+                out.extend(md::wrap(&spans, w.saturating_sub(2), Span::styled("  ", st), Span::styled("  ", st)));
+            }
+            while out.last().is_some_and(|l| l.spans.is_empty()) {
+                out.pop();
+            }
+            out
+        }
     }
 }
 
@@ -2626,6 +2783,21 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         hits.push((row, Hit::RoomAct(k)));
     }
     app.hits.extend(hits);
+}
+
+/// Turn sky half-blocks in `r` into plain cells of their average colour, so a
+/// style laid over them (a highlight, a menu) can't light their top half.
+fn flatten_sky(buf: &mut Buffer, r: Rect) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                if c.symbol() == "▀" || c.symbol().chars().next().is_some_and(|ch| ('\u{2800}'..='\u{28FF}').contains(&ch)) {
+                    let flat = mix(c.fg, c.bg, 0.5);
+                    c.set_char(' ').set_bg(flat);
+                }
+            }
+        }
+    }
 }
 
 fn put(buf: &mut Buffer, r: Rect, text: &str, style: Style) {
