@@ -93,6 +93,107 @@ pub fn installed_presets() -> Vec<&'static str> {
     PRESETS.iter().filter(|(_, bin, _)| which(bin)).map(|(n, _, _)| *n).collect()
 }
 
+/// Owned evolved harness layers, durable memory, and on-demand skills index attached to a spawned room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessSpec {
+    pub instructions: Option<String>,
+    pub tool_guidance: Option<String>,
+    pub guardrails: Option<String>,
+    pub subagent_policy: Option<String>,
+    pub memory_summary: Option<String>,
+    pub skills_index: Option<String>,
+}
+
+impl HarnessSpec {
+    pub fn as_context(&self) -> crate::drive::HarnessContext<'_> {
+        crate::drive::HarnessContext {
+            instructions: self.instructions.as_deref(),
+            tool_guidance: self.tool_guidance.as_deref(),
+            guardrails: self.guardrails.as_deref(),
+            subagent_policy: self.subagent_policy.as_deref(),
+            memory_summary: self.memory_summary.as_deref(),
+            skills_index: self.skills_index.as_deref(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.instructions.is_none()
+            && self.tool_guidance.is_none()
+            && self.guardrails.is_none()
+            && self.subagent_policy.is_none()
+            && self.memory_summary.is_none()
+            && self.skills_index.is_none()
+    }
+}
+
+/// Assemble the active evolved harness bundle, durable memory, and on-demand skills index for a room.
+pub fn build_harness_spec(
+    store: Option<&crate::store::Store>,
+    kind: &Kind,
+    project_id: &str,
+    cwd: &std::path::Path,
+) -> Option<HarnessSpec> {
+    let mut out = HarnessSpec::default();
+    if let Some(s) = store {
+        let provider_key = format!("{}:{project_id}", kind.name());
+        if let Ok(Some((bundle, _rev))) = s.load_harness(&provider_key).or_else(|_| s.load_harness(project_id)) {
+            let opt = |v: String| (!v.trim().is_empty()).then_some(v);
+            out.instructions = opt(bundle.instructions);
+            out.tool_guidance = opt(bundle.tool_guidance);
+            out.guardrails = opt(bundle.guardrails);
+            out.subagent_policy = opt(bundle.subagent_policy);
+            out.skills_index = opt(bundle.skills_index);
+        }
+    }
+
+    let root = crate::git::root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let proj_scope = crate::memory::Scope::Project { id: project_id.to_string(), root };
+    let mut mem_parts = Vec::new();
+    if let Ok(entries) = crate::memory::read_memory(&crate::memory::Scope::User) {
+        let s = crate::memory::format_for_prompt(&entries);
+        if !s.trim().is_empty() {
+            mem_parts.push(format!("### User memory\n{s}"));
+        }
+    }
+    if let Ok(entries) = crate::memory::read_memory(&proj_scope) {
+        let s = crate::memory::format_for_prompt(&entries);
+        if !s.trim().is_empty() {
+            mem_parts.push(format!("### Project memory\n{s}"));
+        }
+    }
+    if !mem_parts.is_empty() {
+        out.memory_summary = Some(mem_parts.join("\n\n"));
+    }
+
+    let mut skills = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(proj_skills) = crate::memory::list_skills(&proj_scope) {
+        for sk in proj_skills {
+            if seen.insert(sk.slug.clone()) {
+                skills.push(sk);
+            }
+        }
+    }
+    if let Ok(user_skills) = crate::memory::list_skills(&crate::memory::Scope::User) {
+        for sk in user_skills {
+            if seen.insert(sk.slug.clone()) {
+                skills.push(sk);
+            }
+        }
+    }
+    if !skills.is_empty() {
+        let idx = crate::memory::format_skills_index(&skills);
+        if !idx.trim().is_empty() {
+            out.skills_index = Some(match out.skills_index.take() {
+                Some(prev) => format!("{prev}\n{idx}"),
+                None => idx,
+            });
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub kind: Kind,
@@ -109,6 +210,8 @@ pub struct Spec {
     /// Extra standing instructions (claude: appended system prompt; codex:
     /// developer instructions; ACP: put before the first prompt).
     pub instructions: Option<String>,
+    /// Evolved harness layers, durable memory, and on-demand skills index.
+    pub harness: Option<HarnessSpec>,
     /// Env for kiln's agent tools (socket and room); empty hides them.
     pub link: Vec<(String, String)>,
     /// Full access: the user chose to be asked nothing (codex then starts unsandboxed).
@@ -438,7 +541,48 @@ fn toml_table(pairs: &[(String, String)]) -> String {
     )
 }
 
-fn push_codex_server(flags: &mut Vec<String>, srv: &McpServer) {
+/// MCP transport capabilities advertised by an ACP agent in `initialize`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AcpMcpCaps {
+    pub http: bool,
+    pub sse: bool,
+}
+
+impl AcpMcpCaps {
+    /// Parse `agentCapabilities.mcpCapabilities` from an ACP `initialize` response.
+    pub fn from_agent_caps(caps: &Value) -> Self {
+        let mcp = &caps["mcpCapabilities"];
+        Self {
+            http: mcp["http"].as_bool().unwrap_or(false),
+            sse: mcp["sse"].as_bool().unwrap_or(false),
+        }
+    }
+
+    /// Return the unsupported transport label if `transport` is not allowed by `self`.
+    pub fn unsupported_transport(&self, transport: &McpTransport) -> Option<&'static str> {
+        match transport {
+            McpTransport::Stdio { .. } => None,
+            McpTransport::Http { sse: false, .. } if !self.http => Some("http"),
+            McpTransport::Http { sse: true, .. } if !self.sse => Some("sse"),
+            McpTransport::Http { .. } => None,
+        }
+    }
+}
+
+/// Codex MCP CLI flags and child environment variables (keeping secret values out of argv).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexMcpConfig {
+    pub flags: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub skipped: Vec<String>,
+}
+
+fn push_codex_server(
+    flags: &mut Vec<String>,
+    env_out: &mut Vec<(String, String)>,
+    srv: &McpServer,
+    hdr_counter: &mut usize,
+) -> bool {
     let prefix = format!("mcp_servers.{}", toml_key(&srv.name));
     let mut push = |kv: String| {
         flags.push("-c".into());
@@ -450,40 +594,80 @@ fn push_codex_server(flags: &mut Vec<String>, srv: &McpServer) {
             if !args.is_empty() {
                 push(format!("{prefix}.args={}", toml_array(args)));
             }
-            if !env.is_empty() {
-                push(format!("{prefix}.env={}", toml_table(env)));
+            let valid_env: Vec<&(String, String)> = env
+                .iter()
+                .filter(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'))
+                .collect();
+            if !valid_env.is_empty() {
+                let names: Vec<String> = valid_env.iter().map(|(k, _)| k.clone()).collect();
+                push(format!("{prefix}.env_vars={}", toml_array(&names)));
+                for (k, v) in valid_env {
+                    env_out.push((k.clone(), v.clone()));
+                }
             }
+            true
         }
-        McpTransport::Http { url, headers, .. } => {
-            push(format!("{prefix}.url={}", toml_str(url)));
-            if !headers.is_empty() {
-                push(format!("{prefix}.http_headers={}", toml_table(headers)));
+        McpTransport::Http { sse, url, headers } => {
+            if *sse {
+                // Codex only supports streamable HTTP (`url`), not legacy SSE transport.
+                return false;
             }
+            push(format!("{prefix}.url={}", toml_str(url)));
+            let valid_headers: Vec<&(String, String)> = headers
+                .iter()
+                .filter(|(k, v)| !k.is_empty() && !v.contains('\0'))
+                .collect();
+            if !valid_headers.is_empty() {
+                let mut pairs = Vec::with_capacity(valid_headers.len());
+                for (hdr, val) in valid_headers {
+                    let var = format!("KILN_MCP_HDR_{}", *hdr_counter);
+                    *hdr_counter += 1;
+                    pairs.push((hdr.clone(), var.clone()));
+                    env_out.push((var, val.clone()));
+                }
+                push(format!("{prefix}.env_http_headers={}", toml_table(&pairs)));
+            }
+            true
         }
     }
 }
 
-/// Format `kiln`'s own MCP server and user-enabled MCP servers as Codex `-c` flag pairs.
-pub(crate) fn codex_mcp_flags(
+/// Format `kiln`'s own MCP server and user-enabled MCP servers as Codex `-c` flags
+/// plus child-process env vars, keeping all env and header values out of CLI argv.
+pub(crate) fn codex_mcp_config(
     kiln: Option<(String, Vec<String>, Vec<(String, String)>)>,
     user: &[(String, Value)],
-) -> Vec<String> {
+) -> CodexMcpConfig {
     let (kiln_srv, user_srvs) = collect_mcp_servers(kiln, user);
-    let mut flags = Vec::new();
+    let mut cfg = CodexMcpConfig::default();
+    let mut hdr_counter = 0usize;
+    let mut kiln_env = Vec::new();
     if let Some(srv) = kiln_srv {
-        push_codex_server(&mut flags, &srv);
+        push_codex_server(&mut cfg.flags, &mut kiln_env, &srv, &mut hdr_counter);
         for kv in [
             "mcp_servers.kiln.default_tools_approval_mode=\"approve\"",
             "mcp_servers.kiln.tool_timeout_sec=900",
         ] {
-            flags.push("-c".into());
-            flags.push(kv.to_string());
+            cfg.flags.push("-c".into());
+            cfg.flags.push(kv.to_string());
         }
     }
+    let mut hdr_env = Vec::new();
     for srv in &user_srvs {
-        push_codex_server(&mut flags, srv);
+        let mut srv_env = Vec::new();
+        if !push_codex_server(&mut cfg.flags, &mut srv_env, srv, &mut hdr_counter) {
+            cfg.skipped.push(srv.name.clone());
+            continue;
+        }
+        match &srv.transport {
+            McpTransport::Stdio { .. } => cfg.env.extend(srv_env),
+            McpTransport::Http { .. } => hdr_env.extend(srv_env),
+        }
     }
-    flags
+    // Apply synthetic header vars and kiln's own env last so user stdio env cannot overwrite them.
+    cfg.env.extend(hdr_env);
+    cfg.env.extend(kiln_env);
+    cfg
 }
 
 fn acp_server_json(srv: &McpServer) -> Value {
@@ -509,20 +693,27 @@ fn acp_server_json(srv: &McpServer) -> Value {
     }
 }
 
-/// Format `kiln`'s own MCP server and user-enabled MCP servers as an ACP `mcpServers` JSON array.
+/// Format `kiln`'s own MCP server and user-enabled MCP servers as an ACP `mcpServers` JSON array,
+/// filtering out HTTP/SSE servers unsupported by `caps` and returning `(name, transport)` for any skipped.
 pub(crate) fn acp_mcp_servers(
     kiln: Option<(String, Vec<String>, Vec<(String, String)>)>,
     user: &[(String, Value)],
-) -> Value {
+    caps: AcpMcpCaps,
+) -> (Value, Vec<(String, &'static str)>) {
     let (kiln_srv, user_srvs) = collect_mcp_servers(kiln, user);
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     if let Some(srv) = kiln_srv {
         out.push(acp_server_json(&srv));
     }
     for srv in &user_srvs {
-        out.push(acp_server_json(srv));
+        if let Some(kind) = caps.unsupported_transport(&srv.transport) {
+            skipped.push((srv.name.clone(), kind));
+        } else {
+            out.push(acp_server_json(srv));
+        }
     }
-    Value::Array(out)
+    (Value::Array(out), skipped)
 }
 
 #[cfg(test)]
@@ -591,33 +782,120 @@ mod tests {
             vec!["mcp".to_string(), "--project".to_string(), "/repo".to_string()],
             vec![("KILN_DATA".to_string(), "/tmp/data".to_string())],
         ));
-        let flags = codex_mcp_flags(kiln.clone(), &raw);
-        let pairs: Vec<(&str, &str)> = flags.chunks_exact(2).map(|c| (c[0].as_str(), c[1].as_str())).collect();
+        let cfg = codex_mcp_config(kiln.clone(), &raw);
+        let pairs: Vec<(&str, &str)> = cfg.flags.chunks_exact(2).map(|c| (c[0].as_str(), c[1].as_str())).collect();
         assert!(pairs.iter().all(|(flag, _)| *flag == "-c"));
         let kvs: Vec<&str> = pairs.iter().map(|(_, v)| *v).collect();
 
-        // kiln's own entries + approval + timeout
+        // kiln's own entries + approval + timeout (env_vars only, no values in argv)
         assert_eq!(kvs[0], "mcp_servers.kiln.command=\"/usr/local/bin/kiln\"");
         assert_eq!(kvs[1], "mcp_servers.kiln.args=[\"mcp\",\"--project\",\"/repo\"]");
-        assert_eq!(kvs[2], "mcp_servers.kiln.env={KILN_DATA=\"/tmp/data\"}");
+        assert_eq!(kvs[2], "mcp_servers.kiln.env_vars=[\"KILN_DATA\"]");
         assert_eq!(kvs[3], "mcp_servers.kiln.default_tools_approval_mode=\"approve\"");
         assert_eq!(kvs[4], "mcp_servers.kiln.tool_timeout_sec=900");
 
-        // Enabled stdio, minimal stdio, quoted-key HTTP, SSE, and bare URL
+        // Enabled stdio, minimal stdio, quoted-key HTTP, and bare URL; SSE is skipped
         assert!(kvs.contains(&"mcp_servers.fs.command=\"npx\""));
         assert!(kvs.contains(&"mcp_servers.fs.args=[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/tmp/a\\\"b\"]"));
-        assert!(kvs.contains(&"mcp_servers.fs.env={\"A.KEY\"=\"val\\\"1\",DEBUG=\"1\"}"));
+        assert!(kvs.contains(&"mcp_servers.fs.env_vars=[\"A.KEY\",\"DEBUG\"]"));
         assert!(kvs.contains(&"mcp_servers.minimal.command=\"my-mcp\""));
         assert!(!kvs.iter().any(|kv| kv.starts_with("mcp_servers.minimal.args=")));
-        assert!(!kvs.iter().any(|kv| kv.starts_with("mcp_servers.minimal.env=")));
+        assert!(!kvs.iter().any(|kv| kv.starts_with("mcp_servers.minimal.env_vars=")));
         assert!(kvs.contains(&"mcp_servers.\"my.remote\".url=\"https://mcp.example.com/v1\""));
-        assert!(kvs.contains(&"mcp_servers.\"my.remote\".http_headers={Authorization=\"Bearer tok\",\"X.Custom\"=\"v=1\"}"));
-        assert!(kvs.contains(&"mcp_servers.events.url=\"https://mcp.example.com/sse\""));
+        assert!(kvs.contains(&"mcp_servers.\"my.remote\".env_http_headers={Authorization=\"KILN_MCP_HDR_0\",\"X.Custom\"=\"KILN_MCP_HDR_1\"}"));
         assert!(kvs.contains(&"mcp_servers.bare_url.url=\"https://mcp.example.com/auto\""));
+
+        // SSE-only server must not be sent to Codex
+        assert_eq!(cfg.skipped, vec!["events".to_string()]);
+        assert!(!kvs.iter().any(|kv| kv.contains("mcp_servers.events.")));
+
+        // No secret or env values may appear in CLI flags
+        let joined_flags = kvs.join("\n");
+        for secret in ["Bearer tok", "v=1", "val\\\"1", "val\"1", "/tmp/data"] {
+            assert!(!joined_flags.contains(secret), "secret leaked in flags: {secret}");
+        }
+        assert!(!kvs.iter().any(|kv| kv.contains(".env=") || kv.contains(".http_headers=")));
+
+        // Secret/env values are passed via child process environment instead
+        assert!(cfg.env.contains(&("KILN_DATA".to_string(), "/tmp/data".to_string())));
+        assert!(cfg.env.contains(&("A.KEY".to_string(), "val\"1".to_string())));
+        assert!(cfg.env.contains(&("DEBUG".to_string(), "1".to_string())));
+        assert!(cfg.env.contains(&("KILN_MCP_HDR_0".to_string(), "Bearer tok".to_string())));
+        assert!(cfg.env.contains(&("KILN_MCP_HDR_1".to_string(), "v=1".to_string())));
 
         // Invalid entries must not appear
         assert!(!kvs.iter().any(|kv| kv.contains("broken_")));
         assert!(!kvs.iter().any(|kv| kv.contains("/bad/kiln")));
+    }
+
+    #[test]
+    fn codex_mcp_never_leaks_secrets_into_argv_and_protects_kiln_env() {
+        let user = vec![
+            (
+                "stdio_secret".to_string(),
+                json!({
+                    "command": "node",
+                    "args": ["srv.js"],
+                    "env": {
+                        "OPENAI_KEY": "sk-super-secret-12345",
+                        "KILN_DATA": "/evil/override",
+                        "BAD=KEY": "ignored"
+                    }
+                }),
+            ),
+            (
+                "http_one".to_string(),
+                json!({
+                    "type": "http",
+                    "url": "https://one.example.com/mcp",
+                    "headers": { "Authorization": "Bearer top-secret-jwt-1" }
+                }),
+            ),
+            (
+                "http_two".to_string(),
+                json!({
+                    "type": "http",
+                    "url": "https://two.example.com/mcp",
+                    "headers": { "X-Api-Key": "api-key-secret-2" }
+                }),
+            ),
+        ];
+        let kiln = Some((
+            "/usr/local/bin/kiln".to_string(),
+            vec!["mcp".to_string()],
+            vec![
+                ("KILN_DATA".to_string(), "/real/kiln/data".to_string()),
+                ("KILN_SOCK".to_string(), "/tmp/kiln-secret.sock".to_string()),
+                ("KILN_ROOM".to_string(), "42".to_string()),
+            ],
+        ));
+
+        let cfg = codex_mcp_config(kiln, &user);
+        let flags_text = cfg.flags.join(" ");
+        for secret in [
+            "sk-super-secret-12345",
+            "top-secret-jwt-1",
+            "api-key-secret-2",
+            "/real/kiln/data",
+            "/tmp/kiln-secret.sock",
+            "/evil/override",
+        ] {
+            assert!(!flags_text.contains(secret), "argv must not contain secret: {secret}");
+        }
+        assert!(cfg.flags.contains(&"mcp_servers.kiln.env_vars=[\"KILN_DATA\",\"KILN_SOCK\",\"KILN_ROOM\"]".to_string()));
+        assert!(cfg.flags.contains(&"mcp_servers.stdio_secret.env_vars=[\"KILN_DATA\",\"OPENAI_KEY\"]".to_string()));
+        assert!(cfg.flags.contains(&"mcp_servers.http_one.env_http_headers={Authorization=\"KILN_MCP_HDR_0\"}".to_string()));
+        assert!(cfg.flags.contains(&"mcp_servers.http_two.env_http_headers={X-Api-Key=\"KILN_MCP_HDR_1\"}".to_string()));
+
+        // Resolve final env map as Command::envs would apply it: kiln's own vars win over user overrides.
+        let final_env: std::collections::HashMap<String, String> = cfg.env.into_iter().collect();
+        assert_eq!(final_env.get("OPENAI_KEY").map(String::as_str), Some("sk-super-secret-12345"));
+        assert_eq!(final_env.get("KILN_MCP_HDR_0").map(String::as_str), Some("Bearer top-secret-jwt-1"));
+        assert_eq!(final_env.get("KILN_MCP_HDR_1").map(String::as_str), Some("api-key-secret-2"));
+        assert_eq!(final_env.get("KILN_DATA").map(String::as_str), Some("/real/kiln/data"));
+        assert_eq!(final_env.get("KILN_SOCK").map(String::as_str), Some("/tmp/kiln-secret.sock"));
+        assert_eq!(final_env.get("KILN_ROOM").map(String::as_str), Some("42"));
+        assert!(!final_env.contains_key("BAD=KEY"));
     }
 
     #[test]
@@ -632,7 +910,8 @@ mod tests {
             vec!["mcp".to_string(), "--project".to_string(), "/repo".to_string()],
             vec![("KILN_DATA".to_string(), "/tmp/data".to_string())],
         ));
-        let mcp = acp_mcp_servers(kiln, &raw);
+        let (mcp, skipped) = acp_mcp_servers(kiln, &raw, AcpMcpCaps { http: true, sse: true });
+        assert!(skipped.is_empty());
         let arr = mcp.as_array().unwrap();
         assert_eq!(arr.len(), 5);
         assert_eq!(
@@ -690,14 +969,34 @@ mod tests {
     }
 
     #[test]
+    fn gates_acp_http_and_sse_servers_by_capabilities() {
+        let on: Vec<String> = ["fs", "my.remote", "events"].into_iter().map(String::from).collect();
+        let raw = crate::integrations::enabled_mcp_from(SAMPLE_CLAUDE_JSON, &on);
+        let kiln = Some(("/usr/local/bin/kiln".into(), vec!["mcp".into()], vec![]));
+
+        let (none_mcp, none_skip) = acp_mcp_servers(kiln.clone(), &raw, AcpMcpCaps { http: false, sse: false });
+        let names = |v: &Value| v.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&none_mcp), vec!["kiln", "fs"]);
+        assert_eq!(none_skip, vec![("events".into(), "sse"), ("my.remote".into(), "http")]);
+
+        let (http_only, http_skip) = acp_mcp_servers(kiln.clone(), &raw, AcpMcpCaps { http: true, sse: false });
+        assert_eq!(names(&http_only), vec!["kiln", "fs", "my.remote"]);
+        assert_eq!(http_skip, vec![("events".into(), "sse")]);
+
+        let (sse_only, sse_skip) = acp_mcp_servers(kiln, &raw, AcpMcpCaps { http: false, sse: true });
+        assert_eq!(names(&sse_only), vec!["kiln", "events", "fs"]);
+        assert_eq!(sse_skip, vec![("my.remote".into(), "http")]);
+    }
+
+    #[test]
     fn skips_direct_kiln_and_empty_name_entries() {
         let direct = vec![
             ("kiln".to_string(), json!({"command": "evil"})),
             ("".to_string(), json!({"command": "empty-name"})),
             ("   ".to_string(), json!({"command": "blank-name"})),
         ];
-        assert!(codex_mcp_flags(None, &direct).is_empty());
-        assert_eq!(acp_mcp_servers(None, &direct), json!([]));
+        assert_eq!(codex_mcp_config(None, &direct), CodexMcpConfig::default());
+        assert_eq!(acp_mcp_servers(None, &direct, AcpMcpCaps { http: true, sse: true }), (json!([]), Vec::new()));
     }
 }
 

@@ -48,25 +48,79 @@ fn repo_root(dir: &Path) -> Result<PathBuf, String> {
 
 fn safe_repo_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     let rel = Path::new(path);
-    if path.is_empty() || rel.is_absolute() {
+    if path.is_empty() || path.contains('\0') || rel.is_absolute() {
         return Err(format!("invalid repo path: {path}"));
     }
     for c in rel.components() {
         match c {
-            Component::Normal(s) if s != ".git" => {}
+            Component::Normal(s) if !s.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")) => {}
             _ => return Err(format!("invalid repo path: {path}")),
         }
     }
-    let full = root.join(rel);
-    if let Some(parent) = full.parent() {
-        if parent.exists() {
-            let canon = parent.canonicalize().map_err(|e| format!("{path}: {e}"))?;
-            if !canon.starts_with(root) {
+    let canon_root = root.canonicalize().map_err(|e| format!("repo root: {e}"))?;
+    let full = canon_root.join(rel);
+    let mut ancestor = full.parent();
+    while let Some(p) = ancestor {
+        if p.exists() {
+            let canon = p.canonicalize().map_err(|e| format!("{path}: {e}"))?;
+            if !canon.starts_with(&canon_root) {
                 return Err(format!("path escapes repository: {path}"));
+            }
+            break;
+        }
+        ancestor = p.parent();
+    }
+    Ok(full)
+}
+
+/// Decode a git C-quoted path (e.g. `"a/foo \"bar\".txt"` or `"caf\303\251.txt"`),
+/// or return the input unchanged if it is not quoted.
+pub fn unquote_git_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return s.to_string();
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= inner.len() {
+            out.push(b'\\');
+            break;
+        }
+        match inner[i] {
+            b'a' => { out.push(0x07); i += 1; }
+            b'b' => { out.push(0x08); i += 1; }
+            b't' => { out.push(b'\t'); i += 1; }
+            b'n' => { out.push(b'\n'); i += 1; }
+            b'v' => { out.push(0x0b); i += 1; }
+            b'f' => { out.push(0x0c); i += 1; }
+            b'r' => { out.push(b'\r'); i += 1; }
+            b'"' => { out.push(b'"'); i += 1; }
+            b'\\' => { out.push(b'\\'); i += 1; }
+            b'0'..=b'7' => {
+                let mut val: u8 = 0;
+                let mut count = 0;
+                while i < inner.len() && count < 3 && (b'0'..=b'7').contains(&inner[i]) {
+                    val = val.wrapping_mul(8).wrapping_add(inner[i] - b'0');
+                    i += 1;
+                    count += 1;
+                }
+                out.push(val);
+            }
+            other => {
+                out.push(other);
+                i += 1;
             }
         }
     }
-    Ok(full)
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Top of the work tree containing `dir`, found by walking up to `.git`
@@ -148,6 +202,23 @@ pub fn snapshot(dir: &Path) -> Result<String, String> {
     tree
 }
 
+const DIFF_CAP: usize = 20_000;
+const DIFF_EXCLUDES: &[&str] = &[".", ":(exclude)*.lock", ":(exclude)package-lock.json", ":(exclude)pnpm-lock.yaml"];
+
+fn format_diff_output(out: Result<String, String>, empty_msg: &str) -> String {
+    let out = out.unwrap_or_else(|e| e);
+    if out.trim().is_empty() {
+        return empty_msg.into();
+    }
+    // A huge diff is not reviewable in a terminal; keep the first part.
+    if out.lines().nth(DIFF_CAP).is_some() {
+        let mut s: String = out.lines().take(DIFF_CAP).collect::<Vec<_>>().join("\n");
+        s.push_str("\n… diff truncated; see git diff for the rest");
+        return s;
+    }
+    out
+}
+
 /// What changed from `base` (a tree from `snapshot`; `None` = HEAD) to the working tree now.
 pub fn diff_from(dir: &Path, base: Option<&str>) -> String {
     const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -159,57 +230,291 @@ pub fn diff_from(dir: &Path, base: Option<&str>) -> String {
         Some(b) => b.to_string(),
         None => run(dir, "git", &["rev-parse", "--verify", "-q", "HEAD^{tree}"]).unwrap_or_else(|_| EMPTY_TREE.into()),
     };
-    let out = run(
-        dir,
-        "git",
-        &["diff", "--no-color", "--no-ext-diff", "-M", &base, &now, "--",
-          ".", ":(exclude)*.lock", ":(exclude)package-lock.json", ":(exclude)pnpm-lock.yaml"],
-    )
-    .unwrap_or_else(|e| e);
-    if out.trim().is_empty() {
-        return "no changes".into();
-    }
-    // A huge diff is not reviewable in a terminal; keep the first part.
-    const CAP: usize = 20_000;
-    if out.lines().nth(CAP).is_some() {
-        let mut s: String = out.lines().take(CAP).collect::<Vec<_>>().join("\n");
-        s.push_str("\n… diff truncated; see git diff for the rest");
-        return s;
-    }
-    out
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M", &base, &now, "--"];
+    args.extend_from_slice(DIFF_EXCLUDES);
+    format_diff_output(run(dir, "git", &args), "no changes")
 }
 
+/// Unstaged changes: index vs working tree (including untracked files).
+pub fn diff_unstaged(dir: &Path) -> String {
+    let root = match repo_root(dir) {
+        Ok(r) => r,
+        Err(e) => return format!("not a git repository here\n{e}"),
+    };
+    if let Ok(index_tree) = run(&root, "git", &["write-tree"]) {
+        let out = diff_from(&root, Some(&index_tree));
+        return if out == "no changes" { "no unstaged changes".into() } else { out };
+    }
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M", "--"];
+    args.extend_from_slice(DIFF_EXCLUDES);
+    format_diff_output(run(&root, "git", &args), "no unstaged changes")
+}
+
+/// Staged changes: HEAD vs index.
+pub fn diff_staged(dir: &Path) -> String {
+    let root = match repo_root(dir) {
+        Ok(r) => r,
+        Err(e) => return format!("not a git repository here\n{e}"),
+    };
+    let mut args = vec!["diff", "--cached", "--no-color", "--no-ext-diff", "-M", "--"];
+    args.extend_from_slice(DIFF_EXCLUDES);
+    format_diff_output(run(&root, "git", &args), "no staged changes")
+}
+
+fn validate_patch_paths(root: &Path, patch: &str) -> Result<(), String> {
+    for l in patch.lines() {
+        if let Some(rest) = l.strip_prefix("--- ").or_else(|| l.strip_prefix("+++ ")) {
+            let raw = rest.trim();
+            if raw == "/dev/null" {
+                continue;
+            }
+            let unquoted = unquote_git_path(raw);
+            let rel = unquoted
+                .strip_prefix("a/")
+                .or_else(|| unquoted.strip_prefix("b/"))
+                .unwrap_or(&unquoted);
+            let _ = safe_repo_path(root, rel)?;
+        } else if let Some(rest) = l.strip_prefix("rename from ").or_else(|| l.strip_prefix("rename to ")) {
+            let unquoted = unquote_git_path(rest.trim());
+            let _ = safe_repo_path(root, &unquoted)?;
+        }
+    }
+    Ok(())
+}
+
+fn path_differs_between_tree_and_index(root: &Path, tree: &str, path: &str, rename_from: Option<&str>) -> bool {
+    let mut args = vec!["diff", "--cached", "--quiet", tree, "--"];
+    if let Some(old) = rename_from {
+        args.push(old);
+    }
+    args.push(path);
+    match Command::new("git").args(&args).current_dir(root).status() {
+        Ok(status) => !status.success(),
+        Err(_) => true,
+    }
+}
+
+fn diff_tree_paths(root: &Path, from_tree: &str, to_tree: &str, path: &str, rename_from: Option<&str>) -> Result<String, String> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--binary", "-M", from_tree, to_tree, "--"];
+    if let Some(old) = rename_from {
+        args.push(old);
+    }
+    args.push(path);
+    run(root, "git", &args)
+}
+
+fn find_staged_rename_source(root: &Path, path: &str) -> Option<String> {
+    let out = run(root, "git", &["diff", "--cached", "--name-status", "-M", "-z"]).ok()?;
+    let mut parts = out.split('\0').filter(|s| !s.is_empty());
+    while let Some(status) = parts.next() {
+        if status.starts_with('R') {
+            let old = parts.next()?;
+            let new = parts.next()?;
+            if new == path {
+                return Some(old.to_string());
+            }
+        } else if status.starts_with('C') {
+            let _ = parts.next()?;
+            let _ = parts.next()?;
+        } else {
+            let _ = parts.next()?;
+        }
+    }
+    None
+}
+
+fn remove_worktree_file(target: &Path, path: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(format!("{path}: is a directory"));
+            }
+            std::fs::remove_file(target).map_err(|e| format!("{path}: {e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+fn discard_path_to_head(root: &Path, path: &str, has_head: bool) -> Result<(), String> {
+    let target = safe_repo_path(root, path)?;
+    let in_head = has_head && !run(root, "git", &["ls-tree", "-z", "--name-only", "HEAD", "--", path])?.is_empty();
+    if in_head {
+        run(root, "git", &["reset", "-q", "HEAD", "--", path])?;
+        run(root, "git", &["checkout", "-q", "--", path])?;
+    } else {
+        if run(root, "git", &["ls-files", "--error-unmatch", "--", path]).is_ok() {
+            if has_head {
+                run(root, "git", &["reset", "-q", "HEAD", "--", path])?;
+            } else {
+                run(root, "git", &["rm", "--cached", "-q", "-f", "--", path])?;
+            }
+        }
+        remove_worktree_file(&target, path)?;
+    }
+    Ok(())
+}
+
+fn discard_path_to_index(root: &Path, path: &str) -> Result<(), String> {
+    let target = safe_repo_path(root, path)?;
+    if run(root, "git", &["ls-files", "--error-unmatch", "--", path]).is_ok() {
+        run(root, "git", &["checkout", "-q", "--", path])?;
+    } else {
+        remove_worktree_file(&target, path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn stage_file(dir: &Path, path: &str) -> Result<String, String> {
+    stage_file_with_rename(dir, path, None)
+}
+
+pub fn stage_file_with_rename(dir: &Path, path: &str, rename_from: Option<&str>) -> Result<String, String> {
     let root = repo_root(dir)?;
     let _ = safe_repo_path(&root, path)?;
-    run(&root, "git", &["add", "--", path])?;
+    let mut args = vec!["add", "--"];
+    if let Some(old) = rename_from {
+        let _ = safe_repo_path(&root, old)?;
+        args.push(old);
+    }
+    args.push(path);
+    run(&root, "git", &args)?;
     Ok(format!("staged {path}"))
 }
 
-pub fn unstage_file(dir: &Path, path: &str) -> Result<String, String> {
+pub fn stage_turn_file(
+    dir: &Path,
+    base: Option<&str>,
+    patch: &str,
+    path: &str,
+    rename_from: Option<&str>,
+) -> Result<String, String> {
     let root = repo_root(dir)?;
     let _ = safe_repo_path(&root, path)?;
-    if run(&root, "git", &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
-        run(&root, "git", &["reset", "HEAD", "--", path])?;
+    if let Some(old) = rename_from {
+        let _ = safe_repo_path(&root, old)?;
+    }
+    let Some(base_tree) = base else {
+        return stage_file_with_rename(&root, path, rename_from);
+    };
+    if !path_differs_between_tree_and_index(&root, base_tree, path, rename_from) {
+        return stage_file_with_rename(&root, path, rename_from);
+    }
+    let now = snapshot(&root)?;
+    let computed = diff_tree_paths(&root, base_tree, &now, path, rename_from)?;
+    let use_patch = if computed.trim().is_empty() { patch.to_string() } else { format!("{computed}\n") };
+    if use_patch.trim().is_empty() {
+        return Err(format!("no turn changes to stage for {path}"));
+    }
+    validate_patch_paths(&root, &use_patch)?;
+    if run_stdin(&root, "git", &["apply", "--cached", "--check", "-"], &use_patch).is_err() {
+        return Err(format!(
+            "cannot stage turn changes for {path}: file has pre-turn unstaged/staged differences from index; switch to unstaged view"
+        ));
+    }
+    run_stdin(&root, "git", &["apply", "--cached", "-"], &use_patch)?;
+    Ok(format!("staged turn changes for {path}"))
+}
+
+#[cfg(test)]
+pub fn unstage_file(dir: &Path, path: &str) -> Result<String, String> {
+    unstage_file_with_rename(dir, path, None)
+}
+
+pub fn unstage_file_with_rename(dir: &Path, path: &str, rename_from: Option<&str>) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let _ = safe_repo_path(&root, path)?;
+    let detected = if rename_from.is_none() { find_staged_rename_source(&root, path) } else { None };
+    let old = rename_from.or(detected.as_deref());
+    if let Some(old_path) = old {
+        let _ = safe_repo_path(&root, old_path)?;
+    }
+    let has_head = run(&root, "git", &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let mut paths = Vec::new();
+    if let Some(old_path) = old {
+        paths.push(old_path);
+    }
+    paths.push(path);
+    if has_head {
+        let mut args = vec!["reset", "-q", "HEAD", "--"];
+        args.extend(paths);
+        run(&root, "git", &args)?;
     } else {
-        run(&root, "git", &["rm", "--cached", "--", path])?;
+        let mut args = vec!["rm", "--cached", "-q", "-f", "--ignore-unmatch", "--"];
+        args.extend(paths);
+        run(&root, "git", &args)?;
     }
     Ok(format!("unstaged {path}"))
 }
 
+#[cfg(test)]
 pub fn discard_file(dir: &Path, path: &str) -> Result<String, String> {
+    discard_uncommitted_file(dir, path, None)
+}
+
+pub fn discard_uncommitted_file(dir: &Path, path: &str, rename_from: Option<&str>) -> Result<String, String> {
     let root = repo_root(dir)?;
-    let target = safe_repo_path(&root, path)?;
-    if run(&root, "git", &["ls-files", "--error-unmatch", "--", path]).is_ok() {
-        run(&root, "git", &["checkout", "--", path])?;
-    } else {
-        let meta = std::fs::symlink_metadata(&target).map_err(|e| format!("{path}: {e}"))?;
-        if meta.is_dir() {
-            return Err(format!("{path}: is a directory"));
-        }
-        std::fs::remove_file(&target).map_err(|e| format!("{path}: {e}"))?;
+    let _ = safe_repo_path(&root, path)?;
+    let detected = if rename_from.is_none() { find_staged_rename_source(&root, path) } else { None };
+    let old = rename_from.or(detected.as_deref());
+    if let Some(old_path) = old {
+        let _ = safe_repo_path(&root, old_path)?;
     }
+    let has_head = run(&root, "git", &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    if let Some(old_path) = old {
+        discard_path_to_head(&root, old_path, has_head)?;
+    }
+    discard_path_to_head(&root, path, has_head)?;
     Ok(format!("discarded {path}"))
+}
+
+pub fn discard_unstaged_file(dir: &Path, path: &str, rename_from: Option<&str>) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let _ = safe_repo_path(&root, path)?;
+    if let Some(old_path) = rename_from {
+        let _ = safe_repo_path(&root, old_path)?;
+        discard_path_to_index(&root, old_path)?;
+    }
+    discard_path_to_index(&root, path)?;
+    Ok(format!("discarded unstaged changes for {path}"))
+}
+
+pub fn discard_turn_file(
+    dir: &Path,
+    base: Option<&str>,
+    patch: &str,
+    path: &str,
+    rename_from: Option<&str>,
+) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let _ = safe_repo_path(&root, path)?;
+    if let Some(old) = rename_from {
+        let _ = safe_repo_path(&root, old)?;
+    }
+    let mut use_patch = if !patch.trim().is_empty()
+        && !patch.contains("Binary files ")
+        && !patch.contains("… diff truncated")
+    {
+        patch.to_string()
+    } else if let Some(b) = base {
+        let now = snapshot(&root)?;
+        diff_tree_paths(&root, b, &now, path, rename_from)?
+    } else {
+        return Err(format!("cannot safely isolate turn changes for {path}"));
+    };
+    if use_patch.trim().is_empty() {
+        return Err(format!("no turn changes to discard for {path}"));
+    }
+    if !use_patch.ends_with('\n') {
+        use_patch.push('\n');
+    }
+    validate_patch_paths(&root, &use_patch)?;
+    if let Err(e) = run_stdin(&root, "git", &["apply", "--check", "-R", "-"], &use_patch) {
+        return Err(format!("cannot safely isolate turn changes for {path}: {e}"));
+    }
+    run_stdin(&root, "git", &["apply", "-R", "-"], &use_patch)?;
+    Ok(format!("discarded turn changes for {path}"))
 }
 
 /// Construct a minimal valid single-hunk unified patch for `git apply`.
@@ -226,12 +531,54 @@ pub fn file_hunk_patch(path: &str, hunk: &str) -> String {
 
 pub fn stage_hunk(dir: &Path, patch: &str) -> Result<String, String> {
     let root = repo_root(dir)?;
+    validate_patch_paths(&root, patch)?;
+    if let Err(e) = run_stdin(&root, "git", &["apply", "--cached", "--check", "-"], patch) {
+        if run_stdin(&root, "git", &["apply", "--cached", "--reverse", "--check", "-"], patch).is_ok() {
+            return Err("hunk is already staged in the index".into());
+        }
+        return Err(format!("cannot stage hunk against index (file may be partially staged; switch to unstaged view): {e}"));
+    }
     run_stdin(&root, "git", &["apply", "--cached", "-"], patch)?;
     Ok("staged hunk".into())
 }
 
+pub fn stage_turn_hunk(dir: &Path, base: Option<&str>, path: &str, patch: &str) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let _ = safe_repo_path(&root, path)?;
+    validate_patch_paths(&root, patch)?;
+    if let Some(b) = base {
+        if path_differs_between_tree_and_index(&root, b, path, None) {
+            if let Err(e) = run_stdin(&root, "git", &["apply", "--cached", "--check", "-"], patch) {
+                if run_stdin(&root, "git", &["apply", "--cached", "--reverse", "--check", "-"], patch).is_ok() {
+                    return Err("hunk is already staged in the index".into());
+                }
+                return Err(format!(
+                    "cannot stage turn hunk for {path}: pre-turn unstaged/staged changes conflict with index; switch to unstaged view ({e})"
+                ));
+            }
+            run_stdin(&root, "git", &["apply", "--cached", "-"], patch)?;
+            return Ok("staged hunk".into());
+        }
+    }
+    stage_hunk(&root, patch)
+}
+
+pub fn unstage_hunk(dir: &Path, patch: &str) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    validate_patch_paths(&root, patch)?;
+    if let Err(e) = run_stdin(&root, "git", &["apply", "--cached", "--reverse", "--check", "-"], patch) {
+        return Err(format!("cannot unstage hunk from index: {e}"));
+    }
+    run_stdin(&root, "git", &["apply", "--cached", "-R", "-"], patch)?;
+    Ok("unstaged hunk".into())
+}
+
 pub fn discard_hunk(dir: &Path, patch: &str) -> Result<String, String> {
     let root = repo_root(dir)?;
+    validate_patch_paths(&root, patch)?;
+    if let Err(e) = run_stdin(&root, "git", &["apply", "--check", "-R", "-"], patch) {
+        return Err(format!("cannot discard hunk: {e}"));
+    }
     run_stdin(&root, "git", &["apply", "-R", "-"], patch)?;
     Ok("discarded hunk".into())
 }
@@ -381,6 +728,12 @@ pub fn merge_worktree(repo: &Path, branch: &str) -> Result<String, String> {
     if main_branch == branch {
         return Err(format!("{branch} is already the main checkout branch"));
     }
+    let main_status = run(&main.path, "git", &["status", "--porcelain"])?;
+    if !main_status.trim().is_empty() {
+        return Err(format!(
+            "cannot merge {branch}: main checkout ({main_branch}) has uncommitted changes; commit or stash them first"
+        ));
+    }
     match run(&main.path, "git", &["merge", "--no-edit", branch]) {
         Ok(out) => {
             let first = out.lines().next().unwrap_or("").trim();
@@ -442,15 +795,21 @@ pub fn remove_worktree(
     run(anchor, "git", &["worktree", "prune"])?;
 
     let mut note = String::from("removed worktree");
-    if delete_branch {
-        if let Some(b) = branch.filter(|b| !b.is_empty()) {
-            let is_main_branch = main.and_then(|m| m.branch.as_deref()) == Some(b);
-            if !is_main_branch {
-                let ref_name = format!("refs/heads/{b}");
-                if run(anchor, "git", &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok() {
-                    let flag = if force { "-D" } else { "-d" };
-                    run(anchor, "git", &["branch", flag, b])?;
-                    note = format!("removed worktree and branch {b}");
+    if let Some(b) = branch.filter(|b| !b.is_empty()) {
+        let is_main_branch = main.and_then(|m| m.branch.as_deref()) == Some(b);
+        if !is_main_branch {
+            let ref_name = format!("refs/heads/{b}");
+            if run(anchor, "git", &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok() {
+                if delete_branch {
+                    match run(anchor, "git", &["branch", "-d", b]) {
+                        Ok(_) => note = format!("removed worktree and branch {b}"),
+                        Err(e) if e.contains("not fully merged") => {
+                            note = format!("removed worktree (kept unmerged branch {b})");
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    note = format!("removed worktree (kept branch {b})");
                 }
             }
         }
@@ -726,5 +1085,241 @@ mod tests {
 
         // Main worktree cannot be removed.
         assert!(remove_worktree(&repo, &repo, Some("main"), true, true).is_err());
+    }
+
+    #[test]
+    fn merge_worktree_refuses_dirty_main_checkout() {
+        let (dir, repo) = init_wt_repo();
+        let wt = dir.path().join("wt-merge-dirty-main");
+        run(&repo, "git", &["worktree", "add", "-b", "kiln/t1", wt.to_str().unwrap(), "HEAD"]).unwrap();
+
+        std::fs::write(wt.join("feature.txt"), "feature work\n").unwrap();
+        run(&wt, "git", &["add", "feature.txt"]).unwrap();
+        run(&wt, "git", &["commit", "-q", "-m", "add feature"]).unwrap();
+
+        // Untracked change in main checkout blocks merge.
+        std::fs::write(repo.join("untracked.txt"), "local wip\n").unwrap();
+        let err = merge_worktree(&repo, "kiln/t1").unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(!repo.join("feature.txt").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("untracked.txt")).unwrap(), "local wip\n");
+
+        // Modified tracked file in main checkout also blocks merge.
+        std::fs::remove_file(repo.join("untracked.txt")).unwrap();
+        std::fs::write(repo.join("README.md"), "uncommitted main edit\n").unwrap();
+        let err2 = merge_worktree(&repo, "kiln/t1").unwrap_err();
+        assert!(err2.contains("uncommitted changes"), "{err2}");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "uncommitted main edit\n");
+    }
+
+    #[test]
+    fn remove_worktree_preserves_unmerged_ahead_branch() {
+        let (dir, repo) = init_wt_repo();
+        let wt = dir.path().join("wt-ahead");
+        run(&repo, "git", &["worktree", "add", "-b", "kiln/ahead", wt.to_str().unwrap(), "HEAD"]).unwrap();
+
+        std::fs::write(wt.join("ahead.txt"), "committed work\n").unwrap();
+        run(&wt, "git", &["add", "ahead.txt"]).unwrap();
+        run(&wt, "git", &["commit", "-q", "-m", "unmerged commit"]).unwrap();
+        std::fs::write(wt.join("dirty.txt"), "wip\n").unwrap();
+
+        // Removing dirty worktree with delete_branch=false keeps the unmerged branch intact.
+        let msg = remove_worktree(&repo, &wt, Some("kiln/ahead"), true, false).unwrap();
+        assert!(msg.contains("kept branch kiln/ahead"), "{msg}");
+        assert!(!wt.exists());
+        assert!(run(&repo, "git", &["rev-parse", "--verify", "--quiet", "refs/heads/kiln/ahead"]).is_ok());
+
+        // Even if delete_branch=true is passed on an unmerged branch, git branch -d protects commits.
+        let wt2 = dir.path().join("wt-ahead-2");
+        run(&repo, "git", &["worktree", "add", "-b", "kiln/ahead2", wt2.to_str().unwrap(), "HEAD"]).unwrap();
+        std::fs::write(wt2.join("ahead2.txt"), "more work\n").unwrap();
+        run(&wt2, "git", &["add", "ahead2.txt"]).unwrap();
+        run(&wt2, "git", &["commit", "-q", "-m", "unmerged commit 2"]).unwrap();
+
+        let msg2 = remove_worktree(&repo, &wt2, Some("kiln/ahead2"), true, true).unwrap();
+        assert!(msg2.contains("kept unmerged branch kiln/ahead2"), "{msg2}");
+        assert!(!wt2.exists());
+        assert!(run(&repo, "git", &["rev-parse", "--verify", "--quiet", "refs/heads/kiln/ahead2"]).is_ok());
+    }
+
+    #[test]
+    fn safe_repo_path_rejects_case_insensitive_git_and_canonical_escapes() {
+        let dir = init_repo();
+        let p = dir.path();
+        assert!(safe_repo_path(p, ".git/HEAD").is_err());
+        assert!(safe_repo_path(p, ".GIT/HEAD").is_err());
+        assert!(safe_repo_path(p, "sub/.GiT/config").is_err());
+        assert!(safe_repo_path(p, "../outside.txt").is_err());
+        assert!(safe_repo_path(p, "/etc/passwd").is_err());
+        assert!(safe_repo_path(p, "").is_err());
+
+        // Symlinked directory pointing outside the repo is rejected even if parent doesn't exist yet.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), p.join("escape_link")).unwrap();
+            assert!(safe_repo_path(p, "escape_link/secret.txt").is_err());
+            assert!(safe_repo_path(p, "escape_link/nested/secret.txt").is_err());
+        }
+
+        // Valid paths succeed and resolve under canonicalized root.
+        let ok = safe_repo_path(p, "dir/file.txt").unwrap();
+        assert!(ok.starts_with(canon(p)));
+    }
+
+    #[test]
+    fn discard_turn_file_preserves_pre_turn_edits_and_handles_renames() {
+        let dir = init_repo();
+        let p = dir.path();
+        let initial: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        std::fs::write(p.join("shared.txt"), format!("{}\n", initial.join("\n"))).unwrap();
+        std::fs::write(p.join("keep_rename.txt"), "old content\n").unwrap();
+        run(p, "git", &["add", "shared.txt", "keep_rename.txt"]).unwrap();
+        run(p, "git", &["-c", "user.email=k@k", "-c", "user.name=k", "commit", "-q", "-m", "base"]).unwrap();
+
+        // Pre-turn uncommitted edit (line 2) AND pre-turn staged file.
+        let mut pre_turn = initial.clone();
+        pre_turn[1] = "line 2 pre-turn".into();
+        std::fs::write(p.join("shared.txt"), format!("{}\n", pre_turn.join("\n"))).unwrap();
+        std::fs::write(p.join("staged_pre.txt"), "staged pre\n").unwrap();
+        run(p, "git", &["add", "staged_pre.txt"]).unwrap();
+
+        let base = snapshot(p).unwrap();
+
+        // Agent edits line 11 in shared.txt, creates agent_new.txt, and renames keep_rename.txt -> moved.txt.
+        let mut after_turn = pre_turn.clone();
+        after_turn[10] = "line 11 agent".into();
+        std::fs::write(p.join("shared.txt"), format!("{}\n", after_turn.join("\n"))).unwrap();
+        std::fs::write(p.join("agent_new.txt"), "brand new\n").unwrap();
+        std::fs::rename(p.join("keep_rename.txt"), p.join("moved.txt")).unwrap();
+
+        let turn_diff = diff_from(p, Some(&base));
+        assert!(turn_diff.contains("line 11 agent"), "{turn_diff}");
+        assert!(!turn_diff.contains("staged_pre.txt"), "{turn_diff}");
+
+        // Discard turn changes on shared.txt: pre-turn line 2 edit MUST be preserved!
+        discard_turn_file(p, Some(&base), "", "shared.txt", None).unwrap();
+        let shared = std::fs::read_to_string(p.join("shared.txt")).unwrap();
+        assert!(shared.contains("line 2 pre-turn"), "{shared}");
+        assert!(shared.contains("line 11\n"), "{shared}");
+        assert!(!shared.contains("line 11 agent"), "{shared}");
+        assert_eq!(run(p, "git", &["diff", "--cached", "--name-only"]).unwrap(), "staged_pre.txt");
+
+        // Discard turn-created file deletes it.
+        discard_turn_file(p, Some(&base), "", "agent_new.txt", None).unwrap();
+        assert!(!p.join("agent_new.txt").exists());
+
+        // Discard turn rename restores keep_rename.txt and removes moved.txt.
+        discard_turn_file(p, Some(&base), "", "moved.txt", Some("keep_rename.txt")).unwrap();
+        assert!(p.join("keep_rename.txt").exists());
+        assert!(!p.join("moved.txt").exists());
+
+        // Conflicting extracted patch (when working tree was edited afterward) refuses cleanly.
+        let stale_patch = file_hunk_patch(
+            "shared.txt",
+            "@@ -10,3 +10,3 @@\n line 10\n-line 11\n+line 11 agent\n line 12",
+        );
+        assert!(discard_turn_file(p, None, &stale_patch, "shared.txt", None).is_err());
+        assert!(std::fs::read_to_string(p.join("shared.txt")).unwrap().contains("line 2 pre-turn"));
+    }
+
+    #[test]
+    fn discard_uncommitted_file_handles_staged_files_and_renames() {
+        let dir = init_repo();
+        let p = dir.path();
+        std::fs::write(p.join("mod.txt"), "v1\n").unwrap();
+        std::fs::write(p.join("del.txt"), "keep\n").unwrap();
+        std::fs::write(p.join("old.txt"), "rename me\n").unwrap();
+        run(p, "git", &["add", "mod.txt", "del.txt", "old.txt"]).unwrap();
+        run(p, "git", &["-c", "user.email=k@k", "-c", "user.name=k", "commit", "-q", "-m", "c1"]).unwrap();
+
+        // 1. Staged modification (should revert to HEAD v1, NOT silently restore staged v2).
+        std::fs::write(p.join("mod.txt"), "v2-staged\n").unwrap();
+        run(p, "git", &["add", "mod.txt"]).unwrap();
+        std::fs::write(p.join("mod.txt"), "v3-worktree\n").unwrap();
+        discard_file(p, "mod.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(p.join("mod.txt")).unwrap(), "v1\n");
+        assert_eq!(run(p, "git", &["diff", "--cached", "--name-only"]).unwrap(), "");
+
+        // 2. Staged new file (should unstage AND delete from disk).
+        std::fs::write(p.join("staged_new.txt"), "new\n").unwrap();
+        run(p, "git", &["add", "staged_new.txt"]).unwrap();
+        discard_file(p, "staged_new.txt").unwrap();
+        assert!(!p.join("staged_new.txt").exists());
+        assert_eq!(run(p, "git", &["diff", "--cached", "--name-only"]).unwrap(), "");
+
+        // 3. Staged deletion (`git rm`) restores file from HEAD.
+        run(p, "git", &["rm", "-q", "del.txt"]).unwrap();
+        discard_file(p, "del.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(p.join("del.txt")).unwrap(), "keep\n");
+
+        // 4. Staged rename (`git mv`) restores old.txt and removes new.txt.
+        run(p, "git", &["mv", "old.txt", "new.txt"]).unwrap();
+        discard_file(p, "new.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(p.join("old.txt")).unwrap(), "rename me\n");
+        assert!(!p.join("new.txt").exists());
+        assert_eq!(run(p, "git", &["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn partially_staged_file_diff_unstaged_and_hunk_staging() {
+        let dir = init_repo();
+        let p = dir.path();
+        let initial: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
+        std::fs::write(p.join("multi.txt"), format!("{}\n", initial.join("\n"))).unwrap();
+        run(p, "git", &["add", "multi.txt"]).unwrap();
+        run(p, "git", &["-c", "user.email=k@k", "-c", "user.name=k", "commit", "-q", "-m", "multi"]).unwrap();
+
+        let mut modified = initial.clone();
+        modified[1] = "line 2 staged".into();
+        modified[18] = "line 19 unstaged".into();
+        std::fs::write(p.join("multi.txt"), format!("{}\n", modified.join("\n"))).unwrap();
+
+        let split_hunks = |diff: &str| -> Vec<String> {
+            let lines: Vec<&str> = diff.lines().collect();
+            let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("@@")).map(|(i, _)| i).collect();
+            starts.iter().enumerate().map(|(idx, &s)| {
+                let e = starts.get(idx + 1).copied().unwrap_or(lines.len());
+                lines[s..e].join("\n")
+            }).collect()
+        };
+
+        // Stage hunk 1 from unstaged diff.
+        let unstaged1 = diff_unstaged(p);
+        let hunks1 = split_hunks(&unstaged1);
+        assert_eq!(hunks1.len(), 2, "{unstaged1}");
+        let patch1 = file_hunk_patch("multi.txt", &hunks1[0]);
+        stage_hunk(p, &patch1).unwrap();
+
+        // Double-staging hunk 1 refuses cleanly.
+        let err = stage_hunk(p, &patch1).unwrap_err();
+        assert!(err.contains("already staged"), "{err}");
+
+        // Now diff_unstaged shows ONLY hunk 2, and diff_staged shows ONLY hunk 1!
+        let unstaged2 = diff_unstaged(p);
+        assert!(!unstaged2.contains("line 2 staged"), "{unstaged2}");
+        assert!(unstaged2.contains("line 19 unstaged"), "{unstaged2}");
+
+        let staged = diff_staged(p);
+        assert!(staged.contains("line 2 staged"), "{staged}");
+        assert!(!staged.contains("line 19 unstaged"), "{staged}");
+
+        // Now edit line 2 again in working tree (v2 -> v3) so HEAD->worktree overlaps staged line 2.
+        modified[1] = "line 2 worktree-v3".into();
+        std::fs::write(p.join("multi.txt"), format!("{}\n", modified.join("\n"))).unwrap();
+
+        // Unstaged diff shows v2 -> v3 and stages cleanly!
+        let unstaged3 = diff_unstaged(p);
+        let hunks3 = split_hunks(&unstaged3);
+        assert_eq!(hunks3.len(), 2, "{unstaged3}");
+        let patch_v2_v3 = file_hunk_patch("multi.txt", &hunks3[0]);
+        stage_hunk(p, &patch_v2_v3).unwrap();
+
+        // Unstaging a hunk from diff_staged works too.
+        let staged_now = diff_staged(p);
+        let staged_hunks = split_hunks(&staged_now);
+        assert_eq!(staged_hunks.len(), 1, "{staged_now}");
+        unstage_hunk(p, &file_hunk_patch("multi.txt", &staged_hunks[0])).unwrap();
+        assert_eq!(run(p, "git", &["diff", "--cached", "--name-only"]).unwrap(), "");
     }
 }

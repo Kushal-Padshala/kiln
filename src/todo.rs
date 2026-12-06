@@ -215,6 +215,8 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
 pub const AGENT_TOOLS: [&str; 5] = ["agent_start", "agent_wait", "side_chat", "card", "connect"];
+/// Self-evolving durable memory and skill playbook tools (forwarded over `KILN_SOCK`).
+pub const EVOLVE_TOOLS: [&str; 2] = ["memory_manage", "skill_manage"];
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
 /// (unless the room has full access).
 pub const PY_TOOLS: [&str; 1] = ["python"];
@@ -223,7 +225,16 @@ pub const DOC_SOCK_TOOLS: [&str; 1] = ["doc_open"];
 
 /// Every tool the agents may call without their own prompt.
 pub fn allowed() -> impl Iterator<Item = &'static str> {
-    TOOLS.iter().chain(AGENT_TOOLS.iter()).chain(PY_TOOLS.iter()).chain(crate::doc::TOOLS.iter()).chain(DOC_SOCK_TOOLS.iter()).chain(crate::tools::NAMES.iter()).chain(crate::integrations::NAMES.iter()).copied()
+    TOOLS
+        .iter()
+        .chain(AGENT_TOOLS.iter())
+        .chain(EVOLVE_TOOLS.iter())
+        .chain(PY_TOOLS.iter())
+        .chain(crate::doc::TOOLS.iter())
+        .chain(DOC_SOCK_TOOLS.iter())
+        .chain(crate::tools::NAMES.iter())
+        .chain(crate::integrations::NAMES.iter())
+        .copied()
 }
 
 fn agent_tools() -> Value {
@@ -265,10 +276,14 @@ fn agent_tools() -> Value {
 
 /// One request over kiln's socket, answered with one line.
 fn ask_kiln(req: Value) -> Result<String, String> {
+    let path = std::env::var("KILN_SOCK").map_err(|_| "agent hand-off needs kiln running".to_string())?;
+    ask_kiln_at(&path, req)
+}
+
+fn ask_kiln_at(path: &str, req: Value) -> Result<String, String> {
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::net::UnixStream;
-    let path = std::env::var("KILN_SOCK").map_err(|_| "agent hand-off needs kiln running".to_string())?;
-    let mut s = UnixStream::connect(&path).map_err(|e| format!("can't reach kiln: {e}"))?;
+    let mut s = UnixStream::connect(path).map_err(|e| format!("can't reach kiln: {e}"))?;
     writeln!(s, "{req}").map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
@@ -279,27 +294,62 @@ fn ask_kiln(req: Value) -> Result<String, String> {
     }
 }
 
+fn evolve_tools() -> Value {
+    json!([
+        {"name":"memory_manage","description":"Read, list, upsert, or remove durable memory entries remembered across sessions. Keep entries concise and high-signal; avoid one-off noise. Scope defaults to 'project' (shared across rooms in this repo) or 'user' (global preferences).",
+         "inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":["read","upsert","remove","list"],"description":"Operation to perform on durable memory."},
+            "scope":{"type":"string","enum":["project","user"],"default":"project","description":"Memory scope: 'project' (default) or 'user'."},
+            "key":{"type":"string","description":"Short identifier for the memory entry (used by read, upsert, remove)."},
+            "entry":{"type":"string","description":"Concise durable memory content to store (used by upsert)."}},
+          "required":["action"]}},
+        {"name":"skill_manage","description":"List, read, create, patch, or delete evolved SKILL.md playbooks for reusable workflows. Read a skill on demand before following it; create or patch skills when a workflow is reusable across turns. Scope defaults to 'project' or 'user'.",
+         "inputSchema":{"type":"object","properties":{
+            "action":{"type":"string","enum":["list","read","create","patch","delete"],"description":"Operation to perform on skill playbooks."},
+            "scope":{"type":"string","enum":["project","user"],"default":"project","description":"Skill scope: 'project' (default) or 'user'."},
+            "name":{"type":"string","description":"Skill name/slug (used by read, create, patch, delete)."},
+            "description":{"type":"string","description":"Short summary for frontmatter (used by create)."},
+            "content":{"type":"string","description":"Full SKILL.md body or instructions (used by create)."},
+            "old":{"type":"string","description":"Exact text to replace (used by patch)."},
+            "new":{"type":"string","description":"Replacement text (used by patch)."}},
+          "required":["action"]}}
+    ])
+}
+
 fn tools() -> Value {
+    tools_for(
+        std::env::var_os("KILN_SOCK").is_some(),
+        std::env::var_os("KILN_AGENTS").is_some(),
+        std::env::var_os("KILN_TOOLS").is_some(),
+        std::env::var_os("KILN_PY").is_some(),
+    )
+}
+
+fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool) -> Value {
     let mut t = base_tools();
-    let sock = std::env::var_os("KILN_SOCK").is_some();
     if let (Some(a), Some(b)) = (t.as_array_mut(), crate::doc::schemas().as_array()) {
         a.extend(b.iter().cloned());
         if sock {
             a.push(crate::doc::open_schema());
         }
     }
-    if sock && std::env::var_os("KILN_AGENTS").is_some() {
+    if sock && agents {
         if let (Some(a), Some(b)) = (t.as_array_mut(), agent_tools().as_array()) {
             a.extend(b.iter().cloned());
             a.extend(crate::integrations::schemas());
         }
     }
-    if sock && std::env::var_os("KILN_TOOLS").is_some() {
+    if sock && has_tools {
         if let Some(a) = t.as_array_mut() {
             a.extend(crate::tools::schemas());
         }
     }
-    if sock && std::env::var_os("KILN_PY").is_some() {
+    if sock && (agents || has_tools) {
+        if let (Some(a), Some(b)) = (t.as_array_mut(), evolve_tools().as_array()) {
+            a.extend(b.iter().cloned());
+        }
+    }
+    if sock && has_py {
         if let Some(a) = t.as_array_mut() {
             a.push(python_tool());
         }
@@ -331,13 +381,23 @@ fn base_tools() -> Value {
     ])
 }
 
+fn forward_request(name: &str, a: &Value, room: u64) -> Value {
+    let mut req = if a.is_object() { a.clone() } else { json!({}) };
+    req["op"] = json!(name);
+    req["room"] = json!(room);
+    req
+}
+
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
-    if AGENT_TOOLS.contains(&name) || PY_TOOLS.contains(&name) || DOC_SOCK_TOOLS.contains(&name) || crate::tools::NAMES.contains(&name) || crate::integrations::NAMES.contains(&name) {
+    if AGENT_TOOLS.contains(&name)
+        || EVOLVE_TOOLS.contains(&name)
+        || PY_TOOLS.contains(&name)
+        || DOC_SOCK_TOOLS.contains(&name)
+        || crate::tools::NAMES.contains(&name)
+        || crate::integrations::NAMES.contains(&name)
+    {
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
-        let mut req = a.clone();
-        req["op"] = json!(name);
-        req["room"] = json!(room);
-        return ask_kiln(req);
+        return ask_kiln(forward_request(name, a, room));
     }
     if crate::doc::TOOLS.contains(&name) {
         let root = std::env::current_dir().unwrap_or_default();
@@ -494,5 +554,100 @@ mod tests {
 
     fn add_raw(db: &Connection, due: Option<i64>) -> i64 {
         add(db, "/r", "x", due).unwrap()
+    }
+
+    #[test]
+    fn evolve_tools_schemas_and_allowed() {
+        let allowed_set: Vec<&str> = allowed().collect();
+        for name in EVOLVE_TOOLS {
+            assert!(allowed_set.contains(&name), "allowed() missing {name}");
+        }
+        assert!(allowed_set.contains(&"memory_manage"));
+        assert!(allowed_set.contains(&"skill_manage"));
+
+        let schemas = evolve_tools();
+        let arr = schemas.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+
+        let mem = arr.iter().find(|t| t["name"] == "memory_manage").unwrap();
+        let mem_props = &mem["inputSchema"]["properties"];
+        assert_eq!(mem_props["action"]["enum"], json!(["read", "upsert", "remove", "list"]));
+        assert_eq!(mem_props["scope"]["enum"], json!(["project", "user"]));
+        assert_eq!(mem_props["scope"]["default"], "project");
+        assert!(mem_props["key"].is_object());
+        assert!(mem_props["entry"].is_object());
+        assert_eq!(mem["inputSchema"]["required"], json!(["action"]));
+
+        let skill = arr.iter().find(|t| t["name"] == "skill_manage").unwrap();
+        let skill_props = &skill["inputSchema"]["properties"];
+        assert_eq!(skill_props["action"]["enum"], json!(["list", "read", "create", "patch", "delete"]));
+        assert_eq!(skill_props["scope"]["enum"], json!(["project", "user"]));
+        assert_eq!(skill_props["scope"]["default"], "project");
+        for field in ["name", "description", "content", "old", "new"] {
+            assert!(skill_props[field].is_object(), "skill_manage missing {field}");
+        }
+        assert_eq!(skill["inputSchema"]["required"], json!(["action"]));
+
+        let names = |v: Value| -> Vec<String> {
+            v.as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+        };
+        let no_sock = names(tools_for(false, true, true, true));
+        assert!(!no_sock.contains(&"memory_manage".to_string()));
+        assert!(!no_sock.contains(&"skill_manage".to_string()));
+
+        let agents_only = names(tools_for(true, true, false, false));
+        assert!(agents_only.contains(&"memory_manage".to_string()));
+        assert!(agents_only.contains(&"skill_manage".to_string()));
+
+        let tools_only = names(tools_for(true, false, true, false));
+        assert!(tools_only.contains(&"memory_manage".to_string()));
+        assert!(tools_only.contains(&"skill_manage".to_string()));
+    }
+
+    #[test]
+    fn evolve_tools_forward_over_socket() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("kiln.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for expected in ["memory_manage", "skill_manage"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["op"], expected);
+                assert_eq!(req["room"], 42);
+                if expected == "memory_manage" {
+                    assert_eq!(req["action"], "upsert");
+                    assert_eq!(req["scope"], "project");
+                    assert_eq!(req["key"], "test_cmd");
+                    assert_eq!(req["entry"], "cargo test");
+                } else {
+                    assert_eq!(req["action"], "create");
+                    assert_eq!(req["name"], "release-check");
+                }
+                writeln!(stream, "{}", json!({"text": format!("ok:{expected}")})).unwrap();
+            }
+        });
+
+        let sock_str = sock_path.to_str().unwrap();
+        let mem_req = forward_request(
+            "memory_manage",
+            &json!({"action": "upsert", "scope": "project", "key": "test_cmd", "entry": "cargo test"}),
+            42,
+        );
+        assert_eq!(ask_kiln_at(sock_str, mem_req).unwrap(), "ok:memory_manage");
+
+        let skill_req = forward_request(
+            "skill_manage",
+            &json!({"action": "create", "name": "release-check", "description": "Check release", "content": "Run tests"}),
+            42,
+        );
+        assert_eq!(ask_kiln_at(sock_str, skill_req).unwrap(), "ok:skill_manage");
+        server.join().unwrap();
     }
 }

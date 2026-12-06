@@ -49,7 +49,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             args.push(x.clone());
         }
     } else {
-        let mut sys = crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("claude"), own_tools);
+        let harness_ctx = spec.harness.as_ref().map(super::HarnessSpec::as_context);
+        let mut sys = crate::drive::system_with_harness(&spec.cwd, spec.model.as_deref().unwrap_or("claude"), own_tools, harness_ctx.as_ref());
         if let Some(x) = &spec.instructions {
             sys.push_str("\n\n");
             sys.push_str(x);

@@ -25,11 +25,17 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
         ("on-request", "workspace-write")
     };
     let mut args = vec!["app-server".to_string()];
-    // kiln's todo/reminder tools and any user-enabled MCP servers (TOML values via -c).
-    args.extend(super::codex_mcp_flags(
+    // kiln's todo/reminder tools and any user-enabled MCP servers (names via -c, secret values via env).
+    let mcp = super::codex_mcp_config(
         crate::todo::server(&spec.cwd, &spec.link),
         &crate::integrations::enabled_mcp(),
-    ));
+    );
+    args.extend(mcp.flags);
+    for name in &mcp.skipped {
+        emit.send(AgentEvent::Notice(format!(
+            "mcp server '{name}' skipped: codex does not support sse"
+        )));
+    }
     // kiln is the harness: codex's shell tools are switched off and kiln's own tools (MCP) do the work.
     let own_tools = !spec.native && !spec.python && !spec.orchestrate && !spec.link.is_empty();
     if own_tools {
@@ -52,8 +58,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
             args.push(format!("skills.config=[{list}]"));
         }
     }
-    let base: Option<String> = (!spec.native).then(|| crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools));
-    let mut p = Proc::start(command("codex", "codex", &args, &spec))?;
+    let harness_ctx = spec.harness.as_ref().map(super::HarnessSpec::as_context);
+    let base: Option<String> = (!spec.native).then(|| {
+        crate::drive::system_with_harness(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools, harness_ctx.as_ref())
+    });
+    let mut cmd = command("codex", "codex", &args, &spec);
+    cmd.envs(mcp.env);
+    let mut p = Proc::start(cmd)?;
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
         "params":{"clientInfo":{"name":"kiln","version":env!("CARGO_PKG_VERSION")}}}))
         .await?;
@@ -67,7 +78,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     // Child threads (spawned subagents) reporting on this connection: thread id -> active turn id.
     let mut lanes: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut stopped_lanes: std::collections::HashSet<String> = Default::default();
-    let mut stop_fallback_ids: std::collections::HashSet<i64> = Default::default();
+    let mut stop_interrupt_ids: std::collections::HashMap<i64, String> = Default::default();
+    let mut stop_fallback_ids: std::collections::HashMap<i64, String> = Default::default();
     // Command items not yet completed: item id → (process key, command, announced as background).
     let mut open_cmds: std::collections::HashMap<String, (String, String, bool)> = Default::default();
 
@@ -109,10 +121,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         }
                     }
                     Cmd::StopLane(key) => {
-                        next_id += 1;
-                        if let Some((msg, fallback)) = stop_lane(next_id, &key, &mut lanes, &mut stopped_lanes, &emit) {
+                        let req_id = next_id + 1;
+                        if let Some((msg, fallback)) = stop_lane(req_id, &key, &mut lanes, &mut stopped_lanes, &emit) {
+                            next_id = req_id;
                             if fallback {
-                                stop_fallback_ids.insert(next_id);
+                                stop_fallback_ids.insert(req_id, key);
+                            } else {
+                                stop_interrupt_ids.insert(req_id, key);
                             }
                             p.send(&msg).await?;
                         }
@@ -124,10 +139,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
 
                 // Responses to our own requests.
                 if v.get("method").is_none() {
-                    if let Some(id) = v["id"].as_i64() {
-                        if stop_fallback_ids.remove(&id) && v.get("error").is_some() {
-                            continue;
-                        }
+                    if handle_stop_response(&v, &mut lanes, &mut stop_interrupt_ids, &mut stop_fallback_ids, &emit) {
+                        continue;
                     }
                     if let Some(err) = v.get("error") {
                         // A thread with no turns has nothing saved to resume; start a fresh one.
@@ -274,7 +287,7 @@ fn approval(method: &str, p: &Value) -> Option<(String, String)> {
     }
 }
 
-/// Build the JSON-RPC stop request for a child thread (if known) and mark its lane stopped.
+/// Build the JSON-RPC stop request for a known child thread and mark its lane stopped.
 /// Uses `turn/interrupt` when an active `turnId` is known, falling back to `thread/archive`.
 fn stop_lane(
     id: i64,
@@ -283,30 +296,63 @@ fn stop_lane(
     stopped_lanes: &mut std::collections::HashSet<String>,
     emit: &Emitter,
 ) -> Option<(Value, bool)> {
-    stopped_lanes.insert(key.to_string());
-    let req = if let Some(active_turn) = lanes.get_mut(key) {
-        if let Some(tid) = active_turn.take() {
-            Some((
-                json!({"jsonrpc":"2.0","id":id,"method":"turn/interrupt",
-                    "params":{"threadId":key,"turnId":tid}}),
-                false,
-            ))
-        } else {
-            Some((
-                json!({"jsonrpc":"2.0","id":id,"method":"thread/archive",
-                    "params":{"threadId":key}}),
-                true,
-            ))
-        }
+    let active_turn = lanes.get(key)?;
+    let first_stop = stopped_lanes.insert(key.to_string());
+    let req = if let Some(tid) = active_turn.as_deref() {
+        (
+            json!({"jsonrpc":"2.0","id":id,"method":"turn/interrupt",
+                "params":{"threadId":key,"turnId":tid}}),
+            false,
+        )
     } else {
-        None
+        (
+            json!({"jsonrpc":"2.0","id":id,"method":"thread/archive",
+                "params":{"threadId":key}}),
+            true,
+        )
     };
-    emit.send(AgentEvent::LaneDone {
-        key: key.to_string(),
-        ok: false,
-        summary: "stopped".into(),
-    });
-    req
+    if first_stop {
+        emit.send(AgentEvent::LaneDone {
+            key: key.to_string(),
+            ok: false,
+            summary: "stopped".into(),
+        });
+    }
+    Some(req)
+}
+
+/// Handle JSON-RPC responses for `turn/interrupt` and `thread/archive` issued by `stop_lane`.
+fn handle_stop_response(
+    v: &Value,
+    lanes: &mut std::collections::HashMap<String, Option<String>>,
+    stop_interrupt_ids: &mut std::collections::HashMap<i64, String>,
+    stop_fallback_ids: &mut std::collections::HashMap<i64, String>,
+    emit: &Emitter,
+) -> bool {
+    let Some(id) = v["id"].as_i64() else { return false };
+    if let Some(key) = stop_interrupt_ids.remove(&id) {
+        if let Some(err) = v.get("error") {
+            let msg = one_line(err["message"].as_str().unwrap_or("request failed"), 240);
+            emit.send(AgentEvent::Lane {
+                key,
+                ev: Box::new(AgentEvent::Error(format!("turn/interrupt failed: {msg}"))),
+            });
+        } else if let Some(slot) = lanes.get_mut(&key) {
+            *slot = None;
+        }
+        return true;
+    }
+    if let Some(key) = stop_fallback_ids.remove(&id) {
+        if let Some(err) = v.get("error") {
+            let msg = one_line(err["message"].as_str().unwrap_or("request failed"), 240);
+            emit.send(AgentEvent::Lane {
+                key,
+                ev: Box::new(AgentEvent::Error(format!("thread/archive failed: {msg}"))),
+            });
+        }
+        return true;
+    }
+    false
 }
 
 /// Send a notification to the room, or to a subagent's lane when it names
@@ -358,9 +404,7 @@ fn route(
                     key: t.into(), title: "subagent".into(), agent: "codex".into(), prompt: String::new(),
                 });
             }
-            if method == "turn/started" {
-                stopped_lanes.remove(t);
-            } else if stopped_lanes.contains(t) {
+            if stopped_lanes.contains(t) {
                 if method == "turn/completed" {
                     if let Some(slot) = lanes.get_mut(t) {
                         *slot = None;
@@ -670,7 +714,7 @@ mod tests {
                 }
             })
         );
-        assert_eq!(lanes.get("child-a"), Some(&None));
+        assert_eq!(lanes.get("child-a").and_then(|v| v.as_deref()), Some("turn-a"));
         assert_eq!(lanes.get("child-b").and_then(|v| v.as_deref()), Some("turn-b"));
         assert_eq!(parent_turn.as_deref(), Some("turn-main"));
 
@@ -678,7 +722,28 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert!(matches!(&evs[0], AgentEvent::LaneDone { key, ok: false, summary } if key == "child-a" && summary == "stopped"));
 
-        // Late notifications and completion for the stopped child do not duplicate LaneDone or affect parent.
+        // Interrupt succeeds -> clears active turnId for child-a.
+        let mut interrupt_ids = HashMap::from([(42, "child-a".to_string())]);
+        let mut fallback_ids = HashMap::new();
+        assert!(handle_stop_response(
+            &json!({"jsonrpc": "2.0", "id": 42, "result": {}}),
+            &mut lanes,
+            &mut interrupt_ids,
+            &mut fallback_ids,
+            &emit,
+        ));
+        assert_eq!(lanes.get("child-a"), Some(&None));
+
+        // Late notifications, turn/started, and completion for the stopped child do not resurrect it.
+        route(
+            "turn/started",
+            &json!({"threadId": "child-a", "turn": {"id": "turn-late"}}),
+            &emit,
+            &mut parent_turn,
+            Some("main-1"),
+            &mut lanes,
+            &mut stopped,
+        );
         route(
             "item/agentMessage/delta",
             &json!({"threadId": "child-a", "delta": "late"}),
@@ -715,7 +780,43 @@ mod tests {
             &mut stopped,
         );
         assert!(drain(&mut rx).is_empty());
+        assert!(stopped.contains("child-a"));
         assert_eq!(parent_turn.as_deref(), Some("turn-main"));
+    }
+
+    #[test]
+    fn stop_lane_ignores_unknown_key_and_keeps_turn_id_on_failed_interrupt() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit = Emitter { id: 1, out: tx };
+        let mut lanes: HashMap<String, Option<String>> = HashMap::from([("child-a".into(), Some("turn-a".into()))]);
+        let mut stopped: HashSet<String> = HashSet::new();
+
+        assert!(stop_lane(7, "unknown-child", &mut lanes, &mut stopped, &emit).is_none());
+        assert!(!stopped.contains("unknown-child"));
+        assert!(drain(&mut rx).is_empty());
+
+        let (payload, fallback) = stop_lane(8, "child-a", &mut lanes, &mut stopped, &emit).expect("stop payload");
+        assert!(!fallback);
+        assert_eq!(payload["method"], "turn/interrupt");
+        assert_eq!(lanes.get("child-a").and_then(|v| v.as_deref()), Some("turn-a"));
+        let _ = drain(&mut rx);
+
+        let mut interrupt_ids = HashMap::from([(8, "child-a".to_string())]);
+        let mut fallback_ids = HashMap::new();
+        assert!(handle_stop_response(
+            &json!({"jsonrpc": "2.0", "id": 8, "error": {"code": -32000, "message": "turn busy"}}),
+            &mut lanes,
+            &mut interrupt_ids,
+            &mut fallback_ids,
+            &emit,
+        ));
+        assert_eq!(lanes.get("child-a").and_then(|v| v.as_deref()), Some("turn-a"));
+        let evs = drain(&mut rx);
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::Lane { key, ev }]
+            if key == "child-a" && matches!(ev.as_ref(), AgentEvent::Error(m) if m.contains("turn/interrupt failed: turn busy"))
+        ));
     }
 
     #[test]
@@ -740,5 +841,22 @@ mod tests {
         );
         let evs = drain(&mut rx);
         assert!(matches!(evs.as_slice(), [AgentEvent::LaneDone { key, ok: false, summary }] if key == "child-idle" && summary == "stopped"));
+
+        // thread/archive errors surface cleanly on the lane rather than being dropped or failing the parent.
+        let mut interrupt_ids = HashMap::new();
+        let mut fallback_ids = HashMap::from([(99, "child-idle".to_string())]);
+        assert!(handle_stop_response(
+            &json!({"jsonrpc": "2.0", "id": 99, "error": {"code": -32001, "message": "already archived"}}),
+            &mut lanes,
+            &mut interrupt_ids,
+            &mut fallback_ids,
+            &emit,
+        ));
+        let evs = drain(&mut rx);
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::Lane { key, ev }]
+            if key == "child-idle" && matches!(ev.as_ref(), AgentEvent::Error(m) if m.contains("thread/archive failed: already archived"))
+        ));
     }
 }

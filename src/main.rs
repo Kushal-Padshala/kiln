@@ -20,6 +20,7 @@ mod headless;
 mod hl;
 mod import;
 mod md;
+mod memory;
 mod menu;
 mod perf;
 mod prompts;
@@ -94,30 +95,58 @@ fn main() -> anyhow::Result<()> {
     r
 }
 
+/// `kiln run` is the headless CLI unless the only argument is an existing directory.
+fn headless_args(args: &[String]) -> Option<&[String]> {
+    headless_args_if(args, |name| std::path::Path::new(name).is_dir())
+}
+
+fn headless_args_if<'a>(args: &'a [String], is_dir: impl Fn(&str) -> bool) -> Option<&'a [String]> {
+    let (first, rest) = args.split_first()?;
+    if first != "run" {
+        return None;
+    }
+    // Bare `kiln run` opens a folder named `run`. Flags or a prompt stay headless,
+    // including `kiln run --help`, even when that folder exists.
+    if rest.is_empty() && is_dir(first) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// `gate` / `mcp` / `usage` / `cost` are subcommands unless that name is an existing
+/// directory and the argv has none of the subcommand's own flags.
+fn is_named_subcommand(name: &str, args: &[String], flag: Option<&str>, is_dir: impl Fn(&str) -> bool) -> bool {
+    if flag.is_some_and(|f| args.iter().any(|a| a == f)) {
+        return true;
+    }
+    !is_dir(name)
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("run") {
-        return headless::cli(&args[1..]).await;
+    if let Some(rest) = headless_args(&args) {
+        return headless::cli(rest).await;
     }
     let mut night = !std::env::var("KILN_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
-    for a in args {
+    let is_dir = |name: &str| std::path::Path::new(name).is_dir();
+    for a in &args {
         match a.as_str() {
             "--night" => night = true,
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln run --help\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln run --help\nkiln run --evolve [--k n] [--mode sequential|parallel] [--check cmd] <task>\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
-            "gate" => return gate(),
-            "mcp" => {
+            "gate" if is_named_subcommand("gate", &args, None, is_dir) => return gate(),
+            "mcp" if is_named_subcommand("mcp", &args, Some("--project"), is_dir) => {
                 let a: Vec<String> = std::env::args().collect();
                 let project = a.iter().position(|x| x == "--project").and_then(|i| a.get(i + 1)).cloned();
                 return todo::serve(project);
             }
-            "usage" | "cost" => {
+            "usage" | "cost" if is_named_subcommand(a, &args, Some("--all"), is_dir) => {
                 let t = std::time::Instant::now();
                 let (rows, off) = usage::scan(&store::data_dir());
                 let here = git::root(&cwd).map(|r| r.to_string_lossy().into_owned());
@@ -375,5 +404,42 @@ mod gate_tests {
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__bash"})).is_some());
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__read"})).is_some());
         assert!(gate_verdict(&json!({"tool_name":"mcp__kiln__python","agent_id":"a1"})).is_none());
+    }
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn run_directory_is_not_headless_unless_flags_or_prompt() {
+        use super::{headless_args_if, is_named_subcommand};
+        let bare = sv(&["run"]);
+        assert!(headless_args_if(&bare, |_| false).is_some());
+        assert!(headless_args_if(&bare, |_| true).is_none());
+        let help_args = sv(&["run", "--help"]);
+        let help = headless_args_if(&help_args, |_| true).unwrap();
+        assert_eq!(help, &["--help".to_string()]);
+        let prompt_args = sv(&["run", "fix", "tests"]);
+        let prompt = headless_args_if(&prompt_args, |_| true).unwrap();
+        assert_eq!(prompt, &["fix".to_string(), "tests".to_string()]);
+        let day = sv(&["--day", "run"]);
+        assert!(headless_args_if(&day, |_| true).is_none());
+        let gate = sv(&["gate"]);
+        assert!(headless_args_if(&gate, |_| false).is_none());
+
+        let dir = |name: &str| matches!(name, "gate" | "mcp" | "usage" | "cost" | "run");
+        assert!(!is_named_subcommand("gate", &gate, None, dir));
+        assert!(is_named_subcommand("gate", &gate, None, |_| false));
+        let mcp = sv(&["mcp"]);
+        let mcp_flag = sv(&["mcp", "--project", "p"]);
+        assert!(!is_named_subcommand("mcp", &mcp, Some("--project"), dir));
+        assert!(is_named_subcommand("mcp", &mcp_flag, Some("--project"), dir));
+        let usage = sv(&["usage"]);
+        let usage_all = sv(&["usage", "--all"]);
+        let cost_all = sv(&["cost", "--all"]);
+        assert!(!is_named_subcommand("usage", &usage, Some("--all"), dir));
+        assert!(is_named_subcommand("usage", &usage_all, Some("--all"), dir));
+        assert!(is_named_subcommand("cost", &cost_all, Some("--all"), dir));
+        assert!(is_named_subcommand("usage", &usage, Some("--all"), |_| false));
     }
 }

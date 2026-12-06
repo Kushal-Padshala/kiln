@@ -500,8 +500,8 @@ impl Index {
         let mtime_ns = file_mtime_ns(&meta);
         let mut state = match self.file_state(&key) {
             Some((s, o, st)) if s == size && o == size && st["mtime_ns"].as_u64() == Some(mtime_ns) => return false,
-            Some((s, _, st)) if size >= s => st,
-            _ => Value::Null,
+            Some((_, _, st)) => st,
+            None => Value::Null,
         };
         if state.is_null() {
             state = serde_json::json!({});
@@ -572,6 +572,15 @@ impl Index {
     fn opencode_storage_msg(&mut self, _path: &Path, v: &Value, st: &mut Value) {
         if v["role"].as_str() != Some("assistant") {
             return;
+        }
+        if let Some(id) = v["id"].as_str() {
+            if st["msg_id"].as_str().is_some_and(|prev_id| prev_id != id) {
+                st.as_object_mut().map(|o| {
+                    o.remove("prev");
+                    o.remove("prev_cost");
+                });
+            }
+            st["msg_id"] = Value::String(id.to_string());
         }
         let t = &v["tokens"];
         if t.is_null() {
@@ -754,6 +763,12 @@ impl Index {
 
     /// Parse a single-JSON `agy` or ACP session file, tracking per-message totals for incremental updates.
     fn structured_json(&mut self, _path: &Path, v: &Value, st: &mut Value, default_agent: &str, default_origin: &str) {
+        if let Some(sid) = v["sessionId"].as_str().or_else(|| v["sessionID"].as_str()).filter(|s| !s.is_empty()) {
+            if st["session_id"].as_str().is_some_and(|prev| prev != sid) {
+                st["msgs"] = serde_json::json!({});
+            }
+            st["session_id"] = Value::String(sid.to_string());
+        }
         let mut cwd = cwd_of(v).or_else(|| st["cwd"].as_str().map(str::to_string));
         let mut model = model_of(v).or_else(|| st["model"].as_str().map(str::to_string));
         let agent = agent_of(v).or_else(|| st["agent"].as_str().map(str::to_string)).unwrap_or_else(|| default_agent.into());
@@ -771,7 +786,8 @@ impl Index {
             vec![v]
         };
 
-        for (idx, m) in items.iter().enumerate() {
+        let mut occ: HashMap<u64, usize> = HashMap::new();
+        for m in items.iter() {
             if let Some(c) = cwd_of(m) {
                 cwd = Some(c);
             }
@@ -782,7 +798,7 @@ impl Index {
             let Some((total_in, uncached_in, output, cread, cwrite)) = extract_tokens(u) else { continue };
             let mod_name = model_of(m).or_else(|| model_of(u)).or_else(|| model.clone()).unwrap_or_else(|| "?".into());
             let cost = extract_cost(m, u).unwrap_or_else(|| self.estimate_cost(&mod_name, uncached_in, output, cread, cwrite));
-            let key = m["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("i{idx}"));
+            let key = item_dedup_key(m, u, &mut occ);
             let now = [total_in, output, cread, cwrite];
             let prev_entry = &st["msgs"][&key];
             let prev = [
@@ -986,6 +1002,76 @@ fn dedup_id(v: &Value) -> Option<String> {
         return Some(format!("{m_id}|{r_id}"));
     }
     v["id"].as_i64().map(|n| format!("rpc:{n}"))
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn unid_signature(m: &Value, u: &Value) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut has_identity = false;
+    if let Some(ts) = ts_of(m) {
+        has_identity = true;
+        fnv1a_update(&mut h, b"ts:");
+        fnv1a_update(&mut h, &ts.to_le_bytes());
+    }
+    for (tag, val) in [
+        (&b"role:"[..], &m["role"]),
+        (b"type:", &m["type"]),
+        (b"author:", &m["author"]),
+        (b"content:", &m["content"]),
+        (b"text:", &m["text"]),
+        (b"parts:", &m["parts"]),
+        (b"mcontent:", &m["message"]["content"]),
+        (b"mparts:", &m["message"]["parts"]),
+        (b"delta:", &m["delta"]),
+    ] {
+        if !val.is_null() {
+            has_identity = true;
+            fnv1a_update(&mut h, tag);
+            fnv1a_update(&mut h, val.to_string().as_bytes());
+        }
+    }
+    if let Some(mo) = model_of(m) {
+        has_identity = true;
+        fnv1a_update(&mut h, b"model:");
+        fnv1a_update(&mut h, mo.as_bytes());
+    }
+    if !has_identity {
+        fnv1a_update(&mut h, b"usage:");
+        fnv1a_update(&mut h, u.to_string().as_bytes());
+    }
+    h
+}
+
+/// Stable deduplication key for a message in a single-JSON session file.
+/// Uses explicit IDs when present; otherwise hashes stable non-usage identity fields
+/// (or usage when bare) plus occurrence count so shrunk/reindexed arrays don't double-count.
+fn item_dedup_key(m: &Value, u: &Value, occ: &mut HashMap<u64, usize>) -> String {
+    if let Some(id) = m["id"]
+        .as_str()
+        .or_else(|| m["uuid"].as_str())
+        .or_else(|| m["messageId"].as_str())
+        .or_else(|| m["message"]["id"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return id.to_string();
+    }
+    if let Some(n) = m["id"].as_i64() {
+        return format!("n:{n}");
+    }
+    if let Some(rid) = m["requestId"].as_str().filter(|s| !s.is_empty()) {
+        return format!("r:{rid}");
+    }
+    let sig = unid_signature(m, u);
+    let n = occ.entry(sig).or_insert(0);
+    let k = format!("u:{sig:016x}:{}", *n);
+    *n += 1;
+    k
 }
 
 fn find_usage(v: &Value) -> Option<&Value> {
@@ -1427,6 +1513,63 @@ mod tests {
         let oc2 = rows2.iter().find(|r| r.agent == "opencode" && r.project == proj_canon).unwrap();
         assert_eq!((oc2.input, oc2.output, oc2.cread, oc2.cwrite), (900, 200, 200, 25));
         assert!((oc2.cost - 0.022).abs() < 1e-9, "{}", oc2.cost);
+    }
+
+    #[test]
+    fn json_file_handles_shrunk_files_truncation_and_unidd_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+
+        let agy_dir = home.join(".agy/sessions");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let json_path = agy_dir.join("session.json");
+
+        // 1. Initial pretty-printed file with one ID'd message and two un-ID'd messages.
+        let initial = serde_json::json!({
+            "sessionId": "s-shrink",
+            "cwd": proj,
+            "model": "gemini-2.5-pro",
+            "extraPadding": "x".repeat(400),
+            "messages": [
+                {"id": "m1", "timestamp": "2026-12-01T11:00:00Z", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "cachedContentTokenCount": 0}},
+                {"timestamp": "2026-12-01T11:01:00Z", "role": "assistant", "text": "first", "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 40, "cachedContentTokenCount": 0}},
+                {"timestamp": "2026-12-01T11:02:00Z", "role": "assistant", "text": "second", "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 60, "cachedContentTokenCount": 0}}
+            ]
+        });
+        std::fs::write(&json_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        let (rows1, _) = scan_in(&data, &home);
+        let r1 = rows1.iter().find(|r| r.agent == "agy" && r.project == proj_canon).unwrap();
+        assert_eq!((r1.input, r1.output), (1000, 200));
+
+        // 2. Truncate to invalid/partial JSON -> must be ignored without corrupting totals.
+        std::fs::write(&json_path, r#"{"sessionId":"s-shrink","messages":[{"#).unwrap();
+        let (rows_trunc, _) = scan_in(&data, &home);
+        let rt = rows_trunc.iter().find(|r| r.agent == "agy" && r.project == proj_canon).unwrap();
+        assert_eq!((rt.input, rt.output), (1000, 200));
+
+        // 3. Rewrite smaller (compacted, padding removed, first un-ID'd message pruned, second un-ID'd
+        //    message grew in place by +50 input / +10 output, and m1 unchanged):
+        //    Must NOT double-count m1 or the surviving un-ID'd message even though size shrank and index shifted!
+        let shrunk = serde_json::json!({
+            "sessionId": "s-shrink",
+            "cwd": proj,
+            "model": "gemini-2.5-pro",
+            "messages": [
+                {"id": "m1", "timestamp": "2026-12-01T11:00:00Z", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "cachedContentTokenCount": 0}},
+                {"timestamp": "2026-12-01T11:02:00Z", "role": "assistant", "text": "second", "usageMetadata": {"promptTokenCount": 350, "candidatesTokenCount": 70, "cachedContentTokenCount": 0}}
+            ]
+        });
+        std::fs::write(&json_path, shrunk.to_string()).unwrap();
+
+        let (rows2, _) = scan_in(&data, &home);
+        let r2 = rows2.iter().find(|r| r.agent == "agy" && r.project == proj_canon).unwrap();
+        assert_eq!((r2.input, r2.output), (1050, 210));
     }
 }
 

@@ -78,6 +78,12 @@ pub enum Hit {
     TodoSel(usize),
     /// Select a file or hunk target in View::Diff.
     DiffSel(usize),
+    /// Switch View::Diff to a specific diff mode.
+    DiffMode(DiffMode),
+    /// Cycle View::Diff between diff modes.
+    DiffCycleMode,
+    /// Toggle keyboard diff-navigation mode in View::Diff.
+    DiffNav,
     /// Stage the selected file or hunk in View::Diff.
     DiffStage,
     /// Unstage the selected file in View::Diff.
@@ -110,11 +116,11 @@ pub enum Hit {
     WorktreeSel(usize),
     /// Worktree manager: focus row's room.
     WorktreeFocus(usize),
-    /// Worktree manager: merge row's branch into main.
-    WorktreeMerge(usize),
+    /// Worktree manager: merge row's branch into main (`confirmed` = merge confirmed).
+    WorktreeMerge(usize, bool),
     /// Worktree manager: remove/prune row (`confirmed` = force confirmed).
     WorktreeRemove(usize, bool),
-    /// Worktree manager: cancel pending force-remove confirmation.
+    /// Worktree manager: cancel pending merge or force-remove confirmation.
     WorktreeCancelConfirm,
     /// Worktree manager: prune all clean, merged orphaned worktrees.
     WorktreePruneOrphaned,
@@ -329,6 +335,8 @@ pub struct Thread {
     pub procs: Vec<(String, String, Instant)>,
     /// Last line each background command printed, and where its output file lives.
     pub proc_tail: HashMap<String, (Option<PathBuf>, String)>,
+    /// Monotonic counter bumped whenever blocks change, used to invalidate search cache.
+    search_rev: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +436,7 @@ impl Thread {
             draft_attach: Vec::new(),
             plan: Vec::new(),
             procs: Vec::new(),
+            search_rev: 0,
         }
     }
 
@@ -441,6 +450,7 @@ impl Thread {
         self.heights = vec![(u64::MAX, 0, 0); n];
         self.cached = 0;
         self.loaded = true;
+        self.search_rev = self.search_rev.wrapping_add(1);
     }
 
     fn push(&mut self, b: Block) {
@@ -456,6 +466,7 @@ impl Thread {
         self.vers.push(0);
         self.cache.push(None);
         self.heights.push((u64::MAX, 0, 0));
+        self.search_rev = self.search_rev.wrapping_add(1);
     }
 
     /// Drop blocks from `n` on (a standing run that found nothing).
@@ -470,6 +481,7 @@ impl Thread {
         self.cache.truncate(n);
         self.heights.truncate(n);
         self.dirty_from = self.dirty_from.min(n);
+        self.search_rev = self.search_rev.wrapping_add(1);
     }
 
     /// Block `i` now folds as `sig`: re-render it if that changed (not a content change: nothing to save).
@@ -486,6 +498,7 @@ impl Thread {
     fn touch(&mut self, i: usize) {
         self.vers[i] += 1;
         self.dirty_from = self.dirty_from.min(i);
+        self.search_rev = self.search_rev.wrapping_add(1);
     }
 
     fn append_text(&mut self, t: &str) {
@@ -638,17 +651,55 @@ pub struct WorktreeItem {
     pub owner: WorktreeOwner,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffMode {
+    Turn,
+    Unstaged,
+    Staged,
+    All,
+}
+
+impl DiffMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Turn => "this turn",
+            Self::Unstaged => "unstaged",
+            Self::Staged => "staged",
+            Self::All => "all uncommitted",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Unstaged => "unstaged",
+            Self::Staged => "staged",
+            Self::All => "all",
+        }
+    }
+
+    pub fn cycle(self, has_turn: bool) -> Self {
+        match self {
+            Self::Turn => Self::Unstaged,
+            Self::Unstaged => Self::Staged,
+            Self::Staged => Self::All,
+            Self::All => if has_turn { Self::Turn } else { Self::Unstaged },
+        }
+    }
+}
+
 pub enum View {
     Chat,
-    /// Changes in a room, live. `turn`: since its current turn began; else all uncommitted.
+    /// Changes in a room, live. `mode`: turn / unstaged / staged / all uncommitted.
     Diff {
         tid: ThreadId,
         text: String,
         scroll: usize,
         cache: Option<(u16, Vec<Line<'static>>)>,
-        turn: bool,
+        mode: DiffMode,
         sel: usize,
         confirm: bool,
+        nav: bool,
     },
     /// Spend from every agent's own logs. `range`: 0 today, 1 week, 2 month, 3 all.
     Usage { rows: Option<(Vec<crate::usage::Row>, i64)>, range: usize, all: bool, scroll: usize },
@@ -662,6 +713,8 @@ pub enum View {
         items: Option<Vec<WorktreeItem>>,
         sel: usize,
         scroll: usize,
+        main_dirty: bool,
+        confirm_merge: Option<PathBuf>,
         confirm_remove: Option<PathBuf>,
         busy: bool,
         error: Option<String>,
@@ -734,11 +787,41 @@ pub struct Comparison {
     worker: tokio::task::AbortHandle,
     project: String,
     revision: i64,
+    task: String,
+    source: &'static str,
+}
+
+struct EvolveProposal {
+    room: ThreadId,
+    project: String,
+    expected_rev: i64,
+    bundle: crate::store::HarnessBundle,
+    lesson: String,
+}
+
+#[derive(Default)]
+struct SearchCache {
+    query: String,
+    epoch: u64,
+    in_memory: Vec<crate::store::SearchHit>,
+    db_hits: Vec<crate::store::SearchHit>,
+    merged: Vec<crate::store::SearchHit>,
+    in_flight_id: u64,
+    #[cfg(test)]
+    in_memory_scans: usize,
+    #[cfg(test)]
+    db_queries: usize,
 }
 
 pub struct App {
     pub comparisons: HashMap<ThreadId, Comparison>,
     comparison_serial: u64,
+    pub auto_evolve: bool,
+    pub evolve_mode: crate::harness::Mode,
+    pub evolve_k: usize,
+    evolve_jobs: HashMap<ThreadId, (u64, tokio::task::AbortHandle)>,
+    evolve_serial: u64,
+    evolve_proposals: HashMap<i64, EvolveProposal>,
     idle_after: Option<Duration>,
     pub pal: Pal,
     pub threads: Vec<Thread>,
@@ -760,6 +843,8 @@ pub struct App {
     tool_wait: HashMap<u64, (ThreadId, String, serde_json::Value, crate::kernel::Reply)>,
     /// Running `kiln` bash tool calls: key -> (room, root_id, cancellable handle).
     bash_procs: HashMap<String, (ThreadId, ThreadId, std::sync::Arc<crate::tools::BashCancel>)>,
+    /// Active bash tool call key -> bound (room, block index, tool_id) so concurrent calls stay separated.
+    bash_routes: HashMap<String, (ThreadId, usize, String)>,
     next_proc: u64,
     /// (room, agent) pairs the user said may always help without asking. Not saved.
     trusted: std::collections::HashSet<(ThreadId, String)>,
@@ -893,6 +978,10 @@ pub struct App {
     pub limits: HashMap<String, Vec<crate::event::Window>>,
     /// Starred models, as "agent/model".
     stars: Vec<String>,
+    /// Cached transcript search results keyed by `(query, epoch)`.
+    search_cache: SearchCache,
+    /// Bumped when persisted search state (saves, archive/restore, deletes) changes.
+    search_store_epoch: u64,
 }
 
 impl App {
@@ -935,6 +1024,12 @@ impl App {
         };
         let mut app = App {
             comparisons: HashMap::new(), comparison_serial: 0,
+            auto_evolve: false,
+            evolve_mode: crate::harness::Mode::Sequential,
+            evolve_k: 1,
+            evolve_jobs: HashMap::new(),
+            evolve_serial: 0,
+            evolve_proposals: HashMap::new(),
             idle_after,
             pal,
             threads,
@@ -951,6 +1046,7 @@ impl App {
             next_py: 1,
             tool_wait: HashMap::new(),
             bash_procs: HashMap::new(),
+            bash_routes: HashMap::new(),
             next_proc: 0,
             trusted: Default::default(),
             store,
@@ -1025,6 +1121,8 @@ impl App {
             glass: Vec::new(),
             hero_card: None,
             motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
+            search_cache: SearchCache::default(),
+            search_store_epoch: 0,
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -1349,37 +1447,175 @@ impl App {
         p
     }
 
+    pub fn harness_revision_for(&self, i: usize) -> Option<i64> {
+        let t = self.threads.get(i)?;
+        let store = self.store.as_ref()?;
+        let proj = self
+            .proj
+            .get(&t.meta.cwd)
+            .cloned()
+            .unwrap_or_else(|| crate::todo::project_of(&t.meta.cwd));
+        let key = format!("{}:{proj}", t.meta.kind.name());
+        store
+            .load_harness(&key)
+            .ok()
+            .flatten()
+            .or_else(|| store.load_harness(&proj).ok().flatten())
+            .map(|(_, rev)| rev)
+    }
+
+    fn harness_key(&mut self, kind: &Kind, dir: &Path) -> String {
+        format!("{}:{}", kind.name(), self.project_for(dir))
+    }
+
+    fn load_harness_for(&mut self, kind: &Kind, dir: &Path) -> anyhow::Result<(String, crate::store::HarnessBundle, i64)> {
+        let key = self.harness_key(kind, dir);
+        let proj = self.project_for(dir);
+        let Some(store) = self.store.as_ref() else {
+            return Ok((key, default_harness_bundle(), 0));
+        };
+        if let Some((bundle, rev)) = store.load_harness(&key)? {
+            return Ok((key, bundle, rev));
+        }
+        if let Some((bundle, rev)) = store.load_harness(&proj)? {
+            return Ok((key, bundle, rev));
+        }
+        Ok((key, default_harness_bundle(), 0))
+    }
+
+    fn project_scope(&mut self, cwd: &Path) -> crate::memory::Scope {
+        let id = self.project_for(cwd);
+        let root = crate::git::root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        crate::memory::Scope::Project { id, root }
+    }
+
     fn compare_draft(&mut self) {
+        self.compare_with_args("");
+    }
+
+    fn compare_with_args(&mut self, raw_args: &str) {
         let i = self.focus;
         let Some(t) = self.threads.get(i) else { return };
-        if !matches!(t.meta.kind, Kind::Claude | Kind::Codex) || t.meta.lane.is_some() || t.meta.bili {
-            return self.say("Compare needs a direct Claude or Codex room");
+        if t.meta.lane.is_some() || t.meta.bili {
+            return self.say("Compare needs a direct room");
         }
         if t.busy || t.meta.drive.is_some() || self.comparisons.contains_key(&t.meta.id) {
             return self.say("Finish the active run before comparing a draft");
         }
-        if self.input.trim().is_empty() || !self.attach.is_empty() || self.input.starts_with('/') {
-            return self.say("Write the task in the composer, then click Compare · 6 calls");
+        let trimmed = raw_args.trim();
+        let mut cfg = if trimmed.is_empty() {
+            if self.input.trim().is_empty() || !self.attach.is_empty() || self.input.starts_with('/') {
+                return self.say("Write the task in the composer or run /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
+            }
+            let task = std::mem::take(&mut self.input);
+            self.cursor = 0;
+            CompareArgs {
+                k: self.evolve_k,
+                mode: self.evolve_mode,
+                verify_cmd: None,
+                task,
+            }
+        } else {
+            match parse_compare_args(trimmed, self.evolve_mode, self.evolve_k) {
+                Ok(mut parsed) => {
+                    if parsed.task.is_empty() {
+                        if !self.input.trim().is_empty() && !self.input.starts_with('/') && self.attach.is_empty() {
+                            parsed.task = std::mem::take(&mut self.input);
+                            self.cursor = 0;
+                        } else {
+                            return self.say("usage: /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
+                        }
+                    }
+                    parsed
+                }
+                Err(e) => return self.say(e),
+            }
+        };
+        if cfg.task.trim().is_empty() {
+            return self.say("usage: /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
+        }
+        cfg.k = cfg.k.max(1);
+        self.start_comparison(i, cfg, "compare");
+    }
+
+    fn start_comparison(&mut self, i: usize, cfg_args: CompareArgs, source: &'static str) {
+        let Some(t) = self.threads.get(i) else { return };
+        if t.meta.lane.is_some() || t.meta.bili {
+            return self.say("Compare needs a direct room");
+        }
+        if t.busy || t.meta.drive.is_some() || self.comparisons.contains_key(&t.meta.id) {
+            return self.say("Finish the active run before comparing or evolving");
         }
         let (id, dir, model, effort) = (t.meta.id, t.meta.cwd.clone(), t.meta.model.clone(), t.meta.effort.clone());
         let kind = t.meta.kind.clone();
-        let project = format!("{}:{}", kind.name(), self.project_for(&dir));
-        let (previous, lesson, revision) = match self.store.as_ref().map(|s| s.recipe(&project)).transpose() {
-            Ok(value) => value.flatten().unwrap_or_else(|| ("Complete the supplied task accurately.".into(), String::new(), 0)),
-            Err(e) => return self.say(format!("Cannot read project instructions: {e}")),
+        let (project, bundle, revision) = match self.load_harness_for(&kind, &dir) {
+            Ok(v) => v,
+            Err(e) => return self.say(format!("Cannot read project harness: {e}")),
         };
+        let baseline = bundle_to_components(&bundle);
+        let recipe = baseline.to_json();
+        let lesson = bundle.lessons.last().map(|l| l.lesson.clone()).unwrap_or_default();
         self.comparison_serial += 1;
         let serial = self.comparison_serial;
-        let objective = std::mem::take(&mut self.input);
-        self.cursor = 0;
+        let objective = cfg_args.task;
         self.ensure_loaded(i);
+        let mode_label = match cfg_args.mode {
+            crate::harness::Mode::Sequential => "sequential",
+            crate::harness::Mode::Parallel => "parallel",
+        };
+        let check_note = cfg_args
+            .verify_cmd
+            .as_deref()
+            .map(|c| format!(" · check: {c}"))
+            .unwrap_or_default();
         self.threads[i].push(Block::User(objective.clone()));
-        self.threads[i].push(Block::Notice(format!("Comparing instructions · {} · {} · project recipe v{revision}", kind.name(), model.as_deref().unwrap_or("provider default"))));
-        self.threads[i].push(Block::Assistant(format!("**Baseline instructions**\n\n{previous}")));
+        self.threads[i].push(Block::Notice(format!(
+            "Harness² ({source}) · {} · {} · {mode_label} k={}{check_note} · v{revision}",
+            kind.name(),
+            model.as_deref().unwrap_or("provider default"),
+            cfg_args.k,
+        )));
+        let baseline_preview = baseline.render();
+        self.threads[i].push(Block::Assistant(format!(
+            "**Baseline harness v{revision}**\n\n{}",
+            if baseline_preview.is_empty() { "(empty)" } else { &baseline_preview }
+        )));
         self.save(i);
-        let run = crate::harness::Run { id, serial, dir, kind, lesson, model, effort, objective, recipe: previous, out: self.out.clone() };
-        let worker = tokio::spawn(run.execute()).abort_handle();
-        self.comparisons.insert(id, Comparison { stage: 0, serial, worker, project, revision });
+        let run = crate::harness::Run {
+            id,
+            serial,
+            dir,
+            kind,
+            lesson,
+            model,
+            effort,
+            objective: objective.clone(),
+            recipe,
+            out: self.out.clone(),
+        };
+        let cfg = crate::harness::Config {
+            mode: cfg_args.mode,
+            k: cfg_args.k,
+            verify_cmd: cfg_args.verify_cmd,
+            ..Default::default()
+        };
+        let worker = if cfg == crate::harness::Config::default() {
+            tokio::spawn(run.execute()).abort_handle()
+        } else {
+            tokio::spawn(run.execute_with(cfg)).abort_handle()
+        };
+        self.comparisons.insert(
+            id,
+            Comparison {
+                stage: 0,
+                serial,
+                worker,
+                project,
+                revision,
+                task: objective,
+                source,
+            },
+        );
     }
 
     fn cancel_comparison(&mut self, i: usize) {
@@ -1391,7 +1627,7 @@ impl App {
     }
 
     fn experiment_update(&mut self, id: ThreadId, serial: u64, event: crate::harness::Update) {
-        use crate::harness::{STAGES, Update};
+        use crate::harness::{Components, STAGES, Update};
         let Some(i) = self.idx(id) else { return };
         let Some(run) = self.comparisons.get_mut(&id).filter(|r| r.serial == serial) else { return };
         match event {
@@ -1403,19 +1639,508 @@ impl App {
             }
             Update::Finished(result) => {
                 let run = self.comparisons.remove(&id).unwrap();
+                let mut reset_idle = false;
                 let note = match result {
-                    Ok(Some((next, lesson))) => match self.store.as_ref().map(|s| s.adopt_recipe(&run.project, run.revision, &next, &lesson)) {
-                        Some(Ok(true)) => "Replay selected · instructions saved for this project’s next comparison".into(),
-                        Some(Ok(false)) => "Another run updated the project instructions · kept the newer version".into(),
-                        Some(Err(e)) => format!("Could not save project instructions: {e}"),
-                        None => "Replay selected · ephemeral room".into(),
-                    },
-                    Ok(None) => "Kept baseline instructions after reflection".into(),
+                    Ok(Some((next, lesson))) => {
+                        let components = Components::from_legacy_or_json(&next);
+                        if let Some(store) = self.store.as_ref() {
+                            let mut bundle = store
+                                .load_harness(&run.project)
+                                .ok()
+                                .flatten()
+                                .map(|(b, _)| b)
+                                .unwrap_or_default();
+                            apply_components_to_bundle(&mut bundle, components);
+                            bundle.lessons.push(crate::store::LessonEntry {
+                                revision: run.revision + 1,
+                                task: run.task.clone(),
+                                verdict: "ADOPT".into(),
+                                lesson: lesson.clone(),
+                                score: None,
+                                at: crate::todo::now(),
+                            });
+                            match store.adopt_harness(&run.project, run.revision, &bundle, &lesson, run.source) {
+                                Ok(Some(rev)) => {
+                                    reset_idle = true;
+                                    format!("Replay selected · harness v{rev} saved for this project")
+                                }
+                                Ok(None) => "Another run updated the project harness · kept the newer version".into(),
+                                Err(e) => format!("Could not save project harness: {e}"),
+                            }
+                        } else {
+                            "Replay selected · ephemeral room".into()
+                        }
+                    }
+                    Ok(None) => "Kept baseline harness after reflection".into(),
                     Err(e) => format!("Comparison incomplete · {e}"),
                 };
+                if reset_idle {
+                    let t = &mut self.threads[i];
+                    if t.resumable && t.tx.is_some() && !t.busy {
+                        t.tx = None;
+                        t.starting = false;
+                        t.asleep = true;
+                    }
+                }
                 self.threads[i].push(Block::Notice(note));
             }
         }
+        self.save(i);
+    }
+
+    fn evolve_cmd(&mut self, rest: &str) {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.is_empty() {
+            let rev = self.harness_revision_for(self.focus).unwrap_or(0);
+            let mode = match self.evolve_mode {
+                crate::harness::Mode::Sequential => "sequential",
+                crate::harness::Mode::Parallel => "parallel",
+            };
+            let status = format!(
+                "evolve: auto={} · mode={mode} · k={} · harness v{rev}\n\
+                usage: /evolve [on|off|now|k=N|parallel|sequential|history|rollback <rev>]",
+                if self.auto_evolve { "on" } else { "off" },
+                self.evolve_k,
+            );
+            if let Some(t) = self.threads.get_mut(self.focus) {
+                t.push(Block::Notice(status));
+                self.save(self.focus);
+            } else {
+                self.say(status.replace('\n', " · "));
+            }
+            return;
+        }
+        if tokens == ["on"] {
+            self.auto_evolve = true;
+            return self.say("auto-evolve on: rooms reflect after errors or multi-tool turns");
+        }
+        if tokens == ["off"] {
+            self.auto_evolve = false;
+            return self.say("auto-evolve off");
+        }
+        if tokens == ["history"] {
+            let (kind, dir) = match self.focused() {
+                Some(t) => (t.meta.kind.clone(), t.meta.cwd.clone()),
+                None => (self.default_kind(), self.cwd.clone()),
+            };
+            let key = self.harness_key(&kind, &dir);
+            let proj = self.project_for(&dir);
+            let Some(store) = self.store.as_ref() else {
+                return self.say("no persistent store in this session");
+            };
+            let entries = match store.harness_history(&key, 15) {
+                Ok(v) if !v.is_empty() => v,
+                Ok(_) => match store.harness_history(&proj, 15) {
+                    Ok(v) => v,
+                    Err(e) => return self.say(format!("cannot load harness history: {e}")),
+                },
+                Err(e) => return self.say(format!("cannot load harness history: {e}")),
+            };
+            let msg = if entries.is_empty() {
+                format!("no harness history yet for {key}")
+            } else {
+                let mut lines = vec![format!("Harness history ({key}):")];
+                for (rev, bundle, lesson, source, _at) in entries {
+                    let sum = provider::one_line(&lesson, 90);
+                    let instr = provider::one_line(&bundle.instructions, 50);
+                    lines.push(format!("  v{rev} [{source}] {sum} ({instr})"));
+                }
+                lines.join("\n")
+            };
+            if let Some(t) = self.threads.get_mut(self.focus) {
+                t.push(Block::Notice(msg));
+                self.save(self.focus);
+            } else {
+                self.say(msg.replace('\n', " · "));
+            }
+            return;
+        }
+        if tokens.first() == Some(&"rollback") {
+            let Some(rev) = tokens.get(1).and_then(|s| s.trim_start_matches('v').parse::<i64>().ok()) else {
+                return self.say("usage: /evolve rollback <rev>");
+            };
+            let (kind, dir) = match self.focused() {
+                Some(t) => (t.meta.kind.clone(), t.meta.cwd.clone()),
+                None => (self.default_kind(), self.cwd.clone()),
+            };
+            let key = self.harness_key(&kind, &dir);
+            let proj = self.project_for(&dir);
+            let Some(store) = self.store.as_ref() else {
+                return self.say("no persistent store in this session");
+            };
+            let rolled = match store.rollback_harness(&key, rev) {
+                Ok(Some(new_rev)) => Ok(Some(new_rev)),
+                Ok(None) => store.rollback_harness(&proj, rev),
+                Err(e) => Err(e),
+            };
+            match rolled {
+                Ok(Some(new_rev)) => {
+                    if let Some(t) = self.threads.get_mut(self.focus) {
+                        if t.resumable && t.tx.is_some() && !t.busy {
+                            t.tx = None;
+                            t.starting = false;
+                            t.asleep = true;
+                        }
+                        t.push(Block::Notice(format!("rolled back harness to v{rev} (saved as v{new_rev})")));
+                        self.save(self.focus);
+                    } else {
+                        self.say(format!("rolled back harness to v{rev} (saved as v{new_rev})"));
+                    }
+                }
+                Ok(None) => self.say(format!("harness revision v{rev} not found or live revision changed")),
+                Err(e) => self.say(format!("rollback failed: {e}")),
+            }
+            return;
+        }
+        let mut run_now = false;
+        let mut cfg_tokens = Vec::new();
+        for tok in &tokens {
+            if *tok == "now" {
+                run_now = true;
+            } else {
+                cfg_tokens.push(*tok);
+            }
+        }
+        let cfg_raw = cfg_tokens.join(" ");
+        if !run_now {
+            // Apply configuration flags (k=N, parallel, sequential).
+            for tok in &cfg_tokens {
+                if *tok == "parallel" {
+                    self.evolve_mode = crate::harness::Mode::Parallel;
+                } else if *tok == "sequential" {
+                    self.evolve_mode = crate::harness::Mode::Sequential;
+                } else if let Some(n) = parse_k_flag(tok) {
+                    self.evolve_k = n;
+                } else {
+                    return self.say("usage: /evolve [on|off|now|k=N|parallel|sequential|history|rollback <rev>]");
+                }
+            }
+            let mode = match self.evolve_mode {
+                crate::harness::Mode::Sequential => "sequential",
+                crate::harness::Mode::Parallel => "parallel",
+            };
+            return self.say(format!("evolve config · mode={mode} · k={}", self.evolve_k));
+        }
+        let i = self.focus;
+        let Some(t) = self.threads.get(i) else {
+            return self.say("Start a room first");
+        };
+        let fallback_task = last_user_prompt(t)
+            .or_else(|| (!self.input.trim().is_empty() && !self.input.starts_with('/')).then(|| self.input.trim().to_string()))
+            .unwrap_or_else(|| "Improve the execution instructions, tool guidance, and guardrails for this project.".to_string());
+        let mut parsed = match parse_compare_args(&cfg_raw, self.evolve_mode, self.evolve_k) {
+            Ok(p) => p,
+            Err(e) => return self.say(e),
+        };
+        if parsed.task.is_empty() {
+            parsed.task = fallback_task;
+        }
+        self.start_comparison(i, parsed, "evolve");
+    }
+
+    fn memory_cmd(&mut self, rest: &str) {
+        let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        let proj_scope = self.project_scope(&cwd);
+        let trimmed = rest.trim();
+        let (cmd, tail) = trimmed
+            .split_once(char::is_whitespace)
+            .map(|(a, b)| (a, b.trim()))
+            .unwrap_or((trimmed, ""));
+        let show_out = |app: &mut App, msg: String, is_err: bool| {
+            if is_err {
+                app.say(msg);
+            } else if let Some(t) = app.threads.get_mut(app.focus) {
+                t.push(Block::Notice(msg));
+                app.save(app.focus);
+            } else {
+                app.say(msg.replace('\n', " · "));
+            }
+        };
+        match cmd {
+            "" | "list" | "show" => {
+                if cmd == "show" && !tail.is_empty() {
+                    let proj = crate::memory::read_memory(&proj_scope).unwrap_or_default();
+                    let user = crate::memory::read_memory(&crate::memory::Scope::User).unwrap_or_default();
+                    if let Some(e) = proj.into_iter().find(|e| e.key == tail) {
+                        show_out(self, format!("[project] ## {}\n{}", e.key, e.text), false);
+                    } else if let Some(e) = user.into_iter().find(|e| e.key == tail) {
+                        show_out(self, format!("[user] ## {}\n{}", e.key, e.text), false);
+                    } else {
+                        show_out(self, format!("memory key {tail:?} not found"), true);
+                    }
+                    return;
+                }
+                let user = crate::memory::read_memory(&crate::memory::Scope::User).unwrap_or_default();
+                let proj = crate::memory::read_memory(&proj_scope).unwrap_or_default();
+                if user.is_empty() && proj.is_empty() {
+                    show_out(self, "no durable memory entries yet · /memory add <key> <text>".into(), false);
+                    return;
+                }
+                let mut lines = Vec::new();
+                if !proj.is_empty() {
+                    lines.push("Project memory:".to_string());
+                    for e in &proj {
+                        lines.push(format!("  • {}: {}", e.key, provider::one_line(&e.text, 120)));
+                    }
+                }
+                if !user.is_empty() {
+                    lines.push("User memory:".to_string());
+                    for e in &user {
+                        lines.push(format!("  • {}: {}", e.key, provider::one_line(&e.text, 120)));
+                    }
+                }
+                show_out(self, lines.join("\n"), false);
+            }
+            "add" => {
+                let (scope, rest_after_scope) = if let Some(r) = tail.strip_prefix("--user ") {
+                    (crate::memory::Scope::User, r.trim())
+                } else {
+                    (proj_scope, tail)
+                };
+                let Some((key, text)) = rest_after_scope.split_once(char::is_whitespace).map(|(k, v)| (k.trim(), v.trim())) else {
+                    return self.say("usage: /memory add <key> <text>");
+                };
+                if key.is_empty() || text.is_empty() {
+                    return self.say("usage: /memory add <key> <text>");
+                }
+                match crate::memory::upsert_memory(&scope, key, text) {
+                    Ok(()) => {
+                        let label = if matches!(scope, crate::memory::Scope::User) { "user" } else { "project" };
+                        show_out(self, format!("saved {label} memory `{key}`"), false);
+                    }
+                    Err(e) => show_out(self, format!("cannot save memory: {e}"), true),
+                }
+            }
+            "rm" | "remove" => {
+                let (scope, key) = if let Some(r) = tail.strip_prefix("--user ") {
+                    (crate::memory::Scope::User, r.trim())
+                } else {
+                    (proj_scope, tail.trim())
+                };
+                if key.is_empty() {
+                    return self.say("usage: /memory rm <key>");
+                }
+                match crate::memory::remove_memory(&scope, key) {
+                    Ok(true) => {
+                        let label = if matches!(scope, crate::memory::Scope::User) { "user" } else { "project" };
+                        show_out(self, format!("removed {label} memory `{key}`"), false);
+                    }
+                    Ok(false) => show_out(self, format!("memory key {key:?} not found"), true),
+                    Err(e) => show_out(self, format!("cannot remove memory: {e}"), true),
+                }
+            }
+            _ => self.say("usage: /memory [list|show|add <key> <text>|rm <key>]"),
+        }
+    }
+
+    fn skills_cmd(&mut self, rest: &str) {
+        let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        let proj_scope = self.project_scope(&cwd);
+        let arg = rest.trim();
+        if !arg.is_empty() && arg != "list" {
+            let slug = arg.strip_prefix("read ").unwrap_or(arg).trim();
+            if let Ok(sk) = crate::memory::read_skill(&proj_scope, slug).or_else(|_| crate::memory::read_skill(&crate::memory::Scope::User, slug)) {
+                let body = format!("Skill `{}` v{} ({})\n{}\n\n{}", sk.slug, sk.version, sk.path.display(), sk.description, sk.body);
+                if let Some(t) = self.threads.get_mut(self.focus) {
+                    t.push(Block::Notice(body));
+                    self.save(self.focus);
+                } else {
+                    self.say(format!("{} v{}: {}", sk.slug, sk.version, sk.description));
+                }
+                return;
+            }
+            return self.say(format!("skill {slug:?} not found · usage: /skills [list]"));
+        }
+        let proj = crate::memory::list_skills(&proj_scope).unwrap_or_default();
+        let user = crate::memory::list_skills(&crate::memory::Scope::User).unwrap_or_default();
+        if proj.is_empty() && user.is_empty() {
+            let msg = "no evolved skills yet · agents can create skills with skill_manage";
+            if let Some(t) = self.threads.get_mut(self.focus) {
+                t.push(Block::Notice(msg.into()));
+                self.save(self.focus);
+            } else {
+                self.say(msg);
+            }
+            return;
+        }
+        let mut lines = Vec::new();
+        if !proj.is_empty() {
+            lines.push("Project skills:".to_string());
+            for s in &proj {
+                lines.push(format!("  /{} (v{}) — {} ({})", s.slug, s.version, s.description, s.path.display()));
+            }
+        }
+        if !user.is_empty() {
+            lines.push("User skills:".to_string());
+            for s in &user {
+                lines.push(format!("  /{} (v{}) — {} ({})", s.slug, s.version, s.description, s.path.display()));
+            }
+        }
+        let msg = lines.join("\n");
+        if let Some(t) = self.threads.get_mut(self.focus) {
+            t.push(Block::Notice(msg));
+            self.save(self.focus);
+        } else {
+            self.say(msg.replace('\n', " · "));
+        }
+    }
+
+    fn maybe_auto_evolve(&mut self, i: usize, check_failure: Option<String>) {
+        if !self.auto_evolve {
+            return;
+        }
+        let Some(t) = self.threads.get(i) else { return };
+        if t.meta.parent.is_some()
+            || t.meta.lane.is_some()
+            || t.delegated.is_some()
+            || t.meta.helper
+            || t.meta.bili
+        {
+            return;
+        }
+        let room = t.meta.id;
+        if self.evolve_jobs.contains_key(&room) || self.comparisons.contains_key(&room) {
+            return;
+        }
+        let (has_error, tool_count, objective, outcome, derived_err) = summarize_last_turn(t);
+        let error_or_check = check_failure.or(derived_err);
+        let substantive = error_or_check.is_some() || has_error || (tool_count >= 2 && !outcome.is_empty());
+        if !substantive {
+            return;
+        }
+        let (kind, dir, model, effort) = (t.meta.kind.clone(), t.meta.cwd.clone(), t.meta.model.clone(), t.meta.effort.clone());
+        let Ok((project, bundle, expected_rev)) = self.load_harness_for(&kind, &dir) else {
+            return;
+        };
+        let prompt = format!(
+            "{}\n\n\
+            Return ONLY a JSON object with keys:\n\
+            {{\"adopt\": true|false, \"lesson\": \"...\", \"instructions\": \"...\", \"tool_guidance\": \"...\", \"guardrails\": \"...\", \"subagent_policy\": \"...\", \"meta_prompt\": \"...\"}}.\n\
+            Set \"adopt\": false when no durable harness change is needed.",
+            crate::drive::reflection_prompt(&objective, &outcome, error_or_check.as_deref())
+        );
+        self.evolve_serial += 1;
+        let serial = self.evolve_serial;
+        let out = self.out.clone();
+        let worker = tokio::spawn(async move {
+            use crate::harness::{ExecRequest, Executor, ProviderExecutor};
+            let exec = ProviderExecutor::new(kind, model, effort);
+            let req = ExecRequest {
+                stage: 5,
+                label: "auto-evolve".into(),
+                dir,
+                instruction: prompt,
+                input: serde_json::json!({
+                    "objective": objective,
+                    "outcome": outcome,
+                    "error_or_check": error_or_check,
+                    "current_bundle": bundle,
+                }),
+                tools_enabled: false,
+                timeout: Duration::from_secs(90),
+            };
+            let result = match exec.call(req).await {
+                Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = out.send(Msg::EvolveProposal {
+                room,
+                serial,
+                project,
+                expected_rev,
+                result,
+            });
+        })
+        .abort_handle();
+        self.evolve_jobs.insert(room, (serial, worker));
+    }
+
+    fn on_evolve_proposal(
+        &mut self,
+        room: ThreadId,
+        serial: u64,
+        project: String,
+        expected_rev: i64,
+        result: Result<Option<(crate::store::HarnessBundle, String)>, String>,
+    ) {
+        if !self.evolve_jobs.get(&room).is_some_and(|(s, _)| *s == serial) {
+            return;
+        }
+        self.evolve_jobs.remove(&room);
+        let Ok(Some((bundle, lesson))) = result else { return };
+        let Some(i) = self.idx(room) else { return };
+        if self.auto_of(i) {
+            let note = match self.store.as_ref().map(|s| s.adopt_harness(&project, expected_rev, &bundle, &lesson, "auto-evolve")) {
+                Some(Ok(Some(rev))) => {
+                    let t = &mut self.threads[i];
+                    if t.resumable && t.tx.is_some() && !t.busy {
+                        t.tx = None;
+                        t.starting = false;
+                        t.asleep = true;
+                    }
+                    format!("auto-evolve · adopted harness v{rev}: {}", provider::one_line(&lesson, 100))
+                }
+                Some(Ok(None)) => "auto-evolve · skipped (harness moved to a newer revision)".into(),
+                Some(Err(e)) => format!("auto-evolve · could not save harness: {e}"),
+                None => "auto-evolve · proposal ready (no store)".into(),
+            };
+            self.threads[i].push(Block::Notice(note));
+            self.save(i);
+            return;
+        }
+        let target_v = expected_rev + 1;
+        let bullets = vec![provider::one_line(&lesson, 140)];
+        let mut card = crate::standing::Card {
+            id: 0,
+            room,
+            question: format!("Adopt evolved harness v{target_v}?"),
+            bullets,
+            recommend: "yes to adopt, no to keep current".into(),
+            at: crate::todo::now(),
+            answer: None,
+            snooze: None,
+            delivered: false,
+        };
+        card.id = self
+            .store
+            .as_ref()
+            .and_then(|st| st.save_card(&card).ok())
+            .unwrap_or_else(|| self.cards.iter().map(|c| c.id).max().unwrap_or(0) + 1);
+        let card_id = card.id;
+        let replaced_ids: Vec<i64> = self
+            .evolve_proposals
+            .iter()
+            .filter(|(_, p)| p.room == room)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for cid in replaced_ids {
+            self.evolve_proposals.remove(&cid);
+            if let Some(old) = self.cards.iter_mut().find(|c| c.id == cid) {
+                old.answer = Some("(replaced by a newer evolve proposal)".into());
+                old.delivered = true;
+                if let Some(st) = &self.store {
+                    let _ = st.save_card(old);
+                }
+            }
+        }
+        self.cards.retain(|c| !c.delivered);
+        self.cards.push(card);
+        self.evolve_proposals.insert(
+            card_id,
+            EvolveProposal {
+                room,
+                project,
+                expected_rev,
+                bundle,
+                lesson,
+            },
+        );
+        self.threads[i].unread = true;
+        self.threads[i].push(Block::Notice(format!(
+            "auto-evolve proposed harness v{target_v} · review card in sidebar"
+        )));
+        self.notify.push(format!("{}: Adopt evolved harness v{target_v}?", self.threads[i].meta.title));
+        self.dirty = true;
         self.save(i);
     }
 
@@ -1837,11 +2562,13 @@ impl App {
             let msg = format!("goal not met after {turns} turns; `{}` still fails", check.clone().unwrap_or_default());
             t.push(Block::Error(msg));
             self.save(i);
+            self.maybe_auto_evolve(i, Some(out));
             return;
         }
         *turns += 1;
         *status = "check failing".into();
         let prompt = retry_prompt(text, check.as_deref(), Some(&out));
+        self.maybe_auto_evolve(i, Some(out));
         self.send_prompt(i, prompt, Vec::new());
     }
 
@@ -1936,6 +2663,53 @@ impl App {
     /// The person answered a card: "yes", "no", "later", or their own words.
     pub fn answer_card(&mut self, id: i64, answer: &str) {
         let Some(k) = self.cards.iter().position(|c| c.id == id) else { return };
+        if answer != "later" && self.evolve_proposals.contains_key(&id) {
+            let proposal = self.evolve_proposals.remove(&id).unwrap();
+            let c = &mut self.cards[k];
+            c.answer = Some(answer.to_string());
+            c.delivered = true;
+            if let Some(st) = &self.store {
+                let _ = st.save_card(c);
+            }
+            self.cards.retain(|c| !c.delivered);
+            self.dirty = true;
+            let adopt = matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y" | "adopt");
+            let note = if adopt {
+                match self.store.as_ref().map(|s| {
+                    s.adopt_harness(
+                        &proposal.project,
+                        proposal.expected_rev,
+                        &proposal.bundle,
+                        &proposal.lesson,
+                        "auto-evolve",
+                    )
+                }) {
+                    Some(Ok(Some(rev))) => {
+                        if let Some(i) = self.idx(proposal.room) {
+                            let t = &mut self.threads[i];
+                            if t.resumable && t.tx.is_some() && !t.busy {
+                                t.tx = None;
+                                t.starting = false;
+                                t.asleep = true;
+                            }
+                        }
+                        format!("adopted evolved harness v{rev}")
+                    }
+                    Some(Ok(None)) => "evolved harness skipped (newer revision already exists)".into(),
+                    Some(Err(e)) => format!("could not adopt evolved harness: {e}"),
+                    None => "evolved harness accepted (ephemeral room)".into(),
+                }
+            } else {
+                "declined evolved harness proposal".into()
+            };
+            if let Some(i) = self.idx(proposal.room) {
+                self.threads[i].push(Block::Notice(note));
+                self.save(i);
+            } else {
+                self.say(note);
+            }
+            return;
+        }
         let c = &mut self.cards[k];
         if answer == "later" {
             c.snooze = Some(crate::todo::now() + 3 * 3600);
@@ -2283,18 +3057,26 @@ impl App {
             return;
         }
         let integ = crate::integrations::NAMES.contains(&name.as_str());
+        let evolve = crate::todo::EVOLVE_TOOLS.contains(&name.as_str());
+        let read_only = crate::tools::read_only(&name)
+            || crate::integrations::read_only(&name)
+            || evolve_read_only(&name, &args);
         let autopilot = standing.as_ref().is_some_and(|s| s.autopilot) && self.threads[root].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
         let pilot_ok = autopilot
             && match name.as_str() {
                 "write" | "edit" => crate::tools::inside(&self.threads[i].meta.cwd, args["path"].as_str().unwrap_or("/")),
                 "bash" => crate::integrations::autopilot_bash(&cmd),
                 "github_issue_create" => !standing.as_ref().is_some_and(|s| s.public),
-                "github_pr" | "linear_create" | "slack_post" => true,
+                "github_pr" | "linear_create" | "slack_post" | "memory_manage" | "skill_manage" => true,
                 _ => false,
             };
-        if crate::tools::read_only(&name) || crate::integrations::read_only(&name) || pilot_ok || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
-            if pilot_ok && !crate::tools::read_only(&name) {
-                let line = crate::tools::preview(&name, &args);
+        if read_only || pilot_ok || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
+            if pilot_ok && !read_only {
+                let line = if evolve {
+                    evolve_preview(&name, &args)
+                } else {
+                    crate::tools::preview(&name, &args)
+                };
                 self.threads[i].push(Block::Notice(format!("autopilot · {name} · {}", provider::one_line(&line, 80))));
             }
             return self.run_tool(room, name, args, reply);
@@ -2307,6 +3089,16 @@ impl App {
             "github_pr" => "push its kiln branch and open a pull request",
             "linear_create" => "create a Linear issue",
             "slack_post" => "post to Slack",
+            "memory_manage" => match args["action"].as_str().unwrap_or("") {
+                "remove" => "remove a durable memory entry",
+                _ => "update durable memory",
+            },
+            "skill_manage" => match args["action"].as_str().unwrap_or("") {
+                "create" => "create a skill playbook",
+                "patch" => "update a skill playbook",
+                "delete" => "delete a skill playbook",
+                _ => "modify a skill playbook",
+            },
             "bash" => "run a command",
             "write" => "write a file",
             "edit" => "edit a file",
@@ -2314,7 +3106,9 @@ impl App {
             "web_search" => "search the web",
             _ => "use a tool",
         };
-        let detail = if integ {
+        let detail = if evolve {
+            evolve_preview(&name, &args)
+        } else if integ {
             let f = |k: &str| args[k].as_str().unwrap_or("").to_string();
             [f("title"), f("text"), f("body"), f("description")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n").chars().take(1500).collect()
         } else {
@@ -2358,6 +3152,7 @@ impl App {
             .map(|(k, _)| k.clone())
             .collect();
         for key in keys {
+            self.bash_routes.remove(&key);
             if let Some((_, root_id, cancel)) = self.bash_procs.remove(&key) {
                 cancel.cancel();
                 if let Some(r) = self.idx(root_id) {
@@ -2368,6 +3163,49 @@ impl App {
         }
     }
 
+    /// Deterministically bind a running `kiln-bash-*` call `key` to its matching running Bash block
+    /// in `room`, refusing to fall back to an unrelated running Bash block.
+    fn resolve_bash_block(&mut self, room: ThreadId, key: &str, detail: &str) -> Option<usize> {
+        let i = self.idx(room)?;
+        if let Some((bound_room, idx, tid)) = self.bash_routes.get(key).cloned() {
+            if bound_room == room
+                && matches!(
+                    self.threads[i].blocks.get(idx),
+                    Some(Block::Tool { id, title, state: ToolState::Running, .. })
+                    if matches!(title.as_str(), "Bash" | "bash") && *id == tid
+                )
+            {
+                return Some(idx);
+            }
+            return None;
+        }
+        let taken: HashSet<usize> = self
+            .bash_routes
+            .values()
+            .filter(|(r, _, _)| *r == room)
+            .map(|(_, idx, _)| *idx)
+            .collect();
+        let found = self.threads[i].blocks.iter().enumerate().find_map(|(idx, b)| {
+            if taken.contains(&idx) {
+                return None;
+            }
+            match b {
+                Block::Tool { id, title, detail: d, state: ToolState::Running, .. }
+                    if matches!(title.as_str(), "Bash" | "bash") && *d == detail =>
+                {
+                    Some((idx, id.clone()))
+                }
+                _ => None,
+            }
+        });
+        if let Some((idx, tid)) = found {
+            self.bash_routes.insert(key.to_string(), (room, idx, tid));
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
     fn run_tool(&mut self, room: ThreadId, name: String, args: serde_json::Value, reply: crate::kernel::Reply) {
         let Some(i) = self.idx(room) else {
             let _ = reply.send(serde_json::json!({"error": "this room is gone"}));
@@ -2375,7 +3213,16 @@ impl App {
         };
         let cwd = self.threads[i].meta.cwd.clone();
         let standing = self.threads[self.root_of(i)].meta.standing.is_some();
-        if name == "bash" && !crate::integrations::NAMES.contains(&name.as_str()) {
+        if crate::todo::EVOLVE_TOOLS.contains(&name.as_str()) {
+            let r = match self.run_evolve_tool(i, &name, &args) {
+                Ok(text) => serde_json::json!({"text": text}),
+                Err(e) => serde_json::json!({"error": e}),
+            };
+            let _ = reply.send(r);
+            self.dirty = true;
+            return;
+        }
+        if name == "bash" {
             let root = self.root_of(i);
             let root_id = self.threads[root].meta.id;
             self.next_proc += 1;
@@ -2387,6 +3234,7 @@ impl App {
             let cancel = std::sync::Arc::new(crate::tools::BashCancel::new());
             self.threads[root].procs.push((key.clone(), label, Instant::now()));
             self.bash_procs.insert(key.clone(), (room, root_id, cancel.clone()));
+            self.resolve_bash_block(room, &key, &detail);
             self.dirty = true;
             let out_tx = self.out.clone();
             tokio::task::spawn_blocking(move || {
@@ -2425,6 +3273,160 @@ impl App {
             };
             let _ = reply.send(r);
         });
+    }
+
+    fn run_evolve_tool(&mut self, i: usize, name: &str, args: &serde_json::Value) -> Result<String, String> {
+        let cwd = self.threads[i].meta.cwd.clone();
+        let proj_scope = self.project_scope(&cwd);
+        let scope_str = args["scope"].as_str().unwrap_or("project").trim().to_ascii_lowercase();
+        let (scope, scope_label) = match scope_str.as_str() {
+            "" | "project" => (proj_scope, "project"),
+            "user" => (crate::memory::Scope::User, "user"),
+            other => return Err(format!("invalid scope {other:?}; use \"project\" or \"user\"")),
+        };
+        let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        match name {
+            "memory_manage" => match action.as_str() {
+                "list" => {
+                    let keys = crate::memory::list_memory(&scope).map_err(|e| e.to_string())?;
+                    if keys.is_empty() {
+                        Ok(format!("no {scope_label} memory entries"))
+                    } else {
+                        Ok(keys.join("\n"))
+                    }
+                }
+                "read" => {
+                    let entries = crate::memory::read_memory(&scope).map_err(|e| e.to_string())?;
+                    let key = args["key"].as_str().map(str::trim).unwrap_or("");
+                    if key.is_empty() {
+                        if entries.is_empty() {
+                            Ok(format!("no {scope_label} memory entries"))
+                        } else {
+                            Ok(entries
+                                .into_iter()
+                                .map(|e| format!("## {}\n{}", e.key, e.text))
+                                .collect::<Vec<_>>()
+                                .join("\n\n"))
+                        }
+                    } else if let Some(entry) = entries.into_iter().find(|e| e.key == key) {
+                        Ok(format!("## {}\n{}", entry.key, entry.text))
+                    } else {
+                        Err(format!("{scope_label} memory key {key:?} not found"))
+                    }
+                }
+                "upsert" => {
+                    let key = args["key"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .ok_or("key is required")?;
+                    let entry = args["entry"].as_str().ok_or("entry is required")?;
+                    crate::memory::upsert_memory(&scope, key, entry).map_err(|e| e.to_string())?;
+                    Ok(format!("saved {scope_label} memory {key:?}"))
+                }
+                "remove" => {
+                    let key = args["key"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .ok_or("key is required")?;
+                    if crate::memory::remove_memory(&scope, key).map_err(|e| e.to_string())? {
+                        Ok(format!("removed {scope_label} memory {key:?}"))
+                    } else {
+                        Err(format!("{scope_label} memory key {key:?} not found"))
+                    }
+                }
+                other => Err(format!("unknown memory_manage action {other:?}; use read, list, upsert, or remove")),
+            },
+            "skill_manage" => match action.as_str() {
+                "list" => {
+                    let skills = crate::memory::list_skills(&scope).map_err(|e| e.to_string())?;
+                    if skills.is_empty() {
+                        Ok(format!("no {scope_label} skills"))
+                    } else {
+                        Ok(crate::memory::format_skills_index(&skills))
+                    }
+                }
+                "read" => {
+                    let slug = args["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("name is required")?;
+                    let sk = crate::memory::read_skill(&scope, slug).map_err(|e| e.to_string())?;
+                    Ok(format!(
+                        "name: {}\ndescription: {}\nversion: {}\npath: {}\n\n{}",
+                        sk.name,
+                        sk.description,
+                        sk.version,
+                        sk.path.display(),
+                        sk.body
+                    ))
+                }
+                "create" => {
+                    let slug = args["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("name is required")?;
+                    let description = args["description"].as_str().unwrap_or("").trim().to_string();
+                    let body = args["content"].as_str().unwrap_or("").to_string();
+                    let tags = args["tags"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let draft = crate::memory::SkillDraft {
+                        name: slug.to_string(),
+                        description,
+                        tags,
+                        body,
+                    };
+                    let sk = crate::memory::create_skill(&scope, slug, &draft).map_err(|e| e.to_string())?;
+                    self.refresh_prompts();
+                    Ok(format!("created {scope_label} skill {} v{} at {}", sk.slug, sk.version, sk.path.display()))
+                }
+                "patch" => {
+                    let slug = args["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("name is required")?;
+                    let description = args.get("description").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+                    let tags = args.get("tags").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+                    });
+                    let body = if let Some(from) = args.get("old").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        let to = args.get("new").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        crate::memory::BodyPatch::ReplaceExact { from: from.to_string(), to }
+                    } else if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                        crate::memory::BodyPatch::Overwrite(content.to_string())
+                    } else if let Some(new_body) = args.get("new").and_then(|v| v.as_str()) {
+                        crate::memory::BodyPatch::Overwrite(new_body.to_string())
+                    } else {
+                        crate::memory::BodyPatch::Keep
+                    };
+                    let patch = crate::memory::SkillPatch { name: None, description, tags, body };
+                    let sk = crate::memory::patch_skill(&scope, slug, &patch).map_err(|e| e.to_string())?;
+                    self.refresh_prompts();
+                    Ok(format!("updated {scope_label} skill {} to v{}", sk.slug, sk.version))
+                }
+                "delete" => {
+                    let slug = args["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("name is required")?;
+                    if crate::memory::delete_skill(&scope, slug).map_err(|e| e.to_string())? {
+                        self.refresh_prompts();
+                        Ok(format!("deleted {scope_label} skill {slug}"))
+                    } else {
+                        Err(format!("{scope_label} skill {slug:?} not found"))
+                    }
+                }
+                other => Err(format!("unknown skill_manage action {other:?}; use list, read, create, patch, or delete")),
+            },
+            _ => Err(format!("unknown evolve tool {name}")),
+        }
     }
 
     fn python_answer(&mut self, n: u64, yes: bool) {
@@ -2485,6 +3487,7 @@ impl App {
             let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
             if store.save(&t.meta, &t.blocks, from).is_ok() {
                 t.dirty_from = usize::MAX;
+                self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
             }
         }
     }
@@ -2587,6 +3590,9 @@ impl App {
                 }
             }
             Msg::Experiment(id, serial, event) => self.experiment_update(id, serial, event),
+            Msg::EvolveProposal { room, serial, project, expected_rev, result } => {
+                self.on_evolve_proposal(room, serial, project, expected_rev, result);
+            }
             Msg::Routed(id, generation, ev) => {
                 if self.idx(id).is_some_and(|i| self.threads[i].generation == generation) { self.on_agent(id, ev); }
             }
@@ -2635,13 +3641,20 @@ impl App {
                 }
             }
             Msg::Worktrees(res) => {
+                let is_main_dirty = res.as_ref().ok().is_some_and(|raw| raw.iter().any(|w| w.is_main && !w.bare && w.dirty));
                 let items = res.as_ref().ok().map(|raw| self.build_worktree_items(raw.clone()));
-                if let View::Worktrees { items: slot, sel, confirm_remove, busy, error, .. } = &mut self.view {
+                if let View::Worktrees { items: slot, sel, main_dirty, confirm_merge, confirm_remove, busy, error, .. } = &mut self.view {
                     *busy = false;
                     match res {
                         Ok(_) => {
                             let list = items.unwrap_or_default();
+                            *main_dirty = is_main_dirty;
                             *sel = (*sel).min(list.len().saturating_sub(1));
+                            if let Some(p) = confirm_merge.as_ref() {
+                                if !list.iter().any(|it| &it.wt.path == p) {
+                                    *confirm_merge = None;
+                                }
+                            }
                             if let Some(p) = confirm_remove.as_ref() {
                                 if !list.iter().any(|it| &it.wt.path == p) {
                                     *confirm_remove = None;
@@ -2673,6 +3686,11 @@ impl App {
                                 let mut updated = Vec::new();
                                 for (i, t) in self.threads.iter_mut().enumerate() {
                                     if canon(&t.meta.cwd) == rem_canon {
+                                        if t.tx.is_some() {
+                                            t.tx = None;
+                                            t.starting = false;
+                                            t.asleep = true;
+                                        }
                                         t.meta.cwd = main_dir.clone();
                                         t.meta.branch = main_branch.clone();
                                         updated.push(i);
@@ -2700,20 +3718,21 @@ impl App {
                     self.threads[i].base = Some(tree);
                 }
             }
-            Msg::Live(id, turn, text) => {
+            Msg::Live(id, mode, text) => {
                 let Some(i) = self.idx(id) else { return };
                 let t = &mut self.threads[i];
                 t.diffing = false;
-                if turn {
+                if mode == DiffMode::Turn {
                     let stat = diff_stat(&text);
                     t.live = (stat.0 > 0).then_some(stat);
                 }
-                if turn == (t.base.is_some() && !self.rail_all) {
+                let rail_mode = if t.base.is_some() && !self.rail_all { DiffMode::Turn } else { DiffMode::All };
+                if mode == rail_mode {
                     t.files = file_stats(&text);
                 }
                 let again = std::mem::take(&mut t.diff_again);
-                if let View::Diff { tid, text: shown, cache, turn: mode, sel, confirm, .. } = &mut self.view {
-                    if *tid == id && *mode == turn && *shown != text {
+                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, confirm, .. } = &mut self.view {
+                    if *tid == id && *view_mode == mode && *shown != text {
                         *shown = text;
                         *cache = None;
                         *confirm = false;
@@ -2733,6 +3752,10 @@ impl App {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
+            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::todo::EVOLVE_TOOLS.contains(&o)) => {
+                self.tool_call(&req, reply);
+                self.dirty = true;
+            }
             Msg::Delegate(req, reply) if req["op"] == "python" => {
                 self.python_cell(&req, reply);
                 self.dirty = true;
@@ -2742,27 +3765,9 @@ impl App {
                 self.dirty = true;
             }
             Msg::ToolChunk { room, key, detail, chunk } => {
+                let pos = self.resolve_bash_block(room, &key, &detail);
                 if let Some(i) = self.idx(room) {
                     let root = self.root_of(i);
-                    let pos = self.threads[i]
-                        .blocks
-                        .iter()
-                        .rposition(|b| {
-                            matches!(
-                                b,
-                                Block::Tool { title, detail: d, state: ToolState::Running, .. }
-                                if matches!(title.as_str(), "Bash" | "bash") && *d == detail
-                            )
-                        })
-                        .or_else(|| {
-                            self.threads[i].blocks.iter().rposition(|b| {
-                                matches!(
-                                    b,
-                                    Block::Tool { title, state: ToolState::Running, .. }
-                                    if matches!(title.as_str(), "Bash" | "bash")
-                                )
-                            })
-                        });
                     let last_line = if let Some(j) = pos {
                         if let Block::Tool { output, .. } = &mut self.threads[i].blocks[j] {
                             crate::tools::append_tailed(output, &chunk, crate::tools::CAP);
@@ -2785,6 +3790,7 @@ impl App {
             }
             Msg::ToolDone { room, key } => {
                 self.bash_procs.remove(&key);
+                self.bash_routes.remove(&key);
                 if let Some(i) = self.idx(room) {
                     let root = self.root_of(i);
                     self.threads[root].procs.retain(|p| p.0 != key);
@@ -2813,6 +3819,19 @@ impl App {
             Msg::Linked(l) => {
                 self.linked = Some(l);
                 self.dirty = true;
+            }
+            Msg::SearchResults { id, query, epoch, hits } => {
+                if id == self.search_cache.in_flight_id
+                    && self.search_cache.query == query
+                    && self.search_cache.epoch == epoch
+                {
+                    self.search_cache.db_hits = hits;
+                    self.search_cache.merged = merge_search_hits(
+                        &self.search_cache.in_memory,
+                        &self.search_cache.db_hits,
+                        60,
+                    );
+                }
             }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
@@ -2997,6 +4016,9 @@ impl App {
                 self.save(i);
                 self.refresh_live(id);
                 self.delegate_done(i, if stopped { "stopped" } else { "done" });
+                if !stopped {
+                    self.maybe_auto_evolve(i, None);
+                }
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
                 } else if stopped || !self.wake(id) {
@@ -3260,12 +4282,9 @@ impl App {
         j == self.focus || self.split == Some(id) || self.left == Some(id)
     }
 
-    fn ensure_running(&mut self, i: usize) {
-        let t = &mut self.threads[i];
-        if t.tx.is_some() {
-            return;
-        }
+    fn prepare_spec(&mut self, i: usize) -> Spec {
         // Orchestrator rooms plan and delegate; helpers of anyone do the work themselves.
+        let t = &self.threads[i];
         let orchestrate = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         // Python mode follows the room (helpers follow the room that asked for them).
         let py = self.python_of(i) && crate::kernel::available();
@@ -3289,7 +4308,7 @@ impl App {
                 instructions.push_str(&context);
             }
         }
-        let spec = Spec {
+        let mut spec = Spec {
             kind: t.meta.kind.clone(),
             cwd: t.meta.cwd.clone(),
             model: t.meta.model.clone(),
@@ -3299,6 +4318,7 @@ impl App {
             effort: t.meta.effort.clone(),
             fork: t.meta.session.as_deref().is_some_and(|s| s.starts_with("fork:")),
             instructions: (!instructions.is_empty()).then_some(instructions),
+            harness: None,
             link: Vec::new(),
             full: false,
             orchestrate,
@@ -3308,7 +4328,8 @@ impl App {
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
         let room = t.meta.id;
-        let mut spec = spec;
+        let project_id = self.project_for(&spec.cwd);
+        spec.harness = crate::provider::build_harness_spec(self.store.as_ref(), &spec.kind, &project_id, &spec.cwd);
         spec.full = self.auto_of(i);
         self.threads[i].full_proc = spec.full;
         self.threads[i].orch_proc = spec.orchestrate;
@@ -3332,6 +4353,14 @@ impl App {
                 }
             }
         }
+        spec
+    }
+
+    fn ensure_running(&mut self, i: usize) {
+        if self.threads[i].tx.is_some() {
+            return;
+        }
+        let spec = self.prepare_spec(i);
         let t = &mut self.threads[i];
         t.starting = true;
         t.asleep = false;
@@ -3665,10 +4694,14 @@ impl App {
             if let Some((_, check)) = self.checks.remove(&t.meta.id) {
                 check.abort();
             }
+            if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
+                job.abort();
+            }
         }
         if let Some(s) = self.store.as_mut() {
             let _ = if archive { s.set_archived(id, true) } else { s.delete(id) };
         }
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
         if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
             self.room_menu = None;
         }
@@ -3694,6 +4727,7 @@ impl App {
     pub fn restore_room(&mut self, id: ThreadId) {
         let Some(s) = self.store.as_ref() else { return };
         let _ = s.set_archived(id, false);
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
         self.load_room_into_memory(id);
         if let Some(i) = self.idx(id) {
             self.welcome = false;
@@ -4590,26 +5624,89 @@ impl App {
         true
     }
 
-    /// ctrl-d: this turn's changes → everything uncommitted → back to the chat.
+    /// Open or cycle `View::Diff`: this turn → unstaged → staged → all uncommitted → chat.
     fn open_diff(&mut self) {
+        let r = self.root_of(self.focus);
+        let has_turn = self.threads.get(r).is_some_and(|t| t.base.is_some() && !self.rail_all);
         let next = match &self.view {
-            View::Diff { turn: true, .. } => Some(false),
+            View::Diff { mode: DiffMode::Turn, .. } => Some(DiffMode::Unstaged),
+            View::Diff { mode: DiffMode::Unstaged, .. } => Some(DiffMode::Staged),
+            View::Diff { mode: DiffMode::Staged, .. } => Some(DiffMode::All),
             View::Diff { .. } => None,
-            _ => Some(true),
+            _ => Some(if has_turn { DiffMode::Turn } else { DiffMode::All }),
         };
         self.show_diff(next);
     }
 
-    fn show_diff(&mut self, turn: Option<bool>) {
-        let Some(turn) = turn else {
+    fn show_diff(&mut self, mode: Option<DiffMode>) {
+        let Some(mode) = mode else {
             self.view = View::Chat;
             return;
         };
         let r = self.root_of(self.focus);
         let Some(t) = self.threads.get(r) else { return };
         let id = t.meta.id;
-        self.view = View::Diff { tid: id, text: "looking at changes…".into(), scroll: 0, cache: None, turn, sel: 0, confirm: false };
+        self.view = View::Diff {
+            tid: id,
+            text: "looking at changes…".into(),
+            scroll: 0,
+            cache: None,
+            mode,
+            sel: 0,
+            confirm: false,
+            nav: false,
+        };
         self.refresh_live(id);
+    }
+
+    fn diff_set_mode(&mut self, next: DiffMode) {
+        let tid = match &mut self.view {
+            View::Diff { tid, mode, text, scroll, cache, sel, confirm, .. } => {
+                if *mode == next {
+                    return;
+                }
+                *mode = next;
+                *text = "looking at changes…".into();
+                *scroll = 0;
+                *cache = None;
+                *sel = 0;
+                *confirm = false;
+                *tid
+            }
+            _ => return,
+        };
+        self.refresh_live(tid);
+    }
+
+    fn diff_cycle_mode(&mut self) {
+        let has_turn = self.diff_has_turn();
+        let current = match &self.view {
+            View::Diff { mode, .. } => *mode,
+            _ => return,
+        };
+        self.diff_set_mode(current.cycle(has_turn));
+    }
+
+    fn diff_step_mode(&mut self, delta: isize) {
+        let has_turn = self.diff_has_turn();
+        let modes: &[DiffMode] = if has_turn {
+            &[DiffMode::Turn, DiffMode::Unstaged, DiffMode::Staged, DiffMode::All]
+        } else {
+            &[DiffMode::Unstaged, DiffMode::Staged, DiffMode::All]
+        };
+        let current = match &self.view {
+            View::Diff { mode, .. } => *mode,
+            _ => return,
+        };
+        let pos = modes.iter().position(|&m| m == current).unwrap_or(0);
+        let next = modes[(pos as isize + delta).rem_euclid(modes.len() as isize) as usize];
+        self.diff_set_mode(next);
+    }
+
+    pub fn diff_has_turn(&self) -> bool {
+        let View::Diff { tid, .. } = &self.view else { return false };
+        self.idx(*tid)
+            .is_some_and(|i| self.threads[self.root_of(i)].base.is_some())
     }
 
     fn selected_diff_target(&self) -> Option<(ThreadId, DiffTarget, bool)> {
@@ -4635,22 +5732,41 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
-        if let View::Diff { confirm, .. } = &mut self.view {
-            *confirm = false;
-        }
-        let text = match &self.view {
-            View::Diff { text, .. } => text.clone(),
+        let (mode, text) = match &mut self.view {
+            View::Diff { mode, confirm, text, .. } => {
+                *confirm = false;
+                (*mode, text.clone())
+            }
             _ => return,
         };
+        if mode == DiffMode::Staged {
+            return self.say("already staged · press U to unstage");
+        }
+        let base = self.idx(tid).and_then(|i| self.threads[self.root_of(i)].base.clone());
         match target.kind {
             DiffKind::File => {
-                let path = target.path;
-                self.diff_job(tid, move |dir| git::stage_file(dir, &path));
+                let path = target.path.clone();
+                let rename_from = target.rename_from.clone();
+                if mode == DiffMode::Turn {
+                    let patch = target.slice(&text);
+                    self.diff_job(tid, move |dir| {
+                        git::stage_turn_file(dir, base.as_deref(), &patch, &path, rename_from.as_deref())
+                    });
+                } else {
+                    self.diff_job(tid, move |dir| {
+                        git::stage_file_with_rename(dir, &path, rename_from.as_deref())
+                    });
+                }
             }
             DiffKind::Hunk => {
                 let hunk = target.slice(&text);
                 let patch = git::hunk_patch(&target.old_header, &target.new_header, &hunk);
-                self.diff_job(tid, move |dir| git::stage_hunk(dir, &patch));
+                if mode == DiffMode::Turn {
+                    let path = target.path.clone();
+                    self.diff_job(tid, move |dir| git::stage_turn_hunk(dir, base.as_deref(), &path, &patch));
+                } else {
+                    self.diff_job(tid, move |dir| git::stage_hunk(dir, &patch));
+                }
             }
         }
     }
@@ -4659,17 +5775,42 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
-        if let View::Diff { confirm, .. } = &mut self.view {
-            *confirm = false;
+        let (mode, text) = match &mut self.view {
+            View::Diff { mode, confirm, text, .. } => {
+                *confirm = false;
+                (*mode, text.clone())
+            }
+            _ => return,
+        };
+        match target.kind {
+            DiffKind::File => {
+                let path = target.path;
+                let rename_from = target.rename_from;
+                self.diff_job(tid, move |dir| git::unstage_file_with_rename(dir, &path, rename_from.as_deref()));
+            }
+            DiffKind::Hunk => {
+                if mode == DiffMode::Staged || mode == DiffMode::All {
+                    let hunk = target.slice(&text);
+                    let patch = git::hunk_patch(&target.old_header, &target.new_header, &hunk);
+                    self.diff_job(tid, move |dir| git::unstage_hunk(dir, &patch));
+                } else {
+                    self.say("switch to staged view (or select file) to unstage a hunk");
+                }
+            }
         }
-        let path = target.path;
-        self.diff_job(tid, move |dir| git::unstage_file(dir, &path));
     }
 
     fn diff_discard(&mut self) {
         let Some((tid, target, confirm)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        let (mode, nav) = match &self.view {
+            View::Diff { mode, nav, .. } => (*mode, *nav),
+            _ => return,
+        };
+        if mode == DiffMode::Staged {
+            return self.say("cannot discard from staged view · unstage first or switch to unstaged/all");
+        }
         if !confirm {
             if let View::Diff { confirm, .. } = &mut self.view {
                 *confirm = true;
@@ -4678,20 +5819,45 @@ impl App {
                 DiffKind::File => format!("file {}", target.path),
                 DiffKind::Hunk => format!("hunk in {}", target.path),
             };
-            self.say(format!("discard {what}? press x/u/y again to confirm · esc/n cancels"));
+            let hint = if nav {
+                format!("discard {what}? press x/y/del again to confirm · esc/n cancels")
+            } else {
+                format!("discard {what}? click confirm or press alt-x/del · esc cancels")
+            };
+            self.say(hint);
             return;
         }
-        if let View::Diff { confirm, .. } = &mut self.view {
-            *confirm = false;
-        }
-        let text = match &self.view {
-            View::Diff { text, .. } => text.clone(),
+        let text = match &mut self.view {
+            View::Diff { confirm, text, .. } => {
+                *confirm = false;
+                text.clone()
+            }
             _ => return,
         };
+        let base = self.idx(tid).and_then(|i| self.threads[self.root_of(i)].base.clone());
         match target.kind {
             DiffKind::File => {
-                let path = target.path;
-                self.diff_job(tid, move |dir| git::discard_file(dir, &path));
+                let path = target.path.clone();
+                let rename_from = target.rename_from.clone();
+                match mode {
+                    DiffMode::Turn => {
+                        let patch = target.slice(&text);
+                        self.diff_job(tid, move |dir| {
+                            git::discard_turn_file(dir, base.as_deref(), &patch, &path, rename_from.as_deref())
+                        });
+                    }
+                    DiffMode::Unstaged => {
+                        self.diff_job(tid, move |dir| {
+                            git::discard_unstaged_file(dir, &path, rename_from.as_deref())
+                        });
+                    }
+                    DiffMode::All => {
+                        self.diff_job(tid, move |dir| {
+                            git::discard_uncommitted_file(dir, &path, rename_from.as_deref())
+                        });
+                    }
+                    DiffMode::Staged => {}
+                }
             }
             DiffKind::Hunk => {
                 let hunk = target.slice(&text);
@@ -4720,68 +5886,92 @@ impl App {
         self.say(format!("quoted {}", target.path));
     }
 
-    fn diff_key(&mut self, k: KeyEvent) -> bool {
-        if !matches!(self.view, View::Diff { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-            return false;
+    fn diff_step(&mut self, delta: isize, targets: &[DiffTarget], view_h: usize) {
+        if targets.is_empty() {
+            self.scroll(if delta < 0 { 3 } else { -3 });
+            return;
         }
-        let targets = match &self.view {
-            View::Diff { text, .. } => diff_targets(text),
+        if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
+            if delta < 0 {
+                *sel = sel.saturating_sub(1).min(targets.len() - 1);
+            } else {
+                *sel = (*sel + 1).min(targets.len() - 1);
+            }
+            *confirm = false;
+            let line = targets[*sel].line;
+            if view_h > 0 {
+                if line < *scroll {
+                    *scroll = line;
+                } else if line >= *scroll + view_h {
+                    *scroll = line + 1 - view_h;
+                }
+            }
+        }
+    }
+
+    fn diff_key(&mut self, k: KeyEvent) -> bool {
+        let (targets, confirm, nav) = match &self.view {
+            View::Diff { text, confirm, nav, .. } => (diff_targets(text), *confirm, *nav),
             _ => return false,
         };
-        let confirm = matches!(self.view, View::Diff { confirm: true, .. });
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        if ctrl {
+            return false;
+        }
+        // Alt shortcuts work directly from View::Diff even while typing in the composer.
+        if alt {
+            match k.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => self.diff_stage(),
+                KeyCode::Char('u') | KeyCode::Char('U') => self.diff_unstage(),
+                KeyCode::Char('x') | KeyCode::Char('X') => self.diff_discard(),
+                KeyCode::Char('q') | KeyCode::Char('Q') => self.diff_quote(),
+                KeyCode::Char('m') | KeyCode::Char('M') => self.diff_cycle_mode(),
+                KeyCode::Char('n') | KeyCode::Char('N') if confirm => {
+                    if let View::Diff { confirm, .. } = &mut self.view {
+                        *confirm = false;
+                    }
+                    self.say("discard cancelled");
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        // Tab (when composer is empty) toggles explicit diff-navigation mode.
+        if k.code == KeyCode::Tab && self.input.is_empty() {
+            if let View::Diff { nav, confirm, .. } = &mut self.view {
+                *nav = !*nav;
+                *confirm = false;
+                let on = *nav;
+                self.say(if on {
+                    "diff nav mode · j/k move · s stage · U unstage · x discard · enter quote · tab to type"
+                } else {
+                    "composer mode · typing goes to input · tab for diff keys"
+                });
+            }
+            return true;
+        }
         let view_h = self.body_h.saturating_sub(1) as usize;
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if targets.is_empty() {
-                    self.scroll(3);
-                    return true;
-                }
-                if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
-                    *sel = sel.saturating_sub(1).min(targets.len() - 1);
-                    *confirm = false;
-                    let line = targets[*sel].line;
-                    if view_h > 0 {
-                        if line < *scroll {
-                            *scroll = line;
-                        } else if line >= *scroll + view_h {
-                            *scroll = line + 1 - view_h;
-                        }
-                    }
-                }
+            KeyCode::Up if self.input.is_empty() && self.hist.is_none() => {
+                self.diff_step(-1, &targets, view_h);
+                return true;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if targets.is_empty() {
-                    self.scroll(-3);
-                    return true;
-                }
-                if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
-                    *sel = (*sel + 1).min(targets.len() - 1);
-                    *confirm = false;
-                    let line = targets[*sel].line;
-                    if view_h > 0 {
-                        if line < *scroll {
-                            *scroll = line;
-                        } else if line >= *scroll + view_h {
-                            *scroll = line + 1 - view_h;
-                        }
-                    }
-                }
+            KeyCode::Down if self.input.is_empty() && self.hist.is_none() => {
+                self.diff_step(1, &targets, view_h);
+                return true;
             }
-            KeyCode::Char('s') => self.diff_stage(),
-            KeyCode::Char('U') => self.diff_unstage(),
-            KeyCode::Char('x') | KeyCode::Char('u') => self.diff_discard(),
-            KeyCode::Char('y') if confirm => self.diff_discard(),
-            KeyCode::Char('n') if confirm => {
-                if let View::Diff { confirm, .. } = &mut self.view {
-                    *confirm = false;
-                }
-                self.say("discard cancelled");
+            KeyCode::PageUp => {
+                self.scroll(view_h.max(1) as isize);
+                return true;
             }
-            KeyCode::Char('q') | KeyCode::Enter => {
-                if targets.is_empty() {
-                    return true;
-                }
-                self.diff_quote();
+            KeyCode::PageDown => {
+                self.scroll(-(view_h.max(1) as isize));
+                return true;
+            }
+            KeyCode::Delete if self.input.is_empty() => {
+                self.diff_discard();
+                return true;
             }
             KeyCode::Esc => {
                 if confirm {
@@ -4789,10 +5979,47 @@ impl App {
                         *confirm = false;
                     }
                     self.say("discard cancelled");
-                } else {
-                    self.view = View::Chat;
+                    return true;
                 }
+                if nav {
+                    if let View::Diff { nav, .. } = &mut self.view {
+                        *nav = false;
+                    }
+                    self.say("composer mode");
+                    return true;
+                }
+                self.view = View::Chat;
+                return true;
             }
+            _ => {}
+        }
+        // Single-letter actions only run in explicit nav mode when composer is empty.
+        if !nav || !self.input.is_empty() {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char('k') => self.diff_step(-1, &targets, view_h),
+            KeyCode::Char('j') => self.diff_step(1, &targets, view_h),
+            KeyCode::Char('s') => self.diff_stage(),
+            KeyCode::Char('U') => self.diff_unstage(),
+            KeyCode::Char('x') => self.diff_discard(),
+            KeyCode::Char('y') if confirm => self.diff_discard(),
+            KeyCode::Char('n') if confirm => {
+                if let View::Diff { confirm, .. } = &mut self.view {
+                    *confirm = false;
+                }
+                self.say("discard cancelled");
+            }
+            KeyCode::Char('m') => self.diff_cycle_mode(),
+            KeyCode::Left => self.diff_step_mode(-1),
+            KeyCode::Right => self.diff_step_mode(1),
+            KeyCode::Char('q') | KeyCode::Enter => {
+                if targets.is_empty() {
+                    return true;
+                }
+                self.diff_quote();
+            }
+            KeyCode::Char(_) => {}
             _ => return false,
         }
         true
@@ -4803,9 +6030,10 @@ impl App {
     pub fn refresh_live(&mut self, id: ThreadId) {
         let Some(i) = self.idx(id) else { return };
         let r = self.root_of(i);
-        let turn = match &self.view {
-            View::Diff { tid, turn, .. } if *tid == self.threads[r].meta.id => *turn,
-            _ => self.threads[r].base.is_some() && !self.rail_all,
+        let mode = match &self.view {
+            View::Diff { tid, mode, .. } if *tid == self.threads[r].meta.id => *mode,
+            _ if self.threads[r].base.is_some() && !self.rail_all => DiffMode::Turn,
+            _ => DiffMode::All,
         };
         let t = &mut self.threads[r];
         if crate::git::root(&t.meta.cwd).is_none() {
@@ -4817,9 +6045,15 @@ impl App {
         }
         t.diffing = true;
         let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
-        let base = if turn { t.base.clone() } else { None };
+        let base = if mode == DiffMode::Turn { t.base.clone() } else { None };
         tokio::task::spawn_blocking(move || {
-            let _ = out.send(Msg::Live(id, turn, git::diff_from(&dir, base.as_deref())));
+            let text = match mode {
+                DiffMode::Turn => git::diff_from(&dir, base.as_deref()),
+                DiffMode::Unstaged => git::diff_unstaged(&dir),
+                DiffMode::Staged => git::diff_staged(&dir),
+                DiffMode::All => git::diff_from(&dir, None),
+            };
+            let _ = out.send(Msg::Live(id, mode, text));
         });
     }
 
@@ -4964,6 +6198,8 @@ impl App {
             items: repo.is_none().then(Vec::new),
             sel: 0,
             scroll: 0,
+            main_dirty: false,
+            confirm_merge: None,
             confirm_remove: None,
             busy: repo.is_some(),
             error: repo.is_none().then(|| "Not in a git repository".to_string()),
@@ -5068,24 +6304,76 @@ impl App {
         }
     }
 
-    fn worktree_merge(&mut self, idx: usize) {
-        let (repo, branch) = match &mut self.view {
-            View::Worktrees { repo: Some(repo), items: Some(list), confirm_remove, busy, error, .. } => {
+    fn worktree_thread_state(&self, item: &WorktreeItem) -> (bool, bool) {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let wt_canon = canon(&item.wt.path);
+        let mut busy = matches!(item.owner, WorktreeOwner::Active { busy: true, .. });
+        let mut live = false;
+        for (i, t) in self.threads.iter().enumerate() {
+            let in_wt = canon(&t.meta.cwd) == wt_canon
+                || matches!(item.owner, WorktreeOwner::Active { id, .. } if t.meta.id == id || t.meta.parent == Some(id));
+            if in_wt {
+                let r = self.root_of(i);
+                if t.busy || t.starting || self.threads[r].busy || self.threads[r].starting {
+                    busy = true;
+                }
+                if t.tx.is_some() {
+                    live = true;
+                }
+            }
+        }
+        (busy, live)
+    }
+
+    fn worktree_merge(&mut self, idx: usize, confirmed: bool) {
+        let (repo, item, main_dirty, already_confirmed) = match &self.view {
+            View::Worktrees { repo: Some(repo), items: Some(list), main_dirty, confirm_merge, busy, .. } => {
                 if *busy {
                     return;
                 }
-                let Some(item) = list.get(idx) else { return };
-                let Some(branch) = item.wt.branch.clone() else {
-                    self.say("worktree has detached HEAD; cannot merge");
-                    return;
-                };
-                *confirm_remove = None;
-                *error = None;
-                *busy = true;
-                (repo.clone(), branch)
+                let Some(item) = list.get(idx).cloned() else { return };
+                let already = confirm_merge.as_ref().is_some_and(|p| p == &item.wt.path);
+                (repo.clone(), item, *main_dirty, already)
             }
             _ => return,
         };
+        let Some(branch) = item.wt.branch.clone() else {
+            self.say("worktree has detached HEAD; cannot merge");
+            return;
+        };
+        let (owner_busy, _) = self.worktree_thread_state(&item);
+        if owner_busy {
+            let msg = "room is currently running; stop it before merging its worktree";
+            if let View::Worktrees { error, confirm_merge, .. } = &mut self.view {
+                *error = Some(msg.into());
+                *confirm_merge = None;
+            }
+            self.say(msg);
+            return;
+        }
+        if main_dirty {
+            let msg = "cannot merge: main checkout has uncommitted changes; commit or stash them first (press r to refresh)";
+            if let View::Worktrees { error, confirm_merge, .. } = &mut self.view {
+                *error = Some(msg.into());
+                *confirm_merge = None;
+            }
+            self.say(msg);
+            return;
+        }
+        if !confirmed && !already_confirmed {
+            if let View::Worktrees { confirm_merge, confirm_remove, error, .. } = &mut self.view {
+                *confirm_merge = Some(item.wt.path.clone());
+                *confirm_remove = None;
+                *error = None;
+            }
+            return;
+        }
+        if let View::Worktrees { confirm_merge, confirm_remove, error, busy, .. } = &mut self.view {
+            *confirm_merge = None;
+            *confirm_remove = None;
+            *error = None;
+            *busy = true;
+        }
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
             let res = git::merge_worktree(&repo, &branch);
@@ -5094,40 +6382,69 @@ impl App {
     }
 
     fn worktree_remove(&mut self, idx: usize, force_confirmed: bool) {
-        let (repo, path, branch, force) = match &mut self.view {
-            View::Worktrees { repo: Some(repo), items: Some(list), confirm_remove, busy, error, .. } => {
+        let (repo, item, already_confirmed) = match &self.view {
+            View::Worktrees { repo: Some(repo), items: Some(list), confirm_remove, busy, .. } => {
                 if *busy {
                     return;
                 }
-                let Some(item) = list.get(idx) else { return };
-                if matches!(item.owner, WorktreeOwner::Active { busy: true, .. }) {
-                    self.say("room is currently running; stop it before removing its worktree");
-                    return;
-                }
-                let needs_confirm = item.wt.dirty || item.wt.ahead > 0;
-                let confirmed = force_confirmed || confirm_remove.as_ref().is_some_and(|p| p == &item.wt.path);
-                if needs_confirm && !confirmed {
-                    *confirm_remove = Some(item.wt.path.clone());
-                    *error = None;
-                    return;
-                }
-                *confirm_remove = None;
-                *error = None;
-                *busy = true;
-                (repo.clone(), item.wt.path.clone(), item.wt.branch.clone(), needs_confirm)
+                let Some(item) = list.get(idx).cloned() else { return };
+                let already = confirm_remove.as_ref().is_some_and(|p| p == &item.wt.path);
+                (repo.clone(), item, already)
             }
             _ => return,
         };
+        let (owner_busy, has_live_proc) = self.worktree_thread_state(&item);
+        if owner_busy {
+            let msg = "room is currently running; stop it before removing its worktree";
+            if let View::Worktrees { error, confirm_remove, .. } = &mut self.view {
+                *error = Some(msg.into());
+                *confirm_remove = None;
+            }
+            self.say(msg);
+            return;
+        }
+        let needs_confirm = item.wt.dirty || item.wt.ahead > 0 || has_live_proc;
+        if needs_confirm && !force_confirmed && !already_confirmed {
+            if let View::Worktrees { confirm_remove, confirm_merge, error, .. } = &mut self.view {
+                *confirm_remove = Some(item.wt.path.clone());
+                *confirm_merge = None;
+                *error = None;
+            }
+            return;
+        }
+        if let View::Worktrees { confirm_remove, confirm_merge, error, busy, .. } = &mut self.view {
+            *confirm_remove = None;
+            *confirm_merge = None;
+            *error = None;
+            *busy = true;
+        }
+        if has_live_proc {
+            let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let wt_canon = canon(&item.wt.path);
+            for t in &mut self.threads {
+                let in_wt = canon(&t.meta.cwd) == wt_canon
+                    || matches!(item.owner, WorktreeOwner::Active { id, .. } if t.meta.id == id || t.meta.parent == Some(id));
+                if in_wt && t.tx.is_some() {
+                    t.tx = None;
+                    t.starting = false;
+                    t.asleep = true;
+                }
+            }
+        }
+        let path = item.wt.path;
+        let branch = item.wt.branch;
+        let force = item.wt.dirty;
+        let delete_branch = item.wt.ahead == 0;
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
-            let res = git::remove_worktree(&repo, &path, branch.as_deref(), force, true);
+            let res = git::remove_worktree(&repo, &path, branch.as_deref(), force, delete_branch);
             let _ = out.send(Msg::WorktreeDone { removed: Some(path), res });
         });
     }
 
     fn worktree_prune_orphaned(&mut self) {
         let (repo, targets, skipped) = match &mut self.view {
-            View::Worktrees { repo: Some(repo), items: Some(list), confirm_remove, busy, error, .. } => {
+            View::Worktrees { repo: Some(repo), items: Some(list), confirm_merge, confirm_remove, busy, error, .. } => {
                 if *busy {
                     return;
                 }
@@ -5142,6 +6459,7 @@ impl App {
                         }
                     }
                 }
+                *confirm_merge = None;
                 *confirm_remove = None;
                 *error = None;
                 *busy = true;
@@ -5174,11 +6492,13 @@ impl App {
         if !matches!(self.view, View::Worktrees { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
         }
-        let (sel, len, has_confirm) = match &self.view {
-            View::Worktrees { items, sel, confirm_remove, .. } => (*sel, items.as_ref().map_or(0, Vec::len), confirm_remove.is_some()),
+        let (sel, len, has_confirm_remove, has_confirm_merge) = match &self.view {
+            View::Worktrees { items, sel, confirm_remove, confirm_merge, .. } => {
+                (*sel, items.as_ref().map_or(0, Vec::len), confirm_remove.is_some(), confirm_merge.is_some())
+            }
             _ => return false,
         };
-        if has_confirm {
+        if has_confirm_remove {
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
                     self.worktree_remove(sel, true);
@@ -5193,21 +6513,38 @@ impl App {
                 _ => {}
             }
         }
+        if has_confirm_merge {
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Char('m') => {
+                    self.worktree_merge(sel, true);
+                    return true;
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    if let View::Worktrees { confirm_merge, .. } = &mut self.view {
+                        *confirm_merge = None;
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                if let View::Worktrees { sel, confirm_remove, .. } = &mut self.view {
+                if let View::Worktrees { sel, confirm_merge, confirm_remove, .. } = &mut self.view {
                     *sel = sel.saturating_sub(1);
+                    *confirm_merge = None;
                     *confirm_remove = None;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if let View::Worktrees { sel, confirm_remove, .. } = &mut self.view {
+                if let View::Worktrees { sel, confirm_merge, confirm_remove, .. } = &mut self.view {
                     *sel = (*sel + 1).min(len.saturating_sub(1));
+                    *confirm_merge = None;
                     *confirm_remove = None;
                 }
             }
             KeyCode::Enter | KeyCode::Char('f') => self.worktree_focus(sel),
-            KeyCode::Char('m') => self.worktree_merge(sel),
+            KeyCode::Char('m') => self.worktree_merge(sel, false),
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => self.worktree_remove(sel, false),
             KeyCode::Char('p') => self.worktree_prune_orphaned(),
             KeyCode::Char('r') => self.refresh_worktrees(),
@@ -5502,6 +6839,9 @@ impl App {
                 self.plain_key(k);
             }
             if self.input != before {
+                if let View::Diff { confirm, .. } = &mut self.view {
+                    *confirm = false;
+                }
                 self.slash.sel = 0;
                 self.slash.top = 0;
                 if !self.input.starts_with('/') {
@@ -5679,7 +7019,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -5707,21 +7047,29 @@ impl App {
             self.welcome = false;
         }
         self.menu = Some(m);
+        if kind == MenuKind::Search {
+            self.ensure_search_fresh("");
+        }
         self.fix_effort();
     }
 
     pub fn open_search(&mut self, query: Option<&str>) {
         self.open_menu(MenuKind::Search);
-        if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+        let q = query.map(str::trim).filter(|q| !q.is_empty());
+        if let Some(q) = q {
             if let Some(m) = self.menu.as_mut() {
                 m.query = q.to_string();
             }
+            self.ensure_search_fresh(q);
         }
     }
 
     /// The model item under the cursor in the picker: (agent, model).
     fn picked(&self) -> Option<(String, ModelInfo)> {
         let m = self.menu.as_ref()?;
+        if m.kind != MenuKind::Model {
+            return None;
+        }
         let data = self.menu_data(m);
         match &data.items.get(m.sel)?.act {
             Act::Model(a, id) => {
@@ -5735,6 +7083,9 @@ impl App {
 
     /// Keep the chosen reasoning level valid for the selected model.
     fn fix_effort(&mut self) {
+        if !self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Model) {
+            return;
+        }
         let Some((agent, info)) = self.picked() else { return };
         let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
         let Some(m) = self.menu.as_mut() else { return };
@@ -5858,17 +7209,23 @@ impl App {
             let c = self.agent_hue(&a);
             items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
         }
-        if let Some(t) = self.focused().filter(|t| matches!(t.meta.kind, Kind::Claude | Kind::Codex) && !t.meta.bili && t.meta.lane.is_none()) {
+        if let Some(t) = self.focused().filter(|t| !t.meta.bili && t.meta.lane.is_none()) {
             let (label, command) = if self.comparisons.contains_key(&t.meta.id) {
                 ("Stop comparison", "stop")
             } else {
-                ("Compare draft · 6 calls", "compare")
+                ("Compare draft · Harness²", "compare")
             };
             items.push(Item::new(label, "compare execution instructions on one task", Act::Run(command.into())));
+            let evolve_label = if self.auto_evolve { "Auto-evolve: off" } else { "Auto-evolve: on" };
+            let evolve_cmd = if self.auto_evolve { "evolve off" } else { "evolve on" };
+            items.push(Item::new(evolve_label, "toggle automatic self-evolution after turns", Act::Run(evolve_cmd.into())));
         }
-        let acts: [(&str, &str, &str, Act); 21] = [
+        let acts: [(&str, &str, &str, Act); 24] = [
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("Search transcripts…", "search messages across active and archived rooms", "^f", Act::Run("search".into())),
+            ("Evolve harness now", "run Harness² self-evolution on this room", "/evolve now", Act::Run("evolve now".into())),
+            ("Durable memory", "view project and user memory entries", "/memory", Act::Run("memory list".into())),
+            ("Evolved skills", "list skills available in this project", "/skills", Act::Run("skills list".into())),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
             ("Worktrees…", "inspect, merge, or prune room worktrees", "/wt", Act::Run("worktrees".into())),
             ("Open beside…", "side chat, fork, changes, another room", "^\\", Act::Run("open".into())),
@@ -5976,6 +7333,24 @@ impl App {
                         Item::new("on", "route through billion-context", Act::Run("bili on".into())),
                         Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
                     ],
+                    ("evolve", 1) => vec![
+                        Item::new("on", "enable background auto-evolution", Act::Run("evolve on".into())),
+                        Item::new("off", "disable background auto-evolution", Act::Run("evolve off".into())),
+                        Item::new("now", "evolve this room's harness now", Act::Run("evolve now".into())),
+                        Item::new("parallel", "use parallel candidate search", Act::Run("evolve parallel".into())),
+                        Item::new("sequential", "use sequential refinement rounds", Act::Run("evolve sequential".into())),
+                        Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
+                        Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
+                    ],
+                    ("memory", 1) => vec![
+                        Item::new("list", "list project and user memory entries", Act::Run("memory list".into())),
+                        Item::new("show", "show a memory entry", Act::Complete("/memory show ".into())),
+                        Item::new("add", "save a project memory entry", Act::Complete("/memory add ".into())),
+                        Item::new("rm", "remove a project memory entry", Act::Complete("/memory rm ".into())),
+                    ],
+                    ("skills", 1) => vec![
+                        Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
+                    ],
                     _ => Vec::new(),
                 };
                 d.items = menu::filter(items, last);
@@ -6050,10 +7425,16 @@ impl App {
     fn menu_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let Some(m) = self.menu.as_ref() else { return };
+        if m.kind == MenuKind::Search {
+            let q = m.query.clone();
+            self.ensure_search_fresh(&q);
+        }
+        let m = self.menu.as_ref().unwrap();
         let data = self.menu_data(m);
         let n = data.items.len();
         let tabs = data.tabs.len();
         let m = self.menu.as_mut().unwrap();
+        let mut query_changed = false;
         match k.code {
             KeyCode::Esc => self.menu = None,
             KeyCode::Char('c') | KeyCode::Char('k') | KeyCode::Char('p') | KeyCode::Char('f') if ctrl => self.menu = None,
@@ -6089,11 +7470,12 @@ impl App {
                 return;
             }
             KeyCode::Backspace => {
-                m.query.pop();
+                query_changed = m.query.pop().is_some();
                 m.sel = 0;
                 m.top = 0;
             }
             KeyCode::Char('u') if ctrl => {
+                query_changed = !m.query.is_empty();
                 m.query.clear();
                 m.sel = 0;
                 m.top = 0;
@@ -6102,6 +7484,7 @@ impl App {
                 m.query.push(c);
                 m.sel = 0;
                 m.top = 0;
+                query_changed = true;
             }
             KeyCode::Enter => {
                 if let Some(it) = data.items.get(m.sel) {
@@ -6113,6 +7496,14 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if query_changed {
+            if let Some(m) = self.menu.as_ref() {
+                if m.kind == MenuKind::Search {
+                    let q = m.query.clone();
+                    self.ensure_search_fresh(&q);
+                }
+            }
         }
         self.fix_effort();
     }
@@ -6163,11 +7554,18 @@ impl App {
         }
     }
 
-    /// Search transcripts across loaded in-memory threads and persisted store rows (active + archived).
-    pub fn search_transcripts(&self, query: &str, limit: usize) -> Vec<crate::store::SearchHit> {
+    fn current_search_epoch(&self) -> u64 {
+        let mut h = self.search_store_epoch;
+        for t in &self.threads {
+            h = h.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(t.meta.id ^ t.search_rev);
+        }
+        h
+    }
+
+    fn search_in_memory(&self, query: &str, limit: usize) -> (Vec<crate::store::SearchHit>, Vec<ThreadId>) {
         let q = query.trim();
         if q.is_empty() || limit == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut order: Vec<usize> = (0..self.threads.len()).collect();
         order.sort_by(|&a, &b| (self.threads[b].since, b).cmp(&(self.threads[a].since, a)));
@@ -6203,13 +7601,78 @@ impl App {
                             updated: 0,
                         });
                         if hits.len() >= limit {
-                            return hits;
+                            return (hits, loaded_ids);
                         }
                     }
                 }
             }
         }
+        (hits, loaded_ids)
+    }
 
+    /// Refresh the cached search results for `query` if `(query, epoch)` changed, running any
+    /// SQLite search off-thread via `tokio::task::spawn_blocking` -> `Msg::SearchResults`.
+    pub fn ensure_search_fresh(&mut self, query: &str) {
+        let q = query.trim();
+        let epoch = self.current_search_epoch();
+        if self.search_cache.query == q && self.search_cache.epoch == epoch {
+            return;
+        }
+        self.search_cache.query = q.to_string();
+        self.search_cache.epoch = epoch;
+        self.search_cache.in_flight_id = self.search_cache.in_flight_id.wrapping_add(1);
+        self.search_cache.db_hits.clear();
+        if q.is_empty() {
+            self.search_cache.in_memory.clear();
+            self.search_cache.merged.clear();
+            return;
+        }
+        const SEARCH_LIMIT: usize = 60;
+        let (in_mem, loaded_ids) = self.search_in_memory(q, SEARCH_LIMIT);
+        #[cfg(test)]
+        {
+            self.search_cache.in_memory_scans += 1;
+        }
+        let saturated = in_mem.len() >= SEARCH_LIMIT;
+        self.search_cache.merged = in_mem.clone();
+        self.search_cache.in_memory = in_mem;
+        if !saturated {
+            if let Some(store) = &self.store {
+                let path = store.path().to_path_buf();
+                let req_id = self.search_cache.in_flight_id;
+                let query_owned = q.to_string();
+                let out = self.out.clone();
+                #[cfg(test)]
+                {
+                    self.search_cache.db_queries += 1;
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::spawn_blocking(move || {
+                        let hits = crate::store::Store::search_at(&path, &query_owned, &loaded_ids, SEARCH_LIMIT)
+                            .unwrap_or_default();
+                        let _ = out.send(Msg::SearchResults {
+                            id: req_id,
+                            query: query_owned,
+                            epoch,
+                            hits,
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    /// Search transcripts across loaded in-memory threads and persisted store rows (active + archived).
+    #[cfg(test)]
+    pub fn search_transcripts(&self, query: &str, limit: usize) -> Vec<crate::store::SearchHit> {
+        let q = query.trim();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let (in_mem, loaded_ids) = self.search_in_memory(q, limit);
+        if in_mem.len() >= limit {
+            return in_mem;
+        }
         if let Some(store) = &self.store {
             let db_hits = if loaded_ids.is_empty() {
                 store.search(q, limit)
@@ -6217,22 +7680,21 @@ impl App {
                 store.search_excluding(q, &loaded_ids, limit)
             };
             if let Ok(db_hits) = db_hits {
-                for h in db_hits {
-                    if seen.insert((h.thread_id, h.seq)) {
-                        hits.push(h);
-                        if hits.len() >= limit {
-                            break;
-                        }
-                    }
-                }
+                return merge_search_hits(&in_mem, &db_hits, limit);
             }
         }
-        hits
+        in_mem
     }
 
     fn search_data(&self, m: &Menu) -> MenuData {
         let q = m.query.trim();
-        let hits = if q.is_empty() { Vec::new() } else { self.search_transcripts(q, 60) };
+        let hits = if q.is_empty() {
+            Vec::new()
+        } else if self.search_cache.query == q && self.search_cache.epoch == self.current_search_epoch() {
+            self.search_cache.merged.clone()
+        } else {
+            self.search_in_memory(q, 60).0
+        };
         let items = hits.into_iter().map(|h| {
             let room = match (&h.parent_title, h.title.is_empty()) {
                 (Some(p), false) => format!("{p} › {}", h.title),
@@ -6734,6 +8196,7 @@ impl App {
                 }
             }
             Hit::StopProc(i, key) => {
+                self.bash_routes.remove(&key);
                 if let Some((_, root_id, cancel)) = self.bash_procs.remove(&key) {
                     cancel.cancel();
                     if let Some(r) = self.idx(root_id) {
@@ -6825,6 +8288,14 @@ impl App {
                     *confirm = false;
                 }
             }
+            Hit::DiffMode(m) => self.diff_set_mode(m),
+            Hit::DiffCycleMode => self.diff_cycle_mode(),
+            Hit::DiffNav => {
+                if let View::Diff { nav, confirm, .. } = &mut self.view {
+                    *nav = !*nav;
+                    *confirm = false;
+                }
+            }
             Hit::DiffStage => self.diff_stage(),
             Hit::DiffUnstage => self.diff_unstage(),
             Hit::DiffDiscard => self.diff_discard(),
@@ -6838,23 +8309,25 @@ impl App {
             }
             Hit::DiffQuote => self.diff_quote(),
             Hit::WorktreeSel(k) => {
-                if let View::Worktrees { sel, confirm_remove, .. } = &mut self.view {
+                if let View::Worktrees { sel, confirm_merge, confirm_remove, .. } = &mut self.view {
                     *sel = k;
+                    *confirm_merge = None;
                     *confirm_remove = None;
                 }
             }
             Hit::WorktreeFocus(k) => {
-                if let View::Worktrees { sel, confirm_remove, .. } = &mut self.view {
+                if let View::Worktrees { sel, confirm_merge, confirm_remove, .. } = &mut self.view {
                     *sel = k;
+                    *confirm_merge = None;
                     *confirm_remove = None;
                 }
                 self.worktree_focus(k);
             }
-            Hit::WorktreeMerge(k) => {
+            Hit::WorktreeMerge(k, confirmed) => {
                 if let View::Worktrees { sel, .. } = &mut self.view {
                     *sel = k;
                 }
-                self.worktree_merge(k);
+                self.worktree_merge(k, confirmed);
             }
             Hit::WorktreeRemove(k, confirmed) => {
                 if let View::Worktrees { sel, .. } = &mut self.view {
@@ -6863,7 +8336,8 @@ impl App {
                 self.worktree_remove(k, confirmed);
             }
             Hit::WorktreeCancelConfirm => {
-                if let View::Worktrees { confirm_remove, .. } = &mut self.view {
+                if let View::Worktrees { confirm_merge, confirm_remove, .. } = &mut self.view {
+                    *confirm_merge = None;
                     *confirm_remove = None;
                 }
             }
@@ -6899,6 +8373,10 @@ impl App {
                 }
             }
             Hit::Composer { room, x, y } => {
+                if let View::Diff { nav, confirm, .. } = &mut self.view {
+                    *nav = false;
+                    *confirm = false;
+                }
                 if self.launcher {
                     self.launcher_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                 }
@@ -7172,7 +8650,7 @@ impl App {
                 let r = self.root_of(self.focus);
                 let turn = self.threads[r].base.is_some() && !self.rail_all;
                 self.diff_jump = Some(rest.to_string());
-                self.show_diff(Some(turn));
+                self.show_diff(Some(if turn { DiffMode::Turn } else { DiffMode::All }));
             }
             "cost" => self.open_usage(),
             "welcome" => self.click(Hit::NewMenu, 0, 0),
@@ -7182,7 +8660,10 @@ impl App {
                 None => self.add_todo(&rest),
             },
             "remind" => self.remind(&rest),
-            "compare" => self.compare_draft(),
+            "compare" => self.compare_with_args(&rest),
+            "evolve" => self.evolve_cmd(&rest),
+            "memory" => self.memory_cmd(&rest),
+            "skills" => self.skills_cmd(&rest),
             "loop" => self.start_drive(&rest, true),
             "goal" => self.start_drive(&rest, false),
             "drive" => self.drive_cmd(&rest),
@@ -7398,6 +8879,24 @@ impl Drop for App {
     }
 }
 
+fn merge_search_hits(
+    in_memory: &[crate::store::SearchHit],
+    db_hits: &[crate::store::SearchHit],
+    limit: usize,
+) -> Vec<crate::store::SearchHit> {
+    let mut seen: HashSet<(ThreadId, usize)> = HashSet::new();
+    let mut hits = Vec::new();
+    for h in in_memory.iter().chain(db_hits.iter()) {
+        if hits.len() >= limit {
+            break;
+        }
+        if seen.insert((h.thread_id, h.seq)) {
+            hits.push(h.clone());
+        }
+    }
+    hits
+}
+
 fn block_fields(block: &Block) -> (&'static str, &str, &str, &str) {
     match block {
         Block::User(t) => ("user", t, "", ""),
@@ -7412,6 +8911,322 @@ fn block_fields(block: &Block) -> (&'static str, &str, &str, &str) {
 
 fn is_builtin_slash(name: &str) -> bool {
     menu::command(name).is_some() || matches!(name, "rail" | "file" | "compare" | "drive" | "orch" | "py")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompareArgs {
+    k: usize,
+    mode: crate::harness::Mode,
+    verify_cmd: Option<String>,
+    task: String,
+}
+
+fn default_harness_bundle() -> crate::store::HarnessBundle {
+    crate::store::HarnessBundle {
+        instructions: "Complete the supplied task accurately.".into(),
+        ..Default::default()
+    }
+}
+
+fn bundle_to_components(b: &crate::store::HarnessBundle) -> crate::harness::Components {
+    crate::harness::Components {
+        instructions: b.instructions.clone(),
+        tool_guidance: b.tool_guidance.clone(),
+        guardrails: b.guardrails.clone(),
+        subagent_policy: b.subagent_policy.clone(),
+        meta_prompt: b.meta_prompt.clone(),
+    }
+}
+
+fn apply_components_to_bundle(b: &mut crate::store::HarnessBundle, c: crate::harness::Components) {
+    b.instructions = c.instructions;
+    b.tool_guidance = c.tool_guidance;
+    b.guardrails = c.guardrails;
+    b.subagent_policy = c.subagent_policy;
+    b.meta_prompt = c.meta_prompt;
+}
+
+fn parse_k_flag(tok: &str) -> Option<usize> {
+    tok.strip_prefix("k=")
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+}
+
+fn take_quoted_prefix(s: &str) -> Option<(String, &str)> {
+    let trimmed = s.trim_start();
+    let quote = trimmed.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for (idx, ch) in trimmed[quote.len_utf8()..].char_indices() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == '"' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            let rest_idx = quote.len_utf8() + idx + ch.len_utf8();
+            return Some((out, trimmed[rest_idx..].trim()));
+        }
+        out.push(ch);
+    }
+    None
+}
+
+fn parse_compare_options_and_task(
+    tokens: &[&str],
+    default_mode: crate::harness::Mode,
+    default_k: usize,
+) -> Result<(usize, crate::harness::Mode, String), String> {
+    let mut k = default_k.max(1);
+    let mut mode = default_mode;
+    let mut task_words = Vec::new();
+    let mut seen_task = false;
+    for &tok in tokens {
+        if !seen_task {
+            if tok == "parallel" {
+                mode = crate::harness::Mode::Parallel;
+                continue;
+            }
+            if tok == "sequential" {
+                mode = crate::harness::Mode::Sequential;
+                continue;
+            }
+            if let Some(raw_k) = tok.strip_prefix("k=") {
+                let parsed = raw_k
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid k value {raw_k:?}; use k=1..16"))?;
+                if parsed == 0 {
+                    return Err("k must be at least 1".into());
+                }
+                k = parsed.min(16);
+                continue;
+            }
+        }
+        seen_task = true;
+        task_words.push(tok);
+    }
+    Ok((k, mode, task_words.join(" ")))
+}
+
+fn parse_compare_args(
+    raw: &str,
+    default_mode: crate::harness::Mode,
+    default_k: usize,
+) -> Result<CompareArgs, String> {
+    let trimmed = raw.trim();
+    let (k, mode, verify_cmd, task) = if let Some((before, after)) = trimmed.split_once("check:") {
+        let before = before.trim();
+        let after = after.trim();
+        let before_tokens: Vec<&str> = before.split_whitespace().collect();
+        let (k, mode, before_task) = parse_compare_options_and_task(&before_tokens, default_mode, default_k)?;
+        if let Some((cmd, remainder)) = take_quoted_prefix(after) {
+            if cmd.trim().is_empty() {
+                return Err("check: command cannot be empty".into());
+            }
+            let rem_tokens: Vec<&str> = remainder.split_whitespace().collect();
+            let (k2, mode2, rem_task) = parse_compare_options_and_task(&rem_tokens, mode, k)?;
+            let combined_task = [before_task, rem_task]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (k2, mode2, Some(cmd), combined_task)
+        } else if !before_task.is_empty() {
+            if after.is_empty() {
+                return Err("check: command cannot be empty".into());
+            }
+            (k, mode, Some(after.to_string()), before_task)
+        } else if let Some((cmd, rem)) = after.split_once(" -- ") {
+            let cmd = cmd.trim();
+            if cmd.is_empty() {
+                return Err("check: command cannot be empty".into());
+            }
+            (k, mode, Some(cmd.to_string()), rem.trim().to_string())
+        } else {
+            let mut parts = after.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("").trim();
+            if cmd.is_empty() {
+                return Err("check: command cannot be empty".into());
+            }
+            let rem = parts.next().unwrap_or("").trim();
+            (k, mode, Some(cmd.to_string()), rem.to_string())
+        }
+    } else {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let (k, mode, task) = parse_compare_options_and_task(&tokens, default_mode, default_k)?;
+        (k, mode, None, task)
+    };
+    Ok(CompareArgs { k, mode, verify_cmd, task })
+}
+
+fn last_user_prompt(t: &Thread) -> Option<String> {
+    t.blocks.iter().rev().find_map(|b| match b {
+        Block::User(s) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    })
+}
+
+fn summarize_last_turn(t: &Thread) -> (bool, usize, String, String, Option<String>) {
+    let start = t
+        .blocks
+        .iter()
+        .rposition(|b| matches!(b, Block::User(_)))
+        .unwrap_or(0);
+    let mut objective = t.meta.title.clone();
+    let mut outcome = String::new();
+    let mut tool_count = 0usize;
+    let mut err_parts = Vec::new();
+    for b in &t.blocks[start..] {
+        match b {
+            Block::User(s) => objective = s.clone(),
+            Block::Assistant(s) => outcome = s.clone(),
+            Block::Tool { title, detail, state, output, .. } => {
+                tool_count += 1;
+                if *state == ToolState::Failed {
+                    let snippet = provider::one_line(output, 240);
+                    err_parts.push(format!("{title} ({detail}) failed: {snippet}"));
+                }
+            }
+            Block::Error(e) => err_parts.push(e.clone()),
+            _ => {}
+        }
+    }
+    let has_error = t.failed || !err_parts.is_empty();
+    let derived_err = (!err_parts.is_empty()).then(|| err_parts.join("\n"));
+    (has_error, tool_count, objective, outcome, derived_err)
+}
+
+fn extract_json_map(raw: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value;
+    let trimmed = raw.trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        return Some(map);
+    }
+    if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let body = after.strip_prefix("json").unwrap_or(after);
+        if let Some(end) = body.rfind("```") {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body[..end].trim()) {
+                return Some(map);
+            }
+        }
+    }
+    let open = trimmed.find('{')?;
+    let close = trimmed.rfind('}')?;
+    if close > open {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&trimmed[open..=close]) {
+            return Some(map);
+        }
+    }
+    None
+}
+
+fn parse_evolve_proposal(
+    raw: &str,
+    base: &crate::store::HarnessBundle,
+    task: &str,
+    expected_rev: i64,
+) -> Option<(crate::store::HarnessBundle, String)> {
+    let map = extract_json_map(raw)?;
+    let adopt = map
+        .get("adopt")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            map.get("verdict")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("ADOPT"))
+        })
+        .unwrap_or(false);
+    if !adopt {
+        return None;
+    }
+    let mut next = base.clone();
+    let mut changed = false;
+    let update = |dst: &mut String, key: &str, changed: &mut bool| {
+        if let Some(val) = map.get(key).and_then(|v| v.as_str()) {
+            let t = val.trim();
+            if !t.is_empty() && t != dst.trim() {
+                *dst = t.to_string();
+                *changed = true;
+            }
+        }
+    };
+    update(&mut next.instructions, "instructions", &mut changed);
+    update(&mut next.tool_guidance, "tool_guidance", &mut changed);
+    update(&mut next.guardrails, "guardrails", &mut changed);
+    update(&mut next.subagent_policy, "subagent_policy", &mut changed);
+    update(&mut next.meta_prompt, "meta_prompt", &mut changed);
+    let lesson = map
+        .get("lesson")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Refined harness from turn reflection")
+        .to_string();
+    if !changed {
+        return None;
+    }
+    next.lessons.push(crate::store::LessonEntry {
+        revision: expected_rev + 1,
+        task: task.to_string(),
+        verdict: "ADOPT".into(),
+        lesson: lesson.clone(),
+        score: None,
+        at: crate::todo::now(),
+    });
+    Some((next, lesson))
+}
+
+fn evolve_read_only(name: &str, args: &serde_json::Value) -> bool {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    match name {
+        "memory_manage" => matches!(action.as_str(), "read" | "list"),
+        "skill_manage" => matches!(action.as_str(), "list" | "read"),
+        _ => false,
+    }
+}
+
+fn evolve_preview(name: &str, args: &serde_json::Value) -> String {
+    let g = |k: &str| args[k].as_str().unwrap_or("");
+    let cut = |s: &str| s.chars().take(1200).collect::<String>();
+    let scope = match g("scope").trim() {
+        "" => "project",
+        s => s,
+    };
+    let action = g("action");
+    match name {
+        "memory_manage" => {
+            let key = g("key");
+            let entry = g("entry");
+            if entry.is_empty() {
+                format!("[{scope}] {action} {key}").trim().to_string()
+            } else {
+                format!("[{scope}] {action} {key}\n{}", cut(entry))
+            }
+        }
+        "skill_manage" => {
+            let slug = g("name");
+            let desc = g("description");
+            let old = g("old");
+            let new = g("new");
+            let content = g("content");
+            let mut out = format!("[{scope}] {action} {slug}");
+            if !desc.is_empty() {
+                out.push_str(&format!("\ndescription: {}", cut(desc)));
+            }
+            if !old.is_empty() || !new.is_empty() {
+                out.push_str(&format!("\n- {}\n+ {}", cut(old), cut(new)));
+            } else if !content.is_empty() {
+                out.push_str(&format!("\n{}", cut(content)));
+            }
+            out
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -7472,6 +9287,12 @@ mod tests {
         let app = App {
             comparisons: HashMap::new(),
             comparison_serial: 0,
+            auto_evolve: false,
+            evolve_mode: crate::harness::Mode::Sequential,
+            evolve_k: 1,
+            evolve_jobs: HashMap::new(),
+            evolve_serial: 0,
+            evolve_proposals: HashMap::new(),
             idle_after: None,
             pal: Pal::night(),
             threads: Vec::new(),
@@ -7488,6 +9309,7 @@ mod tests {
             next_py: 1,
             tool_wait: HashMap::new(),
             bash_procs: HashMap::new(),
+            bash_routes: HashMap::new(),
             next_proc: 1,
             trusted: Default::default(),
             store: None,
@@ -7574,6 +9396,8 @@ mod tests {
             glass: Vec::new(),
             hero_card: None,
             motion_ok: false,
+            search_cache: SearchCache::default(),
+            search_store_epoch: 0,
         };
         (app, rx)
     }
@@ -7606,21 +9430,35 @@ mod tests {
     fn resolves_preset_and_custom_login_commands() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let custom_kiro = dir.path().join("custom-kiro-cli");
-        std::fs::write(&custom_kiro, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&custom_kiro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kiro_override = dir.path().join("kiro-cli");
+        std::fs::write(&kiro_override, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kiro_override, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let npx_wrapper = dir.path().join("npx");
+        std::fs::write(&npx_wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&npx_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut agents = HashMap::new();
-        agents.insert("kiro".to_string(), vec![custom_kiro.to_string_lossy().to_string(), "acp".to_string()]);
-        agents.insert("github".to_string(), vec![custom_kiro.to_string_lossy().to_string()]);
+        agents.insert("kiro".to_string(), vec![kiro_override.to_string_lossy().to_string(), "acp".to_string()]);
+        agents.insert(
+            "claude".to_string(),
+            vec![npx_wrapper.to_string_lossy().to_string(), "-y".to_string(), "pkg".to_string(), "--acp".to_string()],
+        );
+        agents.insert("github".to_string(), vec![kiro_override.to_string_lossy().to_string()]);
 
         assert_eq!(
             resolve_login_cmd(&agents, "cursor"),
             Some(("cursor-agent".to_string(), &["login"][..]))
         );
+        // Matching binary basename swaps in the configured custom path.
         assert_eq!(
             resolve_login_cmd(&agents, "kiro"),
-            Some((custom_kiro.to_string_lossy().to_string(), &["login"][..]))
+            Some((kiro_override.to_string_lossy().to_string(), &["login"][..]))
+        );
+        // Wrapper like `npx` with a different basename must never run `npx auth login`!
+        assert_eq!(
+            resolve_login_cmd(&agents, "claude"),
+            Some(("claude".to_string(), &["auth", "login", "--claudeai"][..]))
         );
         assert_eq!(
             resolve_login_cmd(&agents, "github"),
@@ -7872,6 +9710,110 @@ mod tests {
         assert!(app.menu.is_none());
     }
 
+    #[tokio::test]
+    async fn search_redraws_reuse_cached_results_and_merge_off_thread_db_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("cached_search.db")).unwrap();
+
+        let r1 = test_meta(1, "Loaded Room", None, None);
+        store.save(&r1, &[Block::User("saved needle".into())], Some(0)).unwrap();
+        let r2 = test_meta(2, "Archived Room", None, None);
+        store.save(&r2, &[Block::Assistant("archived needle".into())], Some(0)).unwrap();
+        store.set_archived(2, true).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, Some(store));
+        app.ensure_loaded(0);
+
+        app.open_search(Some("needle"));
+        assert_eq!(app.search_cache.in_memory_scans, 1);
+        assert_eq!(app.search_cache.db_queries, 1);
+
+        // Immediately shows in-memory hit before DB results arrive.
+        let m = app.menu.as_ref().unwrap();
+        assert_eq!(app.menu_data(m).items.len(), 1);
+
+        // Simulate multiple UI redraw frames and Up/Down navigation with unchanged query:
+        // must NOT re-scan memory or re-query SQLite!
+        for _ in 0..5 {
+            let q = app.menu.as_ref().unwrap().query.clone();
+            app.ensure_search_fresh(&q);
+            let m = app.menu.as_ref().unwrap();
+            let _ = app.menu_data(m);
+            app.menu_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(app.search_cache.in_memory_scans, 1);
+        assert_eq!(app.search_cache.db_queries, 1);
+
+        // Deliver off-thread Msg::SearchResults -> merges archived DB hit.
+        let mut got_results = false;
+        while let Ok(msg) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            let Some(msg) = msg else { break };
+            if matches!(msg, Msg::SearchResults { .. }) {
+                app.on_msg(msg);
+                got_results = true;
+                break;
+            }
+        }
+        assert!(got_results, "expected off-thread Msg::SearchResults");
+        let m = app.menu.as_ref().unwrap();
+        let data = app.menu_data(m);
+        assert_eq!(data.items.len(), 2);
+
+        // Further redraws after results land still reuse the cache without re-querying.
+        for _ in 0..3 {
+            let q = app.menu.as_ref().unwrap().query.clone();
+            app.ensure_search_fresh(&q);
+            let _ = app.menu_data(app.menu.as_ref().unwrap());
+        }
+        assert_eq!(app.search_cache.in_memory_scans, 1);
+        assert_eq!(app.search_cache.db_queries, 1);
+
+        // Stale Msg::SearchResults from an older id/query is ignored.
+        app.on_msg(Msg::SearchResults {
+            id: 999,
+            query: "needle".into(),
+            epoch: app.current_search_epoch(),
+            hits: vec![],
+        });
+        assert_eq!(app.menu_data(app.menu.as_ref().unwrap()).items.len(), 2);
+
+        // Changing query triggers a new scan/query.
+        app.menu_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.search_cache.in_memory_scans, 2);
+        assert_eq!(app.search_cache.db_queries, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_bash_tool_chunks_route_deterministically_without_crosstalk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let room = 1;
+        app.threads.push(Thread::new(test_meta(room, "room", None, None), Vec::new(), true));
+
+        // 1. Two concurrent bash calls with IDENTICAL detail ("sleep 1") stay separated.
+        app.on_agent(room, AgentEvent::ToolStart { id: "t1".into(), title: "Bash".into(), detail: "sleep 1".into() });
+        app.on_agent(room, AgentEvent::ToolStart { id: "t2".into(), title: "Bash".into(), detail: "sleep 1".into() });
+        // Also an unrelated running bash block with a different detail.
+        app.on_agent(room, AgentEvent::ToolStart { id: "t3".into(), title: "Bash".into(), detail: "echo other".into() });
+
+        app.on_msg(Msg::ToolChunk { room, key: "kiln-bash-1".into(), detail: "sleep 1".into(), chunk: "one-a\n".into() });
+        app.on_msg(Msg::ToolChunk { room, key: "kiln-bash-2".into(), detail: "sleep 1".into(), chunk: "two-a\n".into() });
+        app.on_msg(Msg::ToolChunk { room, key: "kiln-bash-1".into(), detail: "sleep 1".into(), chunk: "one-b\n".into() });
+        app.on_msg(Msg::ToolChunk { room, key: "kiln-bash-2".into(), detail: "sleep 1".into(), chunk: "two-b\n".into() });
+
+        // Unmatched detail (e.g. ToolStart hasn't arrived yet) must NOT fall back to t3/t1/t2!
+        app.on_msg(Msg::ToolChunk { room, key: "kiln-bash-4".into(), detail: "missing yet".into(), chunk: "orphan\n".into() });
+
+        assert!(matches!(&app.threads[0].blocks[0], Block::Tool { id, output, .. } if id == "t1" && output == "one-a\none-b\n"));
+        assert!(matches!(&app.threads[0].blocks[1], Block::Tool { id, output, .. } if id == "t2" && output == "two-a\ntwo-b\n"));
+        assert!(matches!(&app.threads[0].blocks[2], Block::Tool { id, output, .. } if id == "t3" && output.is_empty()));
+
+        // Once ToolDone cleans up kiln-bash-1, late chunks don't re-route to another block.
+        app.on_msg(Msg::ToolDone { room, key: "kiln-bash-1".into() });
+        assert!(!app.bash_routes.contains_key("kiln-bash-1"));
+    }
+
     #[test]
     fn diff_targets_parses_files_and_hunks() {
         let diff = "\
@@ -7920,6 +9862,60 @@ index 000..333
         assert_eq!(targets[4].slice(diff), "@@ -0,0 +1,1 @@\n+hello");
     }
 
+    #[test]
+    fn diff_targets_parses_quoted_renamed_and_space_b_paths() {
+        let diff = concat!(
+            "diff --git a/dir/foo b/bar.txt b/dir/foo b/bar.txt\n",
+            "index 111..222 100644\n",
+            "--- a/dir/foo b/bar.txt\n",
+            "+++ b/dir/foo b/bar.txt\n",
+            "@@ -1,1 +1,2 @@\n",
+            " ok\n",
+            "+more\n",
+            "diff --git \"a/caf\\303\\251 \\\"1\\\".txt\" \"b/caf\\303\\251 \\\"1\\\".txt\"\n",
+            "index 111..222 100644\n",
+            "--- \"a/caf\\303\\251 \\\"1\\\".txt\"\n",
+            "+++ \"b/caf\\303\\251 \\\"1\\\".txt\"\n",
+            "@@ -1,1 +1,2 @@\n",
+            " a\n",
+            "+b\n",
+            "diff --git a/old name.txt b/new name.txt\n",
+            "similarity index 100%\n",
+            "rename from old name.txt\n",
+            "rename to new name.txt\n",
+            "diff --git a/gone.txt b/gone.txt\n",
+            "deleted file mode 100644\n",
+            "index 111..000\n",
+            "--- a/gone.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-bye"
+        );
+        let targets = diff_targets(diff);
+        assert_eq!(targets.len(), 7);
+
+        assert_eq!(targets[0].kind, DiffKind::File);
+        assert_eq!(targets[0].path, "dir/foo b/bar.txt");
+        assert_eq!(targets[1].kind, DiffKind::Hunk);
+        assert_eq!(targets[1].path, "dir/foo b/bar.txt");
+
+        assert_eq!(targets[2].kind, DiffKind::File);
+        assert_eq!(targets[2].path, "café \"1\".txt");
+        assert_eq!(targets[3].kind, DiffKind::Hunk);
+        assert_eq!(targets[3].old_header, "--- \"a/caf\\303\\251 \\\"1\\\".txt\"");
+        assert_eq!(targets[3].new_header, "+++ \"b/caf\\303\\251 \\\"1\\\".txt\"");
+
+        assert_eq!(targets[4].kind, DiffKind::File);
+        assert_eq!(targets[4].path, "new name.txt");
+        assert_eq!(targets[4].rename_from.as_deref(), Some("old name.txt"));
+        assert_eq!(targets[4].rename_to.as_deref(), Some("new name.txt"));
+
+        assert_eq!(targets[5].kind, DiffKind::File);
+        assert_eq!(targets[5].path, "gone.txt");
+        assert_eq!(targets[6].kind, DiffKind::Hunk);
+        assert_eq!(targets[6].new_header, "+++ /dev/null");
+    }
+
     #[tokio::test]
     async fn diff_key_navigates_confirms_and_quotes_into_composer() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7940,38 +9936,66 @@ index 111..222 100644
             text: diff.into(),
             scroll: 0,
             cache: None,
-            turn: false,
+            mode: DiffMode::All,
             sel: 0,
             confirm: false,
+            nav: false,
         };
 
-        // Down selects the hunk (index 1).
-        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, .. }));
+        // Typing normal text ("so", "x", "yes") goes straight to the composer, never staging/discarding.
+        for ch in ['s', 'o', ' ', 'x', 'y', 'e', 's'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.input, "so xyes");
+        assert!(matches!(app.view, View::Diff { sel: 0, confirm: false, nav: false, .. }));
 
-        // First 'x' arms discard confirmation without running discard.
+        app.input.clear();
+        app.cursor = 0;
+
+        // Down selects the hunk (index 1) even before entering nav mode.
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: false, .. }));
+
+        // Alt-x arms discard from composer mode, and typing 'y' writes to composer & clears confirm.
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, nav: false, .. }));
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(app.input, "y");
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: false, .. }));
+        app.input.clear();
+        app.cursor = 0;
+
+        // Tab toggles explicit diff-navigation mode.
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: true, .. }));
+
+        // 'u' in nav mode does NOT arm discard.
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: true, .. }));
+
+        // First 'x' in nav mode arms discard confirmation without running discard.
         app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, .. }));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, nav: true, .. }));
 
         // 'n' cancels confirmation and stays in View::Diff.
         app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
-        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, .. }));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: true, .. }));
 
-        // 'u' also arms discard confirmation; moving selection clears it.
-        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
-        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, .. }));
-        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert!(matches!(app.view, View::Diff { sel: 0, confirm: false, .. }));
+        // Re-arming and moving selection clears confirmation.
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, nav: true, .. }));
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(matches!(app.view, View::Diff { sel: 0, confirm: false, nav: true, .. }));
 
         // Move back to hunk and press Enter to quote into composer and return to View::Chat.
-        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.view, View::Chat));
         assert!(app.input.contains("In `foo.rs`:"));
         assert!(app.input.contains("```diff\n@@ -1,2 +1,3 @@\n a\n+b\n c\n```"));
         assert_eq!(app.cursor, app.input.len());
 
-        // 'q' on file target quotes the file diff as well.
+        // 'q' in nav mode on file target quotes the file diff as well.
         app.input.clear();
         app.cursor = 0;
         app.view = View::Diff {
@@ -7979,9 +10003,10 @@ index 111..222 100644
             text: diff.into(),
             scroll: 0,
             cache: None,
-            turn: false,
+            mode: DiffMode::All,
             sel: 0,
             confirm: false,
+            nav: true,
         };
         app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(matches!(app.view, View::Chat));
@@ -8110,6 +10135,8 @@ index 111..222 100644
             items: Some(items),
             sel: 2,
             scroll: 0,
+            main_dirty: false,
+            confirm_merge: None,
             confirm_remove: None,
             busy: false,
             error: None,
@@ -8124,6 +10151,276 @@ index 111..222 100644
         assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
         assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
         assert!(matches!(&app.view, View::Worktrees { confirm_remove: None, busy: true, .. }));
+    }
+
+    #[tokio::test]
+    async fn worktree_manager_does_not_mark_old_archived_rooms_orphaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("kiln.db")).unwrap();
+        let wt_oldest = dir.path().join("wt-1");
+        std::fs::create_dir_all(&wt_oldest).unwrap();
+        for i in 1..=210u64 {
+            let p = if i == 1 { wt_oldest.clone() } else { dir.path().join(format!("wt-{i}")) };
+            let m = ThreadMeta {
+                id: i,
+                title: format!("archived {i}"),
+                kind: Kind::Claude,
+                model: None,
+                cwd: p,
+                branch: Some(format!("kiln/t{i}")),
+                session: None,
+                bili: false,
+                effort: None,
+                spend: 0.0,
+                prior: 0.0,
+                tokens: 0,
+                parent: None,
+                lane: None,
+                done: None,
+                stopped: false,
+                delegate: true,
+                auto: false,
+                orchestrate: false,
+                python: false,
+                native: false,
+                drive: None,
+                standing: None,
+                helper: false,
+            };
+            store.save(&m, &[], None).unwrap();
+            store.set_archived(i, true).unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = App::new(Pal::night(), dir.path().to_path_buf(), tx, Some(store));
+        let raw = vec![git::Worktree {
+            path: wt_oldest,
+            branch: Some("kiln/t1".into()),
+            head: "1111111".into(),
+            is_main: false,
+            bare: false,
+            prunable: false,
+            dirty: false,
+            ahead: 0,
+            behind: 0,
+        }];
+        let items = app.build_worktree_items(raw);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0].owner, WorktreeOwner::Archived { id: 1, title, .. } if title == "archived 1"));
+    }
+
+    #[tokio::test]
+    async fn worktree_merge_requires_confirm_and_blocks_busy_or_dirty_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let (mut app, _rx) = test_app(dir.path().to_path_buf());
+        let mut t = Thread::new(
+            ThreadMeta {
+                id: 1,
+                title: "room".into(),
+                kind: Kind::Claude,
+                model: None,
+                cwd: wt.clone(),
+                branch: Some("kiln/t1".into()),
+                session: None,
+                bili: false,
+                effort: None,
+                spend: 0.0,
+                prior: 0.0,
+                tokens: 0,
+                parent: None,
+                lane: None,
+                done: None,
+                stopped: false,
+                delegate: true,
+                auto: false,
+                orchestrate: false,
+                python: false,
+                native: false,
+                drive: None,
+                standing: None,
+                helper: false,
+            },
+            Vec::new(),
+            true,
+        );
+        t.busy = true;
+        app.threads = vec![t];
+
+        let raw_with_dirty_main = vec![
+            git::Worktree {
+                path: dir.path().to_path_buf(),
+                branch: Some("main".into()),
+                head: "1111111".into(),
+                is_main: true,
+                bare: false,
+                prunable: false,
+                dirty: true,
+                ahead: 0,
+                behind: 0,
+            },
+            git::Worktree {
+                path: wt.clone(),
+                branch: Some("kiln/t1".into()),
+                head: "2222222".into(),
+                is_main: false,
+                bare: false,
+                prunable: false,
+                dirty: false,
+                ahead: 1,
+                behind: 0,
+            },
+        ];
+
+        app.view = View::Worktrees {
+            repo: Some(dir.path().to_path_buf()),
+            items: None,
+            sel: 0,
+            scroll: 0,
+            main_dirty: false,
+            confirm_merge: None,
+            confirm_remove: None,
+            busy: true,
+            error: None,
+        };
+        app.on_msg(Msg::Worktrees(Ok(raw_with_dirty_main.clone())));
+
+        // Busy room blocks merge.
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_merge: None, busy: false, error: Some(e), .. } if e.contains("running")));
+
+        // Idle room with dirty main checkout still blocks merge.
+        app.threads[0].busy = false;
+        let mut clean_owner_raw = raw_with_dirty_main;
+        app.on_msg(Msg::Worktrees(Ok(clean_owner_raw.clone())));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_merge: None, busy: false, error: Some(e), .. } if e.contains("uncommitted")));
+
+        // Clean main checkout + idle room: first 'm' arms confirm_merge, 'n' cancels, 'm' then 'y' dispatches.
+        clean_owner_raw[0].dirty = false;
+        app.on_msg(Msg::Worktrees(Ok(clean_owner_raw)));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_merge: Some(p), busy: false, .. } if p == &wt));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_merge: None, busy: false, .. }));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_merge: None, busy: true, .. }));
+    }
+
+    #[tokio::test]
+    async fn worktree_remove_handles_live_process_and_preserves_unmerged_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = tmp_canon.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git_run(&repo, &["init", "-q", "-b", "main"]);
+        git_run(&repo, &["config", "user.email", "test@example.com"]);
+        git_run(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git_run(&repo, &["add", "README.md"]);
+        git_run(&repo, &["commit", "-q", "-m", "init"]);
+
+        let wt = tmp_canon.join("wt-ahead");
+        git_run(&repo, &["worktree", "add", "-b", "kiln/t1", wt.to_str().unwrap(), "HEAD"]);
+        std::fs::write(wt.join("work.txt"), "ahead\n").unwrap();
+        git_run(&wt, &["add", "work.txt"]);
+        git_run(&wt, &["commit", "-q", "-m", "unmerged work"]);
+
+        let (mut app, mut rx) = test_app(repo.clone());
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut t = Thread::new(
+            ThreadMeta {
+                id: 1,
+                title: "room".into(),
+                kind: Kind::Claude,
+                model: None,
+                cwd: wt.clone(),
+                branch: Some("kiln/t1".into()),
+                session: None,
+                bili: false,
+                effort: None,
+                spend: 0.0,
+                prior: 0.0,
+                tokens: 0,
+                parent: None,
+                lane: None,
+                done: None,
+                stopped: false,
+                delegate: true,
+                auto: false,
+                orchestrate: false,
+                python: false,
+                native: false,
+                drive: None,
+                standing: None,
+                helper: false,
+            },
+            Vec::new(),
+            true,
+        );
+        t.tx = Some(cmd_tx);
+        t.busy = true;
+        app.threads = vec![t];
+
+        let raw = git::list_worktrees(&repo).unwrap();
+        app.view = View::Worktrees {
+            repo: Some(repo.clone()),
+            items: None,
+            sel: 0,
+            scroll: 0,
+            main_dirty: false,
+            confirm_merge: None,
+            confirm_remove: None,
+            busy: true,
+            error: None,
+        };
+        app.on_msg(Msg::Worktrees(Ok(raw)));
+
+        // Busy thread refuses removal and keeps live process.
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_remove: None, busy: false, error: Some(e), .. } if e.contains("running")));
+        assert!(app.threads[0].tx.is_some());
+
+        // Idle live process: first 'd' confirms, 'y' shuts down live process and dispatches removal.
+        app.threads[0].busy = false;
+        let raw = git::list_worktrees(&repo).unwrap();
+        app.on_msg(Msg::Worktrees(Ok(raw)));
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)));
+        assert!(matches!(&app.view, View::Worktrees { confirm_remove: Some(p), busy: false, .. } if p == &wt));
+        assert!(app.threads[0].tx.is_some());
+
+        assert!(app.worktrees_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)));
+        assert!(app.threads[0].tx.is_none());
+        assert!(app.threads[0].asleep);
+
+        // Wait for async WorktreeDone and process it.
+        let done_msg = loop {
+            match rx.recv().await.unwrap() {
+                m @ Msg::WorktreeDone { .. } => break m,
+                _ => continue,
+            }
+        };
+        app.on_msg(done_msg);
+
+        // Worktree directory removed, unmerged branch preserved, and thread cwd moved to main.
+        assert!(!wt.exists());
+        let branch_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/kiln/t1"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(branch_check.success());
+        assert_eq!(
+            std::fs::canonicalize(&app.threads[0].meta.cwd).unwrap(),
+            std::fs::canonicalize(&repo).unwrap()
+        );
+        assert_eq!(app.threads[0].meta.branch.as_deref(), Some("main"));
     }
 
     #[test]
@@ -8260,6 +10557,426 @@ index 111..222 100644
             other => panic!("expected Cmd::Prompt, got {other:?}"),
         }
     }
+
+    struct ProjectMemoryGuard(PathBuf);
+    impl Drop for ProjectMemoryGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn setup_evolve_test_app(
+        tmp: &tempfile::TempDir,
+        kind: Kind,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>, ProjectMemoryGuard) {
+        let store = Store::at(tmp.path().join("kiln.db")).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), tmp.path().to_path_buf(), tx, Some(store));
+        let mut meta = test_meta(1, "Evolve Room", None, None);
+        meta.kind = kind;
+        meta.cwd = tmp.path().to_path_buf();
+        app.threads.push(Thread::new(meta, Vec::new(), true));
+        app.welcome = false;
+        app.focus = 0;
+        let proj_scope = app.project_scope(tmp.path());
+        let mem_file = crate::memory::memory_path(&crate::store::data_dir(), &proj_scope);
+        let guard = ProjectMemoryGuard(mem_file);
+        (app, rx, guard)
+    }
+
+    #[tokio::test]
+    async fn prepare_spec_injects_evolved_harness_memory_and_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Agy);
+        let proj_id = app.project_for(tmp.path());
+        let key = format!("agy:{proj_id}");
+        let bundle = crate::store::HarnessBundle {
+            instructions: "Always run focused cargo tests first.".into(),
+            tool_guidance: "Prefer read/grep over bash.".into(),
+            guardrails: "Never modify unrelated files.".into(),
+            subagent_policy: "Delegate only independent tasks.".into(),
+            ..Default::default()
+        };
+        app.store
+            .as_ref()
+            .unwrap()
+            .adopt_harness(&key, 0, &bundle, "initial lesson", "compare")
+            .unwrap();
+
+        let proj_scope = app.project_scope(tmp.path());
+        crate::memory::upsert_memory(&proj_scope, "test_cmd", "cargo test -q").unwrap();
+        crate::memory::create_skill(
+            &proj_scope,
+            "release-check",
+            &crate::memory::SkillDraft {
+                name: "release-check".into(),
+                description: "Verify build and tests".into(),
+                tags: vec!["rust".into()],
+                body: "Run cargo test".into(),
+            },
+        )
+        .unwrap();
+
+        let spec = app.prepare_spec(0);
+        let harness = spec.harness.expect("harness spec should be populated");
+        assert_eq!(harness.instructions.as_deref(), Some("Always run focused cargo tests first."));
+        assert_eq!(harness.tool_guidance.as_deref(), Some("Prefer read/grep over bash."));
+        assert_eq!(harness.guardrails.as_deref(), Some("Never modify unrelated files."));
+        assert_eq!(harness.subagent_policy.as_deref(), Some("Delegate only independent tasks."));
+        assert!(
+            harness
+                .memory_summary
+                .as_deref()
+                .is_some_and(|m| m.contains("test_cmd: cargo test -q")),
+            "{:?}",
+            harness.memory_summary
+        );
+        assert!(
+            harness
+                .skills_index
+                .as_deref()
+                .is_some_and(|s| s.contains("release-check: Verify build and tests")),
+            "{:?}",
+            harness.skills_index
+        );
+    }
+
+    #[tokio::test]
+    async fn evolve_tools_gate_mutations_refresh_prompts_and_autorun_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Claude);
+
+        // 1. Read-only list executes immediately without approval.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "memory_manage", "room": 1, "action": "list", "scope": "project"}),
+            tx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        let res = rx.await.unwrap();
+        assert!(res["text"].as_str().unwrap().contains("no project memory"));
+
+        // 2. Mutating memory_manage upsert asks for approval unless auto/autopilot.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({
+                "op": "memory_manage",
+                "room": 1,
+                "action": "upsert",
+                "scope": "project",
+                "key": "lint",
+                "entry": "cargo clippy"
+            }),
+            tx,
+        ));
+        assert_eq!(app.threads[0].approvals.len(), 1);
+        let req = app.threads[0].approvals.pop_front().unwrap();
+        assert!(req.title.contains("durable memory"));
+        assert!(req.detail.contains("lint") && req.detail.contains("cargo clippy"));
+        let token_n = req.token["kiln_tool"].as_u64().unwrap();
+        app.tool_answer(token_n, &serde_json::json!(true));
+        let res = rx.await.unwrap();
+        assert!(res["text"].as_str().unwrap().contains("saved project memory"));
+
+        // Read-only read returns the newly saved entry immediately.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "memory_manage", "room": 1, "action": "read", "scope": "project", "key": "lint"}),
+            tx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        let res = rx.await.unwrap();
+        assert!(res["text"].as_str().unwrap().contains("cargo clippy"));
+
+        // 3. Mutating skill_manage create asks for approval; deny prevents creation, allow creates & refreshes prompts.
+        let (tx_deny, rx_deny) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({
+                "op": "skill_manage",
+                "room": 1,
+                "action": "create",
+                "scope": "project",
+                "name": "evolve-test-skill",
+                "description": "Test skill",
+                "content": "Step 1: check"
+            }),
+            tx_deny,
+        ));
+        let req = app.threads[0].approvals.pop_front().unwrap();
+        assert!(req.detail.contains("evolve-test-skill"));
+        app.tool_answer(req.token["kiln_tool"].as_u64().unwrap(), &serde_json::json!(false));
+        assert!(rx_deny.await.unwrap().get("error").is_some());
+        assert!(!app.prompts.iter().any(|p| p.name == "evolve-test-skill"));
+
+        // Now turn on room auto: mutating skill create + patch + delete run immediately and refresh prompts.
+        app.threads[0].meta.auto = true;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({
+                "op": "skill_manage",
+                "room": 1,
+                "action": "create",
+                "scope": "project",
+                "name": "evolve-test-skill",
+                "description": "Test skill",
+                "content": "Step 1: check"
+            }),
+            tx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(rx.await.unwrap()["text"].as_str().unwrap().contains("created project skill"));
+        assert!(app.prompts.iter().any(|p| p.name == "evolve-test-skill"));
+
+        // Read-only skill read works.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "skill_manage", "room": 1, "action": "read", "scope": "project", "name": "evolve-test-skill"}),
+            tx,
+        ));
+        assert!(rx.await.unwrap()["text"].as_str().unwrap().contains("Step 1: check"));
+
+        // Patch updates version.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({
+                "op": "skill_manage",
+                "room": 1,
+                "action": "patch",
+                "scope": "project",
+                "name": "evolve-test-skill",
+                "old": "Step 1: check",
+                "new": "Step 1: verify"
+            }),
+            tx,
+        ));
+        assert!(rx.await.unwrap()["text"].as_str().unwrap().contains("to v2"));
+
+        // Delete removes skill and refreshes prompts.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "skill_manage", "room": 1, "action": "delete", "scope": "project", "name": "evolve-test-skill"}),
+            tx,
+        ));
+        assert!(rx.await.unwrap()["text"].as_str().unwrap().contains("deleted project skill"));
+        assert!(!app.prompts.iter().any(|p| p.name == "evolve-test-skill"));
+
+        // Readable labels in kiln_tool_label.
+        assert_eq!(kiln_tool_label("mcp__kiln__memory_manage".into(), "upsert".into()).0, "memory");
+        assert_eq!(kiln_tool_label("mcp__kiln__skill_manage".into(), "read".into()).0, "skill");
+    }
+
+    #[test]
+    fn parse_compare_args_handles_flags_and_verify_cmds() {
+        use crate::harness::Mode;
+        let a = parse_compare_args("fix the bug", Mode::Sequential, 1).unwrap();
+        assert_eq!((a.k, a.mode, a.verify_cmd.as_deref(), a.task.as_str()), (1, Mode::Sequential, None, "fix the bug"));
+
+        let b = parse_compare_args("k=3 parallel fix the bug", Mode::Sequential, 1).unwrap();
+        assert_eq!((b.k, b.mode, b.verify_cmd.as_deref(), b.task.as_str()), (3, Mode::Parallel, None, "fix the bug"));
+
+        let c = parse_compare_args("k=2 sequential check: \"cargo test -q\" fix the bug", Mode::Sequential, 1).unwrap();
+        assert_eq!((c.k, c.mode, c.verify_cmd.as_deref(), c.task.as_str()), (2, Mode::Sequential, Some("cargo test -q"), "fix the bug"));
+
+        let d = parse_compare_args("k=2 parallel fix the bug check: cargo test -q", Mode::Sequential, 1).unwrap();
+        assert_eq!((d.k, d.mode, d.verify_cmd.as_deref(), d.task.as_str()), (2, Mode::Parallel, Some("cargo test -q"), "fix the bug"));
+
+        let e = parse_compare_args("check: pytest fix the bug", Mode::Sequential, 1).unwrap();
+        assert_eq!((e.k, e.mode, e.verify_cmd.as_deref(), e.task.as_str()), (1, Mode::Sequential, Some("pytest"), "fix the bug"));
+
+        assert!(parse_compare_args("k=0 fix", Mode::Sequential, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn compare_and_experiment_update_adopt_harness_bundle_and_lesson() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Supports OpenCode/Agy/Acp in addition to Claude/Codex.
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::OpenCode);
+        app.slash("compare k=2 parallel check: \"true\" improve error handling");
+        let comp = app.comparisons.get(&1).expect("comparison should start");
+        let serial = comp.serial;
+        let project = comp.project.clone();
+        comp.worker.abort();
+
+        app.experiment_update(1, serial, crate::harness::Update::Source("Isolated scratch workspace".into()));
+        app.experiment_update(1, serial, crate::harness::Update::Started(2));
+        app.experiment_update(
+            1,
+            serial,
+            crate::harness::Update::Evidence { stage: 2, answer: "probed candidate".into(), cost: 0.25 },
+        );
+        assert!((app.threads[0].meta.spend - 0.25).abs() < 1e-6);
+
+        let next = crate::harness::Components {
+            instructions: "Read failing test output before editing.".into(),
+            tool_guidance: "Use grep to locate handlers.".into(),
+            guardrails: "Do not skip error checks.".into(),
+            subagent_policy: "Single worker per module.".into(),
+            meta_prompt: "Prefer minimal diff.".into(),
+        };
+        app.experiment_update(
+            1,
+            serial,
+            crate::harness::Update::Finished(Ok(Some((next.to_json(), "Verify failures first".into())))),
+        );
+        assert!(!app.comparisons.contains_key(&1));
+
+        let (bundle, rev) = app.store.as_ref().unwrap().load_harness(&project).unwrap().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(bundle.instructions, "Read failing test output before editing.");
+        assert_eq!(bundle.tool_guidance, "Use grep to locate handlers.");
+        assert_eq!(bundle.guardrails, "Do not skip error checks.");
+        assert_eq!(bundle.subagent_policy, "Single worker per module.");
+        assert_eq!(bundle.meta_prompt, "Prefer minimal diff.");
+        assert_eq!(bundle.lessons.len(), 1);
+        assert_eq!(bundle.lessons[0].verdict, "ADOPT");
+        assert_eq!(bundle.lessons[0].task, "improve error handling");
+        assert_eq!(bundle.lessons[0].lesson, "Verify failures first");
+
+        let history = app.store.as_ref().unwrap().harness_history(&project, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].3, "compare");
+    }
+
+    #[tokio::test]
+    async fn evolve_memory_and_skills_slash_commands_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Claude);
+
+        // /evolve on|off|k=N|parallel|sequential
+        assert!(!app.auto_evolve);
+        app.slash("evolve on");
+        assert!(app.auto_evolve);
+        app.slash("evolve off");
+        assert!(!app.auto_evolve);
+        app.slash("evolve k=3");
+        assert_eq!(app.evolve_k, 3);
+        app.slash("evolve parallel");
+        assert_eq!(app.evolve_mode, crate::harness::Mode::Parallel);
+        app.slash("evolve sequential");
+        assert_eq!(app.evolve_mode, crate::harness::Mode::Sequential);
+
+        // Seed 2 revisions and test /evolve history + /evolve rollback 1
+        let key = app.harness_key(&Kind::Claude, tmp.path());
+        let v1 = crate::store::HarnessBundle { instructions: "V1 instructions".into(), ..Default::default() };
+        let v2 = crate::store::HarnessBundle { instructions: "V2 instructions".into(), ..Default::default() };
+        let store = app.store.as_ref().unwrap();
+        assert_eq!(store.adopt_harness(&key, 0, &v1, "lesson one", "compare").unwrap(), Some(1));
+        assert_eq!(store.adopt_harness(&key, 1, &v2, "lesson two", "evolve").unwrap(), Some(2));
+
+        app.slash("evolve history");
+        let notice = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected Notice, got {other:?}"),
+        };
+        assert!(notice.contains("v2 [evolve]") && notice.contains("v1 [compare]"), "{notice}");
+
+        app.slash("evolve rollback 1");
+        let (loaded, rev) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(loaded.instructions, "V1 instructions");
+
+        // /memory add|list|show|rm
+        app.slash("memory add db sqlite wal");
+        app.slash("memory list");
+        let mem_list = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected Notice, got {other:?}"),
+        };
+        assert!(mem_list.contains("db: sqlite wal"), "{mem_list}");
+
+        app.slash("memory show db");
+        let mem_show = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected Notice, got {other:?}"),
+        };
+        assert!(mem_show.contains("sqlite wal"), "{mem_show}");
+
+        app.slash("memory rm db");
+        let proj_scope = app.project_scope(tmp.path());
+        assert!(crate::memory::read_memory(&proj_scope).unwrap().is_empty());
+
+        // /skills list
+        crate::memory::create_skill(
+            &proj_scope,
+            "deploy-check",
+            &crate::memory::SkillDraft {
+                name: "deploy-check".into(),
+                description: "Verify deploy steps".into(),
+                tags: vec![],
+                body: "Check status".into(),
+            },
+        )
+        .unwrap();
+        app.slash("skills list");
+        let sk_list = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected Notice, got {other:?}"),
+        };
+        assert!(sk_list.contains("/deploy-check") && sk_list.contains("Verify deploy steps"), "{sk_list}");
+    }
+
+    #[tokio::test]
+    async fn auto_evolve_proposals_card_approval_and_auto_adopt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Claude);
+        let key = app.harness_key(&Kind::Claude, tmp.path());
+        let base = default_harness_bundle();
+
+        let raw_json = "```json\n{\"adopt\": true, \"lesson\": \"Check exit code\", \"guardrails\": \"Always inspect stderr\"}\n```";
+        let (proposed, lesson) = parse_evolve_proposal(raw_json, &base, "fix ci", 0).unwrap();
+        assert_eq!(lesson, "Check exit code");
+        assert_eq!(proposed.guardrails, "Always inspect stderr");
+        assert_eq!(proposed.lessons.len(), 1);
+        assert!(parse_evolve_proposal("{\"adopt\": false}", &base, "fix ci", 0).is_none());
+
+        // 1. Non-auto room posts a standing::Card and waits for user yes/no without waking agent.
+        let (dummy_tx, mut dummy_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(dummy_tx);
+        let h1 = tokio::spawn(async {}).abort_handle();
+        app.evolve_jobs.insert(1, (10, h1));
+        app.on_msg(Msg::EvolveProposal {
+            room: 1,
+            serial: 10,
+            project: key.clone(),
+            expected_rev: 0,
+            result: Ok(Some((proposed.clone(), lesson.clone()))),
+        });
+        assert_eq!(app.cards.len(), 1);
+        assert_eq!(app.cards[0].question, "Adopt evolved harness v1?");
+        let cid = app.cards[0].id;
+        app.answer_card(cid, "yes");
+        assert!(app.cards.is_empty());
+        assert!(dummy_rx.try_recv().is_err(), "answering evolve card must not prompt the agent");
+        let (loaded, rev) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(loaded.guardrails, "Always inspect stderr");
+
+        // 2. Auto room adopts directly without posting a card.
+        app.threads[0].meta.auto = true;
+        let mut next_bundle = loaded.clone();
+        next_bundle.tool_guidance = "Prefer cargo test -q".into();
+        let h2 = tokio::spawn(async {}).abort_handle();
+        app.evolve_jobs.insert(1, (11, h2));
+        app.on_msg(Msg::EvolveProposal {
+            room: 1,
+            serial: 11,
+            project: key.clone(),
+            expected_rev: 1,
+            result: Ok(Some((next_bundle, "Use quiet tests".into()))),
+        });
+        assert!(app.cards.is_empty());
+        let (loaded2, rev2) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(rev2, 2);
+        assert_eq!(loaded2.tool_guidance, "Prefer cargo test -q");
+
+        // 3. Concurrency guard prevents spawning a duplicate auto-evolve check on the same room.
+        app.auto_evolve = true;
+        app.threads[0].failed = true;
+        let h3 = tokio::spawn(async {}).abort_handle();
+        app.evolve_jobs.insert(1, (99, h3));
+        app.maybe_auto_evolve(0, Some("cargo test failed".into()));
+        assert_eq!(app.evolve_jobs.get(&1).map(|(s, _)| *s), Some(99));
+    }
 }
 
 fn resolve_login_cmd(agents: &HashMap<String, Vec<String>>, name: &str) -> Option<(String, &'static [&'static str])> {
@@ -8268,6 +10985,7 @@ fn resolve_login_cmd(agents: &HashMap<String, Vec<String>>, name: &str) -> Optio
         agents
             .get(name)
             .and_then(|c| c.first())
+            .filter(|cmd| Path::new(cmd.as_str()).file_name().is_some_and(|f| Some(f) == Path::new(program).file_name()))
             .filter(|cmd| provider::which(cmd))
             .map(String::as_str)
             .unwrap_or(program)
@@ -8371,6 +11089,8 @@ pub enum DiffKind {
 pub struct DiffTarget {
     pub kind: DiffKind,
     pub path: String,
+    pub rename_from: Option<String>,
+    pub rename_to: Option<String>,
     pub old_header: String,
     pub new_header: String,
     pub line: usize,
@@ -8387,6 +11107,78 @@ impl DiffTarget {
     }
 }
 
+fn take_git_quoted_token(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let unquoted = crate::git::unquote_git_path(&s[..=i]);
+            return Some((unquoted, s[i + 1..].trim_start()));
+        }
+    }
+    None
+}
+
+/// Parse the `a/<old> b/<new>` paths after `"diff --git "`, handling C-quoted
+/// paths and unquoted filenames containing `" b/"`.
+pub fn parse_diff_git_paths(rest: &str) -> (Option<String>, String) {
+    let rest = rest.trim();
+    if let Some((a_tok, rem)) = take_git_quoted_token(rest) {
+        let a_path = a_tok.strip_prefix("a/").unwrap_or(&a_tok).to_string();
+        let b_tok = if rem.starts_with('"') {
+            take_git_quoted_token(rem).map(|(t, _)| t)
+        } else if !rem.is_empty() {
+            Some(rem.to_string())
+        } else {
+            None
+        };
+        let b_path = b_tok
+            .as_deref()
+            .map(|t| t.strip_prefix("b/").unwrap_or(t).to_string())
+            .unwrap_or_else(|| a_path.clone());
+        return (Some(a_path), b_path);
+    }
+    if let Some(idx) = rest.find(" \"b/") {
+        let a_tok = &rest[..idx];
+        let a_path = a_tok.strip_prefix("a/").unwrap_or(a_tok).to_string();
+        if let Some((b_tok, _)) = take_git_quoted_token(&rest[idx + 1..]) {
+            let b_path = b_tok.strip_prefix("b/").unwrap_or(&b_tok).to_string();
+            return (Some(a_path), b_path);
+        }
+    }
+    if let Some(a_rest) = rest.strip_prefix("a/") {
+        for (idx, _) in a_rest.match_indices(" b/") {
+            let candidate = &a_rest[..idx];
+            if candidate == &a_rest[idx + 3..] {
+                return (Some(candidate.to_string()), candidate.to_string());
+            }
+        }
+    }
+    if let Some((left, right)) = rest.rsplit_once(" b/") {
+        let a_path = left.strip_prefix("a/").unwrap_or(left).to_string();
+        return (Some(a_path), right.to_string());
+    }
+    (None, rest.to_string())
+}
+
+/// Parse a `--- ...` or `+++ ...` path argument, stripping `prefix` (`"a/"` or `"b/"`)
+/// and unquoting git C-quoted paths. Returns `None` for `/dev/null`.
+pub fn unquote_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw == "/dev/null" {
+        return None;
+    }
+    let unquoted = crate::git::unquote_git_path(raw);
+    Some(unquoted.strip_prefix(prefix).unwrap_or(&unquoted).to_string())
+}
+
 /// Selectable files and hunks in a unified diff, in display order.
 pub fn diff_targets(text: &str) -> Vec<DiffTarget> {
     let mut out: Vec<DiffTarget> = Vec::new();
@@ -8400,12 +11192,16 @@ pub fn diff_targets(text: &str) -> Vec<DiffTarget> {
             if let Some(fi) = cur_file.take() {
                 out[fi].end_line = i;
             }
-            let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+            let (old_p, path) = parse_diff_git_paths(rest);
+            let old_header = format!("--- a/{}", old_p.as_deref().unwrap_or(&path));
+            let new_header = format!("+++ b/{path}");
             out.push(DiffTarget {
                 kind: DiffKind::File,
-                old_header: format!("--- a/{path}"),
-                new_header: format!("+++ b/{path}"),
                 path,
+                rename_from: None,
+                rename_to: None,
+                old_header,
+                new_header,
                 line: i,
                 end_line: i + 1,
             });
@@ -8418,30 +11214,49 @@ pub fn diff_targets(text: &str) -> Vec<DiffTarget> {
                 out[fi].end_line = i;
             }
         } else if let Some(fi) = cur_file {
-            if cur_hunk.is_none() && l.starts_with("--- ") {
-                out[fi].old_header = l.to_string();
-            } else if cur_hunk.is_none() && l.starts_with("+++ ") {
-                out[fi].new_header = l.to_string();
-                if let Some(p) = l.strip_prefix("+++ b/") {
-                    out[fi].path = p.to_string();
+            if cur_hunk.is_none() {
+                if let Some(from) = l.strip_prefix("rename from ") {
+                    out[fi].rename_from = Some(crate::git::unquote_git_path(from.trim()));
+                } else if let Some(to) = l.strip_prefix("rename to ") {
+                    let p = crate::git::unquote_git_path(to.trim());
+                    out[fi].rename_to = Some(p.clone());
+                    out[fi].path = p;
+                } else if l.starts_with("--- ") {
+                    out[fi].old_header = l.to_string();
+                } else if let Some(raw) = l.strip_prefix("+++ ") {
+                    out[fi].new_header = l.to_string();
+                    if let Some(p) = unquote_diff_header_path(raw, "b/") {
+                        out[fi].path = p;
+                    }
+                } else if l.starts_with("@@") {
+                    let target = DiffTarget {
+                        kind: DiffKind::Hunk,
+                        path: out[fi].path.clone(),
+                        rename_from: out[fi].rename_from.clone(),
+                        rename_to: out[fi].rename_to.clone(),
+                        old_header: out[fi].old_header.clone(),
+                        new_header: out[fi].new_header.clone(),
+                        line: i,
+                        end_line: i + 1,
+                    };
+                    out.push(target);
+                    cur_hunk = Some(out.len() - 1);
                 }
             } else if l.starts_with("@@") {
                 if let Some(hi) = cur_hunk.take() {
                     out[hi].end_line = i;
                 }
-                let (path, old_header, new_header) = (
-                    out[fi].path.clone(),
-                    out[fi].old_header.clone(),
-                    out[fi].new_header.clone(),
-                );
-                out.push(DiffTarget {
+                let target = DiffTarget {
                     kind: DiffKind::Hunk,
-                    path,
-                    old_header,
-                    new_header,
+                    path: out[fi].path.clone(),
+                    rename_from: out[fi].rename_from.clone(),
+                    rename_to: out[fi].rename_to.clone(),
+                    old_header: out[fi].old_header.clone(),
+                    new_header: out[fi].new_header.clone(),
                     line: i,
                     end_line: i + 1,
-                });
+                };
+                out.push(target);
                 cur_hunk = Some(out.len() - 1);
             }
             if let Some(hi) = cur_hunk {
@@ -8468,8 +11283,12 @@ pub fn file_stats(text: &str) -> Vec<(String, usize, usize)> {
     let mut out: Vec<(String, usize, usize)> = Vec::new();
     for l in text.lines() {
         if let Some(rest) = l.strip_prefix("diff --git ") {
-            let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
+            let (_, path) = parse_diff_git_paths(rest);
             out.push((path, 0, 0));
+        } else if let Some(to) = l.strip_prefix("rename to ") {
+            if let Some(f) = out.last_mut() {
+                f.0 = crate::git::unquote_git_path(to.trim());
+            }
         } else if l.starts_with("Binary files") {
             // Caches and build output say nothing in a review list.
             out.pop();
@@ -8602,6 +11421,8 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "web_search" => "search",
         "connect" => "connections",
         "card" => "card",
+        "memory_manage" => "memory",
+        "skill_manage" => "skill",
         _ => return (title, detail),
     };
     let detail = if bare == "agent_wait" { String::new() } else { detail };

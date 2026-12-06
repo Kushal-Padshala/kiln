@@ -5,7 +5,8 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Tool names (bare; agents see them as mcp__kiln__<name>).
@@ -285,7 +286,7 @@ pub fn glob_match(pat: &str, s: &str) -> bool {
 #[derive(Default)]
 pub struct BashCancel {
     cancelled: AtomicBool,
-    pgid: AtomicI32,
+    pgid: Mutex<i32>,
 }
 
 impl BashCancel {
@@ -296,9 +297,9 @@ impl BashCancel {
     /// Mark cancelled and immediately kill the child's process group (`-pgid`) if spawned.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let pgid = self.pgid.load(Ordering::SeqCst);
-        if pgid > 0 {
-            unsafe { libc_kill(-pgid, 9) };
+        let pgid = self.pgid.lock().unwrap_or_else(|e| e.into_inner());
+        if *pgid > 0 {
+            unsafe { libc_kill(-*pgid, 9) };
         }
     }
 
@@ -308,19 +309,21 @@ impl BashCancel {
 
     #[cfg(test)]
     pub fn pgid(&self) -> Option<i32> {
-        let p = self.pgid.load(Ordering::SeqCst);
+        let p = *self.pgid.lock().unwrap_or_else(|e| e.into_inner());
         (p > 0).then_some(p)
     }
 
     fn set_pgid(&self, pgid: i32) {
-        self.pgid.store(pgid, Ordering::SeqCst);
+        let mut g = self.pgid.lock().unwrap_or_else(|e| e.into_inner());
+        *g = pgid;
         if self.is_cancelled() && pgid > 0 {
             unsafe { libc_kill(-pgid, 9) };
         }
     }
 
     fn clear_pgid(&self) {
-        self.pgid.store(0, Ordering::SeqCst);
+        let mut g = self.pgid.lock().unwrap_or_else(|e| e.into_inner());
+        *g = 0;
     }
 }
 
@@ -523,26 +526,49 @@ pub fn bash_streaming(
         if cancel.is_some_and(BashCancel::is_cancelled) {
             cancelled = true;
             unsafe { libc_kill(-pgid, 9) };
-            break child.wait().ok();
+            let waited = child.wait().ok();
+            if let Some(c) = cancel {
+                c.clear_pgid();
+            }
+            break waited;
         }
         if start.elapsed() > limit {
             timed_out = true;
             unsafe { libc_kill(-pgid, 9) };
-            break child.wait().ok();
+            let waited = child.wait().ok();
+            if let Some(c) = cancel {
+                c.clear_pgid();
+            }
+            break waited;
         }
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => {
+                if !pipes_closed {
+                    // Kill anything the command left behind in its group, so readers see EOF.
+                    unsafe { libc_kill(-pgid, 9) };
+                }
+                if let Some(c) = cancel {
+                    c.clear_pgid();
+                }
+                break Some(s);
+            }
             Ok(None) => {
                 if pipes_closed {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            Err(_) => break None,
+            Err(_) => {
+                if !pipes_closed {
+                    unsafe { libc_kill(-pgid, 9) };
+                }
+                if let Some(c) = cancel {
+                    c.clear_pgid();
+                }
+                break None;
+            }
         }
     };
 
-    // Kill anything the command left behind in its group, so readers see EOF.
-    unsafe { libc_kill(-pgid, 9) };
     if let Some(c) = cancel {
         c.clear_pgid();
     }
@@ -1450,6 +1476,24 @@ mod tests {
         assert!(out.contains("ready"), "{out}");
         let child_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
         assert!(pid_dead(child_pid), "background child {child_pid} should be dead");
+        assert!(cancel.pgid().is_none());
+    }
+
+    #[test]
+    fn bash_clears_pgid_on_completion_so_late_cancel_is_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let cancel = std::sync::Arc::new(BashCancel::new());
+        let mut seen_live_pgid = None;
+        let out = bash_streaming("echo hello; sleep 0.05; echo done", d.path(), Duration::from_secs(5), Some(&cancel), |_| {
+            if seen_live_pgid.is_none() {
+                seen_live_pgid = cancel.pgid();
+            }
+        })
+        .unwrap();
+        assert!(out.starts_with("exit 0"), "{out}");
+        assert!(seen_live_pgid.is_some());
+        assert!(cancel.pgid().is_none());
+        cancel.cancel();
         assert!(cancel.pgid().is_none());
     }
 

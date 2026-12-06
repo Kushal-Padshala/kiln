@@ -20,8 +20,10 @@ enum Purpose {
 }
 
 pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
-    // kiln's todo/reminder tools and any user-enabled MCP servers, offered to the agent.
-    let mcp = super::acp_mcp_servers(crate::todo::server(&spec.cwd, &spec.link), &crate::integrations::enabled_mcp());
+    // kiln's todo/reminder tools and any user-enabled MCP servers, filtered once initialize reports capabilities.
+    let kiln_mcp = crate::todo::server(&spec.cwd, &spec.link);
+    let user_mcp = crate::integrations::enabled_mcp();
+    let mut mcp = json!([]);
     let (client, program, args): (String, String, Vec<String>) = match &spec.kind {
         Kind::Agy => ("antigravity".into(), "agy".into(), vec!["acp".into()]),
         Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
@@ -70,7 +72,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut extra = if spec.native {
         spec.instructions.clone()
     } else {
-        let mut sys = crate::drive::system(&spec.cwd, spec.model.as_deref().unwrap_or("agent"), own_tools);
+        let harness_ctx = spec.harness.as_ref().map(super::HarnessSpec::as_context);
+        let mut sys = crate::drive::system_with_harness(&spec.cwd, spec.model.as_deref().unwrap_or("agent"), own_tools, harness_ctx.as_ref());
         if own_tools {
             sys.push_str("\nUse the kiln tools (read, write, edit, bash, grep, glob, ls) for all file and shell work, not your built-in ones.");
         }
@@ -135,6 +138,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         Purpose::Init => {
                             if let Some(e) = err { return Err(anyhow!("initialize failed: {e}")) }
                             let caps = &v["result"]["agentCapabilities"];
+                            let (filtered_mcp, notices) = filter_mcp_for_caps(kiln_mcp.clone(), &user_mcp, caps, &client);
+                            mcp = filtered_mcp;
+                            for notice in notices {
+                                emit.send(AgentEvent::Notice(notice));
+                            }
                             let can_load = caps["loadSession"].as_bool().unwrap_or(false);
                             let can_resume = caps["sessionCapabilities"].get("resume").is_some();
                             resumable = can_load || can_resume;
@@ -434,9 +442,25 @@ fn models(r: &Value) -> Vec<ModelInfo> {
     }
 }
 
+/// Filter configured MCP servers against the agent's `agentCapabilities.mcpCapabilities`
+/// and return `(mcpServers, notices)` for any servers skipped due to unsupported transport.
+fn filter_mcp_for_caps(
+    kiln: Option<(String, Vec<String>, Vec<(String, String)>)>,
+    user: &[(String, Value)],
+    caps: &Value,
+    client: &str,
+) -> (Value, Vec<String>) {
+    let (mcp, skipped) = super::acp_mcp_servers(kiln, user, super::AcpMcpCaps::from_agent_caps(caps));
+    let notices = skipped
+        .into_iter()
+        .map(|(name, kind)| format!("mcp server '{name}' skipped: {client} does not support {kind}"))
+        .collect();
+    (mcp, notices)
+}
+
 #[cfg(test)]
 mod own_tool_tests {
-    use super::own_tool_allow;
+    use super::{filter_mcp_for_caps, own_tool_allow};
     use serde_json::json;
 
     fn req(kind: &str, name: &str, title: &str) -> serde_json::Value {
@@ -452,5 +476,69 @@ mod own_tool_tests {
         assert_eq!(own_tool_allow(&req("other", "run_command", "mcp_kiln_todo_add")), None);
         assert_eq!(own_tool_allow(&req("execute", "mcp_kiln_todo_add", "")), None);
         assert_eq!(own_tool_allow(&req("other", "mcp_kiln_todo_add_evil", "")), None);
+    }
+
+    #[test]
+    fn gates_mcp_servers_by_initialize_capabilities() {
+        let kiln = Some(("/usr/local/bin/kiln".into(), vec!["mcp".into()], vec![]));
+        let user = vec![
+            ("local".into(), json!({"command": "npx", "args": ["-y", "fs"]})),
+            ("remote_http".into(), json!({"type": "http", "url": "https://mcp.example.com/http"})),
+            ("remote_sse".into(), json!({"type": "sse", "url": "https://mcp.example.com/sse"})),
+        ];
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect()
+        };
+
+        // Missing mcpCapabilities disables both http and sse while keeping stdio.
+        let (mcp, notices) = filter_mcp_for_caps(kiln.clone(), &user, &json!({}), "agy");
+        assert_eq!(names(&mcp), vec!["kiln", "local"]);
+        assert_eq!(
+            notices,
+            vec![
+                "mcp server 'remote_http' skipped: agy does not support http",
+                "mcp server 'remote_sse' skipped: agy does not support sse",
+            ]
+        );
+
+        // http enabled, sse disabled.
+        let (mcp, notices) = filter_mcp_for_caps(
+            kiln.clone(),
+            &user,
+            &json!({"mcpCapabilities": {"http": true, "sse": false}}),
+            "opencode",
+        );
+        assert_eq!(names(&mcp), vec!["kiln", "local", "remote_http"]);
+        assert_eq!(notices, vec!["mcp server 'remote_sse' skipped: opencode does not support sse"]);
+
+        // sse enabled, http disabled.
+        let (mcp, notices) = filter_mcp_for_caps(
+            kiln.clone(),
+            &user,
+            &json!({"mcpCapabilities": {"http": false, "sse": true}}),
+            "opencode",
+        );
+        assert_eq!(names(&mcp), vec!["kiln", "local", "remote_sse"]);
+        assert_eq!(notices, vec!["mcp server 'remote_http' skipped: opencode does not support http"]);
+
+        // Both enabled.
+        let (mcp, notices) = filter_mcp_for_caps(
+            kiln.clone(),
+            &user,
+            &json!({"mcpCapabilities": {"http": true, "sse": true}}),
+            "opencode",
+        );
+        assert_eq!(names(&mcp), vec!["kiln", "local", "remote_http", "remote_sse"]);
+        assert!(notices.is_empty());
+
+        // Non-boolean capability values fail closed.
+        let (mcp, notices) = filter_mcp_for_caps(
+            kiln,
+            &user,
+            &json!({"mcpCapabilities": {"http": "true", "sse": null}}),
+            "agy",
+        );
+        assert_eq!(names(&mcp), vec!["kiln", "local"]);
+        assert_eq!(notices.len(), 2);
     }
 }

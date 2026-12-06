@@ -123,11 +123,19 @@ pub enum Msg {
     Routed(ThreadId, u64, AgentEvent),
     Catalog(String, Vec<ModelInfo>),
     Experiment(ThreadId, u64, crate::harness::Update),
+    /// Background auto-evolve reflection finished for a room.
+    EvolveProposal {
+        room: ThreadId,
+        serial: u64,
+        project: String,
+        expected_rev: i64,
+        result: Result<Option<(crate::store::HarnessBundle, String)>, String>,
+    },
     Agent(ThreadId, AgentEvent),
     /// A fresh turn baseline (a tree id) for a room.
     Base(ThreadId, String),
-    /// A diff for a room: `turn` (against its baseline) or everything uncommitted.
-    Live(ThreadId, bool, String),
+    /// A diff for a room under the requested diff mode.
+    Live(ThreadId, crate::app::DiffMode, String),
     Usage(Vec<crate::usage::Row>, i64),
     Imports(Vec<crate::import::Found>),
     /// Documents found under a folder, for the Docs panel.
@@ -149,4 +157,6 @@ pub enum Msg {
     Note(String),
     /// A fresh snapshot of GitHub / Linear / Slack / MCP connections.
     Linked(crate::integrations::Linked),
+    /// Off-thread transcript search results from SQLite.
+    SearchResults { id: u64, query: String, epoch: u64, hits: Vec<crate::store::SearchHit> },
 }

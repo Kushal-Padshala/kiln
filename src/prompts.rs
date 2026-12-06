@@ -1,19 +1,24 @@
-//! Custom user and project slash prompts discovered from Markdown files.
+//! Custom user and project slash prompts and evolved skills discovered from Markdown files.
 //!
 //! Discovery locations (later entries override earlier ones on matching command names):
 //! - User-global: `$XDG_CONFIG_HOME/kiln/prompts/*.md` (when set), else
 //!   `dirs::config_dir()/kiln/prompts/*.md` and `~/.config/kiln/prompts/*.md`.
+//! - User skills: `$XDG_CONFIG_HOME/kiln/skills/*/SKILL.md` (when set), else
+//!   `dirs::config_dir()/kiln/skills/*/SKILL.md` and `~/.config/kiln/skills/*/SKILL.md`.
 //! - Project-local: `<repo_root_or_cwd>/.kiln/commands/*.md` and `.kiln/prompts/*.md`.
+//! - Project skills: `<repo_root_or_cwd>/.kiln/skills/*/SKILL.md`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Where a custom prompt was discovered from.
+/// Where a custom prompt or evolved skill was discovered from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
     Project,
     User,
+    SkillProject,
+    SkillUser,
 }
 
 impl Scope {
@@ -22,7 +27,15 @@ impl Scope {
         match self {
             Scope::Project => "prompt · project",
             Scope::User => "prompt · user",
+            Scope::SkillProject => "skill · project",
+            Scope::SkillUser => "skill · user",
         }
+    }
+
+    /// Whether this entry was loaded from an evolved `SKILL.md` playbook.
+    #[allow(dead_code)]
+    pub fn is_skill(self) -> bool {
+        matches!(self, Scope::SkillProject | Scope::SkillUser)
     }
 }
 
@@ -51,9 +64,9 @@ impl Prompt {
     pub fn expand(&self, args: &str) -> String {
         let trimmed_args = args.trim();
         if self.has_placeholder() {
-            self.body
-                .replace("$ARGUMENTS", trimmed_args)
-                .replace("{{args}}", trimmed_args)
+            // One pass over the template so an argument that itself contains
+            // `$ARGUMENTS` or `{{args}}` is not expanded again.
+            substitute_args(&self.body, trimmed_args)
         } else if trimmed_args.is_empty() {
             self.body.clone()
         } else if self.body.trim().is_empty() {
@@ -144,9 +157,25 @@ pub fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Project-local evolved skill directories for `cwd`.
+pub fn skill_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let base = crate::git::root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    vec![base.join(".kiln").join("skills")]
+}
+
 /// User-global prompt directories, respecting `XDG_CONFIG_HOME` when set.
 pub fn user_dirs() -> Vec<PathBuf> {
     resolve_user_dirs(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        dirs::home_dir().as_deref(),
+        dirs::config_dir().as_deref(),
+    )
+}
+
+/// User-global evolved skill directories, respecting `XDG_CONFIG_HOME` when set.
+pub fn user_skill_dirs() -> Vec<PathBuf> {
+    resolve_user_dirs_for(
+        "skills",
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         dirs::home_dir().as_deref(),
         dirs::config_dir().as_deref(),
@@ -158,16 +187,25 @@ fn resolve_user_dirs(
     home_dir: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
+    resolve_user_dirs_for("prompts", xdg_config_home, home_dir, config_dir)
+}
+
+fn resolve_user_dirs_for(
+    subdir: &str,
+    xdg_config_home: Option<&OsStr>,
+    home_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(xdg).join("kiln").join("prompts"));
+        dirs.push(PathBuf::from(xdg).join("kiln").join(subdir));
         return dirs;
     }
     if let Some(cfg) = config_dir {
-        dirs.push(cfg.join("kiln").join("prompts"));
+        dirs.push(cfg.join("kiln").join(subdir));
     }
     if let Some(home) = home_dir {
-        let p = home.join(".config").join("kiln").join("prompts");
+        let p = home.join(".config").join("kiln").join(subdir);
         if !dirs.contains(&p) {
             dirs.push(p);
         }
@@ -175,21 +213,46 @@ fn resolve_user_dirs(
     dirs
 }
 
-/// Discover all custom prompts visible from `cwd`, with project-local overriding user-global.
+/// Discover all custom prompts and evolved skills visible from `cwd`.
 pub fn discover(cwd: &Path) -> Vec<Prompt> {
+    discover_with_skills(cwd)
+}
+
+/// Discover all custom prompts and evolved `SKILL.md` playbooks visible from `cwd`,
+/// with project-local entries overriding user-global entries on matching sanitized names.
+pub fn discover_with_skills(cwd: &Path) -> Vec<Prompt> {
     let p_dirs = project_dirs(cwd);
     let u_dirs = user_dirs();
-    discover_in(&p_dirs, &u_dirs)
+    let ps_dirs = skill_dirs(cwd);
+    let us_dirs = user_skill_dirs();
+    discover_with_skills_in(&p_dirs, &u_dirs, &ps_dirs, &us_dirs)
 }
 
 /// Discover prompts from explicit project and user directories (for deterministic testing).
+#[allow(dead_code)]
 pub fn discover_in(project_dirs: &[PathBuf], user_dirs: &[PathBuf]) -> Vec<Prompt> {
+    discover_with_skills_in(project_dirs, user_dirs, &[], &[])
+}
+
+/// Discover prompts and nested `<slug>/SKILL.md` playbooks from explicit directories.
+pub fn discover_with_skills_in(
+    project_dirs: &[PathBuf],
+    user_dirs: &[PathBuf],
+    project_skill_dirs: &[PathBuf],
+    user_skill_dirs: &[PathBuf],
+) -> Vec<Prompt> {
     let mut map: BTreeMap<String, Prompt> = BTreeMap::new();
     for dir in user_dirs {
         load_dir(dir, Scope::User, &mut map);
     }
+    for dir in user_skill_dirs {
+        load_skill_dir(dir, Scope::SkillUser, &mut map);
+    }
     for dir in project_dirs {
         load_dir(dir, Scope::Project, &mut map);
+    }
+    for dir in project_skill_dirs {
+        load_skill_dir(dir, Scope::SkillProject, &mut map);
     }
     map.into_values().collect()
 }
@@ -215,6 +278,35 @@ fn load_dir(dir: &Path, scope: Scope, out: &mut BTreeMap<String, Prompt>) {
             continue;
         };
         let prompt = parse(&raw, name.clone(), scope, path);
+        out.insert(name, prompt);
+    }
+}
+
+fn load_skill_dir(dir: &Path, scope: Scope, out: &mut BTreeMap<String, Prompt>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for skill_dir in dirs {
+        let skill_path = skill_dir.join("SKILL.md");
+        if !skill_path.is_file() {
+            continue;
+        }
+        let Some(slug) = skill_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(name) = sanitize_name(slug) else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&skill_path) else {
+            continue;
+        };
+        let prompt = parse(&raw, name.clone(), scope, skill_path);
         out.insert(name, prompt);
     }
 }
@@ -248,6 +340,26 @@ fn unquote(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Replace `$ARGUMENTS` and `{{args}}` while copying the replacement text verbatim.
+fn substitute_args(body: &str, args: &str) -> String {
+    let mut out = String::with_capacity(body.len().saturating_add(args.len()));
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("$ARGUMENTS") {
+            out.push_str(args);
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("{{args}}") {
+            out.push_str(args);
+            rest = tail;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 fn fallback_description(body: &str) -> String {
@@ -336,6 +448,18 @@ $ARGUMENTS
     }
 
     #[test]
+    fn arguments_expand_once_when_they_contain_placeholders() {
+        let dollar = parse("Do $ARGUMENTS now", "do".into(), Scope::Project, PathBuf::new());
+        assert_eq!(dollar.expand("see {{args}} and $ARGUMENTS"), "Do see {{args}} and $ARGUMENTS now");
+
+        let brace = parse("Do {{args}} now", "do".into(), Scope::User, PathBuf::new());
+        assert_eq!(brace.expand("$ARGUMENTS {{args}}"), "Do $ARGUMENTS {{args}} now");
+
+        let both = parse("$ARGUMENTS / {{args}}", "both".into(), Scope::Project, PathBuf::new());
+        assert_eq!(both.expand("{{args}} $ARGUMENTS"), "{{args}} $ARGUMENTS / {{args}} $ARGUMENTS");
+    }
+
+    #[test]
     fn discovery_in_temp_dirs_and_project_overrides_user() {
         let tmp = tempfile::tempdir().unwrap();
         let user_dir = tmp.path().join("user_prompts");
@@ -396,6 +520,98 @@ $ARGUMENTS
             vec![
                 PathBuf::from("/home/alice/Library/Application Support/kiln/prompts"),
                 PathBuf::from("/home/alice/.config/kiln/prompts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn skill_discovery_loads_nested_skill_md_and_project_overrides_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_tmp = tmp.path().canonicalize().unwrap();
+        let user_skills = root_tmp.join("user_skills");
+        let repo_root = root_tmp.join("repo");
+        let nested_cwd = repo_root.join("crates").join("core");
+        let proj_prompts = repo_root.join(".kiln").join("prompts");
+        let proj_skills = repo_root.join(".kiln").join("skills");
+
+        std::fs::create_dir_all(repo_root.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested_cwd).unwrap();
+        std::fs::create_dir_all(user_skills.join("Deploy Check")).unwrap();
+        std::fs::create_dir_all(user_skills.join("db-migrate")).unwrap();
+        std::fs::create_dir_all(user_skills.join("no-skill-file")).unwrap();
+        std::fs::create_dir_all(user_skills.join("---")).unwrap();
+        std::fs::create_dir_all(&proj_prompts).unwrap();
+        std::fs::create_dir_all(proj_skills.join("deploy-check")).unwrap();
+
+        std::fs::write(
+            user_skills.join("Deploy Check").join("SKILL.md"),
+            "---\ndescription: User deploy skill\n---\nRun user deploy checks.",
+        )
+        .unwrap();
+        std::fs::write(
+            user_skills.join("db-migrate").join("SKILL.md"),
+            "# Database migration\nVerify reversible steps for $ARGUMENTS.",
+        )
+        .unwrap();
+        std::fs::write(user_skills.join("no-skill-file").join("README.md"), "Ignore me").unwrap();
+        std::fs::write(user_skills.join("---").join("SKILL.md"), "Invalid slug").unwrap();
+        std::fs::write(proj_prompts.join("plain-prompt.md"), "Regular prompt body").unwrap();
+        std::fs::write(
+            proj_skills.join("deploy-check").join("SKILL.md"),
+            "---\ndescription: Project deploy skill\nagent: codex\n---\nRun project deploy checks.",
+        )
+        .unwrap();
+
+        let p_dirs = project_dirs(&nested_cwd);
+        let ps_dirs = skill_dirs(&nested_cwd);
+        assert_eq!(ps_dirs, vec![repo_root.join(".kiln").join("skills")]);
+
+        let found = discover_with_skills_in(&p_dirs, &[], &ps_dirs, &[user_skills]);
+        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["db-migrate", "deploy-check", "plain-prompt"]);
+
+        let deploy = found.iter().find(|p| p.name == "deploy-check").unwrap();
+        assert_eq!(deploy.scope, Scope::SkillProject);
+        assert_eq!(deploy.scope.label(), "skill · project");
+        assert!(deploy.scope.is_skill());
+        assert_eq!(deploy.description, "Project deploy skill");
+        assert_eq!(deploy.agent.as_deref(), Some("codex"));
+        assert_eq!(deploy.body, "Run project deploy checks.");
+        assert_eq!(deploy.path, repo_root.join(".kiln").join("skills").join("deploy-check").join("SKILL.md"));
+
+        let migrate = found.iter().find(|p| p.name == "db-migrate").unwrap();
+        assert_eq!(migrate.scope, Scope::SkillUser);
+        assert_eq!(migrate.scope.label(), "skill · user");
+        assert!(migrate.scope.is_skill());
+        assert_eq!(migrate.description, "Database migration");
+        assert!(migrate.has_placeholder());
+
+        let plain = found.iter().find(|p| p.name == "plain-prompt").unwrap();
+        assert_eq!(plain.scope, Scope::Project);
+        assert!(!plain.scope.is_skill());
+    }
+
+    #[test]
+    fn resolve_user_skill_dirs_resolves_skills_subdir() {
+        let xdg = resolve_user_dirs_for(
+            "skills",
+            Some(OsStr::new("/tmp/custom-xdg")),
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/home/alice/Library/Application Support")),
+        );
+        assert_eq!(xdg, vec![PathBuf::from("/tmp/custom-xdg/kiln/skills")]);
+
+        let fallback = resolve_user_dirs_for(
+            "skills",
+            None,
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/home/alice/Library/Application Support")),
+        );
+        assert_eq!(
+            fallback,
+            vec![
+                PathBuf::from("/home/alice/Library/Application Support/kiln/skills"),
+                PathBuf::from("/home/alice/.config/kiln/skills"),
             ]
         );
     }

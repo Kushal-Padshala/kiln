@@ -36,6 +36,9 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("python", "", "", "one tool: the agent works in a persistent Python kernel"),
     ("native", "", "", "use the CLI's own tools and prompt instead of kiln's"),
     ("auto", "", "", "full access: agents in this room ask for nothing"),
+    ("evolve", "", "[on|off|now|k=N|parallel|sequential|history|rollback <rev>]", "self-evolve the room's harness, memory and skills"),
+    ("memory", "", "[list|show|add <key> <text>|rm <key>]", "view or edit durable project and user memory"),
+    ("skills", "", "[list]", "list evolved skills available in this project"),
     ("todo", "", "[add text @10m]", "your todo list and reminders"),
     ("remind", "", "10m|15:30 text", "ring a reminder at a time"),
     ("commit", "c", "<message>", "commit the changes"),
@@ -534,6 +537,20 @@ mod tests {
         assert_eq!(command("search"), Some("search"));
         assert_eq!(command("find"), Some("search"));
         assert_eq!(command("wt"), Some("worktrees"));
+        assert_eq!(command("evolve"), Some("evolve"));
+        assert_eq!(command("memory"), Some("memory"));
+        assert_eq!(command("skills"), Some("skills"));
         assert_eq!(command("nope"), None);
+    }
+
+    #[test]
+    fn evolve_commands_present_in_catalog() {
+        let find = |name: &str| COMMANDS.iter().find(|c| c.0 == name).copied();
+        let ev = find("evolve").expect("evolve command");
+        assert!(ev.2.contains("rollback <rev>"));
+        let mem = find("memory").expect("memory command");
+        assert!(mem.2.contains("add <key> <text>"));
+        let sk = find("skills").expect("skills command");
+        assert!(sk.2.contains("list"));
     }
 }

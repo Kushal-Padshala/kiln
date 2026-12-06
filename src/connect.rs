@@ -96,6 +96,31 @@ fn env_status_with<F: Fn(&str) -> bool>(name: &str, env: F) -> Option<Status> {
 fn parse(name: &str, success: bool, text: &str) -> Status {
     parse_with_env(name, success, text, has_env)
 }
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == word)
+}
+fn looks_like_email(text: &str) -> bool {
+    text.split_whitespace().any(|raw| {
+        let w = raw.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | ':' | '.'));
+        let Some((local, domain)) = w.split_once('@') else { return false };
+        let domain_ok = domain.contains('.')
+            && domain.split('.').all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        !local.is_empty() && !local.contains('@') && domain_ok
+    })
+}
+/// Logged-in / subscription / email signals. Signed-out phrases are not a subscription.
+fn grok_subscription(lower: &str) -> bool {
+    if lower.contains("not logged in") || lower.contains("not signed in")
+        || lower.contains("not authenticated") || lower.contains("unauthenticated")
+    {
+        return false;
+    }
+    lower.contains("logged in")
+        || lower.contains("signed in")
+        || lower.contains("subscription")
+        || has_word(lower, "authenticated")
+        || looks_like_email(lower)
+}
 fn parse_with_env<F: Fn(&str) -> bool>(name: &str, success: bool, text: &str, env: F) -> Status {
     match name {
         "opencode" => {
@@ -154,8 +179,10 @@ fn parse_with_env<F: Fn(&str) -> bool>(name: &str, success: bool, text: &str, en
                 || lower.contains("not authenticated") || lower.contains("unauthenticated")
             {
                 env_status_with(name, env).unwrap_or(Status::SignedOut)
-            } else if success && !lower.trim().is_empty() {
-                if lower.contains("api key") { Status::Api } else { Status::Subscription }
+            } else if success && lower.contains("api key") {
+                Status::Api
+            } else if success && grok_subscription(&lower) {
+                Status::Subscription
             } else {
                 env_status_with(name, env).unwrap_or(Status::Unknown)
             }
@@ -186,11 +213,12 @@ fn parse_with_env<F: Fn(&str) -> bool>(name: &str, success: bool, text: &str, en
         }
         "devin" => {
             let lower = text.to_ascii_lowercase();
-            if lower.contains("not authenticated") || lower.contains("not logged in")
-                || lower.contains("not signed in")
+            // "unauthenticated" contains "authenticated"; the signed-out check has to win.
+            if lower.contains("unauthenticated") || lower.contains("not authenticated")
+                || lower.contains("not logged in") || lower.contains("not signed in")
             {
                 env_status_with(name, env).unwrap_or(Status::SignedOut)
-            } else if success && (lower.contains("logged in") || lower.contains("authenticated") || lower.contains("active")) {
+            } else if success && (lower.contains("logged in") || has_word(&lower, "authenticated") || lower.contains("active")) {
                 Status::Subscription
             } else {
                 env_status_with(name, env).unwrap_or(Status::Unknown)
@@ -282,6 +310,11 @@ mod tests {
         assert_eq!(parse_with_env("grok", false, "Not logged in", |k| k == "XAI_API_KEY"), Status::Api);
         assert_eq!(parse_with_env("grok", false, "network error", no_env), Status::Unknown);
         assert_eq!(parse_with_env("grok", true, "  ", no_env), Status::Unknown);
+        assert_eq!(parse_with_env("grok", true, "hello from grok", no_env), Status::Unknown);
+        assert_eq!(parse_with_env("grok", true, "Usage: grok whoami", no_env), Status::Unknown);
+        assert_eq!(parse_with_env("grok", true, "Logged in as user@x.ai", no_env), Status::Subscription);
+        assert_eq!(parse_with_env("grok", true, "subscription: SuperGrok", no_env), Status::Subscription);
+        assert_eq!(parse_with_env("grok", true, "unauthenticated", no_env), Status::SignedOut);
 
         assert_eq!(parse_with_env("kiro", true, "Logged in via AWS Builder ID", no_env), Status::Subscription);
         assert_eq!(parse_with_env("kiro", false, "Not logged in. Run 'kiro-cli login'", no_env), Status::SignedOut);
@@ -294,6 +327,9 @@ mod tests {
         assert_eq!(parse_with_env("devin", true, "Logged in as user@company.com", no_env), Status::Subscription);
         assert_eq!(parse_with_env("devin", false, "Not authenticated. Run 'devin auth login'", no_env), Status::SignedOut);
         assert_eq!(parse_with_env("devin", false, "Not authenticated", |k| k == "WINDSURF_API_KEY"), Status::Api);
+        assert_eq!(parse_with_env("devin", true, "unauthenticated", no_env), Status::SignedOut);
+        assert_eq!(parse_with_env("devin", true, "unauthenticated", |k| k == "WINDSURF_API_KEY"), Status::Api);
+        assert_eq!(parse_with_env("devin", true, "authenticated as user", no_env), Status::Subscription);
         assert_eq!(parse_with_env("devin", false, "rpc error", no_env), Status::Unknown);
 
         assert_eq!(parse_with_env("kilo", true, "kilo (built-in)   OAuth   Connected (Active)\nanthropic  API Key  Not Configured", no_env), Status::Saved);

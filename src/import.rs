@@ -187,12 +187,27 @@ fn codex_list(root: &Path, base: &Path) -> Vec<Found> {
     out
 }
 
+/// Stop following directory symlinks and unbounded trees. `file_type()` does not
+/// follow symlinks, so `is_dir()` is false for a link and a symlink loop cannot recurse.
+const WALK_MAX_DEPTH: usize = 24;
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    walk_at(dir, out, 0);
+}
+
+fn walk_at(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > WALK_MAX_DEPTH {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
-            walk(&p, out);
+        if ft.is_dir() {
+            walk_at(&p, out, depth + 1);
         } else if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
             out.push(p);
         }
@@ -221,11 +236,22 @@ fn blocks_jsonl(path: &Path, parse: fn(&Value, &mut Vec<Block>)) -> Vec<Block> {
 }
 
 fn walk_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    walk_ext_at(dir, exts, out, 0);
+}
+
+fn walk_ext_at(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > WALK_MAX_DEPTH {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
-            walk_ext(&p, exts, out);
+        if ft.is_dir() {
+            walk_ext_at(&p, exts, out, depth + 1);
         } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) {
             out.push(p);
         }
@@ -1160,6 +1186,56 @@ mod tests {
         assert!(matches!(&out[0], Block::User(s) if s == "fix the auth bug"));
         assert!(matches!(&out[2], Block::Tool { title, detail, .. } if title == "Read" && detail == "a.rs"));
         assert!(matches!(&out[3], Block::Assistant(s) if s == "Fixed."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_does_not_crash_walk_or_list_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sessions = home.join(".codex/sessions");
+        std::fs::create_dir_all(sessions.join("real")).unwrap();
+        std::os::unix::fs::symlink(&sessions, sessions.join("loop")).unwrap();
+        let a = sessions.join("a");
+        let b = sessions.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::os::unix::fs::symlink(&b, a.join("to-b")).unwrap();
+        std::os::unix::fs::symlink(&a, b.join("to-a")).unwrap();
+
+        let rollout = sessions.join("real").join("rollout-test.jsonl");
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::json!({"payload": {"id": "s1", "cwd": proj}}),
+            serde_json::json!({"payload": {"type": "message", "role": "user", "content": [{"text": "hello from rollout"}]}})
+        );
+        std::fs::write(&rollout, body).unwrap();
+
+        let mut deep = sessions.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        for i in 0..40 {
+            deep = deep.join(format!("d{i}"));
+            std::fs::create_dir_all(&deep).unwrap();
+        }
+        std::fs::write(deep.join("rollout-too-deep.jsonl"), "{}").unwrap();
+
+        let mut files = Vec::new();
+        walk(&sessions, &mut files);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("rollout-test.jsonl"));
+
+        let agy = home.join(".agy");
+        std::fs::create_dir_all(agy.join("keep")).unwrap();
+        std::os::unix::fs::symlink(&agy, agy.join("cycle")).unwrap();
+        std::fs::write(agy.join("keep").join("session.json"), "{}").unwrap();
+        let mut ext = Vec::new();
+        walk_ext(&agy, &["json", "jsonl"], &mut ext);
+        assert_eq!(ext.len(), 1, "{ext:?}");
+
+        let found = list_in(&proj, &home);
+        assert!(found.iter().any(|f| f.id == "s1"), "{found:?}");
     }
 
     #[test]

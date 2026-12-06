@@ -1,9 +1,11 @@
 //! SQLite persistence for threads and their transcripts.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use rusqlite::{params, params_from_iter, Connection, types::Value};
+use serde::{Deserialize, Serialize};
 
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
@@ -58,8 +60,67 @@ fn adopt_old_db(new: &std::path::Path) {
     }
 }
 
+/// One reflected outcome kept inside a harness bundle.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct LessonEntry {
+    pub revision: i64,
+    pub task: String,
+    pub verdict: String,
+    pub lesson: String,
+    pub score: Option<f64>,
+    pub at: i64,
+}
+
+/// Multi-component harness for one project. JSON in `recipes.instructions`, snapshotted in `harness_history`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct HarnessBundle {
+    pub instructions: String,
+    pub tool_guidance: String,
+    pub guardrails: String,
+    pub subagent_policy: String,
+    pub skills_index: String,
+    pub meta_prompt: String,
+    pub lessons: Vec<LessonEntry>,
+}
+
+const HARNESS_HISTORY_SQL: &str = "CREATE TABLE IF NOT EXISTS harness_history(
+    project TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    bundle TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    source TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY(project, revision))";
+
+fn decode_harness(raw: &str) -> anyhow::Result<HarnessBundle> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(map) = value.as_object() {
+                const KEYS: &[&str] = &[
+                    "instructions",
+                    "tool_guidance",
+                    "guardrails",
+                    "subagent_policy",
+                    "skills_index",
+                    "meta_prompt",
+                    "lessons",
+                ];
+                if map.keys().any(|k| KEYS.contains(&k.as_str())) {
+                    return serde_json::from_value(value)
+                        .context("decoding harness bundle from recipes.instructions");
+                }
+            }
+        }
+    }
+    Ok(HarnessBundle { instructions: raw.to_string(), ..HarnessBundle::default() })
+}
+
 pub struct Store {
     db: Connection,
+    path: PathBuf,
 }
 
 impl Store {
@@ -72,7 +133,7 @@ impl Store {
     }
 
     pub fn at(path: PathBuf) -> anyhow::Result<Store> {
-        let db = Connection::open(path)?;
+        let db = Connection::open(&path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -133,10 +194,19 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN archived INTEGER DEFAULT 0", []);
             db.execute_batch("PRAGMA user_version = 10")?;
         }
+        if v < 11 {
+            db.execute_batch(HARNESS_HISTORY_SQL)?;
+            db.execute_batch("PRAGMA user_version = 11")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
+        db.execute_batch(HARNESS_HISTORY_SQL)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
-        Ok(Store { db })
+        Ok(Store { db, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn handoff(&self, id: u64) -> Option<String> {
@@ -152,6 +222,7 @@ impl Store {
         Ok(self.db.query_row("SELECT instructions,lesson,revision FROM recipes WHERE project=?1", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
     }
 
+    #[cfg(test)]
     pub fn adopt_recipe(&self, project: &str, revision: i64, next: &str, lesson: &str) -> anyhow::Result<bool> {
         let changed = if revision == 0 {
             self.db.execute("INSERT OR IGNORE INTO recipes(project,instructions,lesson,revision) VALUES (?1,?2,?3,1)",
@@ -161,6 +232,91 @@ impl Store {
                 params![project, next, lesson, revision])?
         };
         Ok(changed == 1)
+    }
+
+    /// Latest harness bundle and its revision.
+    ///
+    /// JSON in `recipes.instructions` decodes as a bundle. Legacy plain text becomes
+    /// `HarnessBundle { instructions, .. }` and is not written back.
+    pub fn load_harness(&self, project: &str) -> anyhow::Result<Option<(HarnessBundle, i64)>> {
+        let Some((instructions, _lesson, revision)) = self.recipe(project)? else {
+            return Ok(None);
+        };
+        Ok(Some((decode_harness(&instructions)?, revision)))
+    }
+
+    /// Store `bundle` when `expected_rev` is still current.
+    ///
+    /// `0` inserts revision 1. Any other value updates only the matching revision, then
+    /// increments it, and appends that snapshot to `harness_history`. `None` means the
+    /// revision check failed.
+    pub fn adopt_harness(
+        &self,
+        project: &str,
+        expected_rev: i64,
+        bundle: &HarnessBundle,
+        lesson: &str,
+        source: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let json = serde_json::to_string(bundle)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        let tx = self.db.unchecked_transaction()?;
+        let changed = if expected_rev == 0 {
+            tx.execute(
+                "INSERT OR IGNORE INTO recipes(project,instructions,lesson,revision) VALUES (?1,?2,?3,1)",
+                params![project, json, lesson],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE recipes SET instructions=?2,lesson=?3,revision=revision+1 WHERE project=?1 AND revision=?4",
+                params![project, json, lesson, expected_rev],
+            )?
+        };
+        if changed != 1 {
+            return Ok(None);
+        }
+        let new_rev: i64 = tx.query_row("SELECT revision FROM recipes WHERE project=?1", [project], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![project, new_rev, json, lesson, source, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(new_rev))
+    }
+
+    /// Newest snapshots first: `(revision, bundle, lesson, source, at)`.
+    pub fn harness_history(&self, project: &str, limit: usize) -> anyhow::Result<Vec<(i64, HarnessBundle, String, String, i64)>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.db.prepare(
+            "SELECT revision,bundle,lesson,source,at FROM harness_history WHERE project=?1 ORDER BY revision DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (revision, raw, lesson, source, at) = row?;
+            let bundle: HarnessBundle = serde_json::from_str(&raw)
+                .with_context(|| format!("harness history {project}@{revision} is corrupt"))?;
+            out.push((revision, bundle, lesson, source, at));
+        }
+        Ok(out)
+    }
+
+    /// Restore `target_rev`'s bundle as the next revision.
+    /// `None` when that snapshot or the live recipe is missing, or the live revision moved.
+    pub fn rollback_harness(&self, project: &str, target_rev: i64) -> anyhow::Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = self.db.query_row(
+            "SELECT bundle FROM harness_history WHERE project=?1 AND revision=?2",
+            params![project, target_rev],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let bundle: HarnessBundle = serde_json::from_str(&raw)
+            .with_context(|| format!("harness history {project}@{target_rev} is corrupt"))?;
+        let Some((_instructions, _lesson, rev)) = self.recipe(project)? else { return Ok(None) };
+        self.adopt_harness(project, rev, &bundle, &format!("rollback to {target_rev}"), "rollback")
     }
 
     /// Write the thread row, and blocks from index `from` on (`None`: row only).
@@ -267,7 +423,7 @@ impl Store {
 
     /// Archived rooms with their working directory and branch, for worktree matching.
     pub fn archived_worktrees(&self) -> anyhow::Result<Vec<(u64, String, String, PathBuf, Option<String>)>> {
-        let mut q = self.db.prepare("SELECT id,title,kind,cwd,wt_branch FROM threads WHERE parent IS NULL AND archived=1 ORDER BY updated DESC LIMIT 200")?;
+        let mut q = self.db.prepare("SELECT id,title,kind,cwd,wt_branch FROM threads WHERE parent IS NULL AND archived=1 ORDER BY updated DESC")?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)? as u64,
@@ -395,12 +551,32 @@ impl Store {
     }
 
     /// Full-text substring search across active and archived room transcripts.
+    #[cfg(test)]
     pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         self.search_excluding(query, &[], limit)
     }
 
     /// Substring search across persisted transcripts, skipping threads already searched in memory.
+    #[cfg(test)]
     pub(crate) fn search_excluding(&self, query: &str, exclude_threads: &[u64], limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        search_excluding_conn(&self.db, query, exclude_threads, limit)
+    }
+
+    /// Open a read-only connection to `path` and run transcript search off the UI thread.
+    pub(crate) fn search_at(path: &Path, query: &str, exclude_threads: &[u64], limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        if path == Path::new(":memory:") {
+            return Ok(Vec::new());
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = db.busy_timeout(std::time::Duration::from_millis(250));
+        search_excluding_conn(&db, query, exclude_threads, limit)
+    }
+}
+
+fn search_excluding_conn(db: &Connection, query: &str, exclude_threads: &[u64], limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() || limit == 0 {
             return Ok(Vec::new());
@@ -458,7 +634,7 @@ impl Store {
         sql.push_str(" ORDER BY is_archived ASC, COALESCE(t.updated, 0) DESC, b.seq DESC LIMIT ?");
         bind.push(Value::Integer(sql_limit as i64));
 
-        let mut stmt = self.db.prepare(&sql)?;
+        let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
             let thread_id = r.get::<_, i64>(0)?.max(0) as u64;
             let seq = r.get::<_, i64>(1)?.max(0) as usize;
@@ -505,7 +681,6 @@ impl Store {
             }
         }
         Ok(hits)
-    }
 }
 
 fn escape_like(q: &str) -> String {
@@ -656,6 +831,108 @@ mod tests {
         assert_eq!(store.recipe("beta").unwrap(), None);
     }
 
+    fn sample_bundle(instructions: &str) -> HarnessBundle {
+        HarnessBundle {
+            instructions: instructions.into(),
+            tool_guidance: "prefer rg".into(),
+            guardrails: "no force push".into(),
+            subagent_policy: "one worker".into(),
+            skills_index: "review: check diffs".into(),
+            meta_prompt: "be brief".into(),
+            lessons: vec![LessonEntry {
+                revision: 1,
+                task: "fix tests".into(),
+                verdict: "ADOPT".into(),
+                lesson: "run cargo test".into(),
+                score: Some(0.75),
+                at: 42,
+            }],
+        }
+    }
+
+    #[test]
+    fn legacy_plaintext_recipe_loads_as_harness_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("legacy.db")).unwrap();
+        assert!(store.adopt_recipe("alpha", 0, "be careful with tools", "learned").unwrap());
+        let (bundle, rev) = store.load_harness("alpha").unwrap().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(bundle.instructions, "be careful with tools");
+        assert_eq!(bundle.tool_guidance, "");
+        assert_eq!(bundle.guardrails, "");
+        assert_eq!(bundle.subagent_policy, "");
+        assert_eq!(bundle.skills_index, "");
+        assert_eq!(bundle.meta_prompt, "");
+        assert!(bundle.lessons.is_empty());
+        assert_eq!(store.recipe("alpha").unwrap(), Some(("be careful with tools".into(), "learned".into(), 1)));
+        assert!(store.adopt_recipe("brace", 0, "{not really json", "x").unwrap());
+        assert_eq!(store.load_harness("brace").unwrap().unwrap().0.instructions, "{not really json");
+        assert!(store.adopt_recipe("obj", 0, "{\"note\":\"hi\"}", "x").unwrap());
+        let (obj, _) = store.load_harness("obj").unwrap().unwrap();
+        assert_eq!(obj.instructions, "{\"note\":\"hi\"}");
+        assert_eq!(obj.tool_guidance, "");
+        assert_eq!(store.load_harness("missing").unwrap(), None);
+        let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 11);
+    }
+
+    #[test]
+    fn harness_adopt_is_optimistic_and_keeps_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("harness.db")).unwrap();
+        let first = sample_bundle("one");
+        assert_eq!(store.adopt_harness("p", 0, &first, "l1", "reflect").unwrap(), Some(1));
+        assert_eq!(store.adopt_harness("p", 0, &sample_bundle("nope"), "stale", "reflect").unwrap(), None);
+        let second = sample_bundle("two");
+        assert_eq!(store.adopt_harness("p", 1, &second, "l2", "reflect").unwrap(), Some(2));
+        assert_eq!(store.adopt_harness("p", 1, &sample_bundle("old"), "old evidence", "reflect").unwrap(), None);
+
+        let (loaded, rev) = store.load_harness("p").unwrap().unwrap();
+        assert_eq!(rev, 2);
+        assert_eq!(loaded, second);
+        let (raw, lesson, recipe_rev) = store.recipe("p").unwrap().unwrap();
+        assert_eq!(recipe_rev, 2);
+        assert_eq!(lesson, "l2");
+        assert_eq!(raw, serde_json::to_string(&second).unwrap());
+
+        let history = store.harness_history("p", 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].0, 2);
+        assert_eq!(history[0].1, second);
+        assert_eq!(history[0].2, "l2");
+        assert_eq!(history[0].3, "reflect");
+        assert!(history[0].4 > 0);
+        assert_eq!(history[1].0, 1);
+        assert_eq!(history[1].1.instructions, "one");
+        assert_eq!(store.harness_history("p", 1).unwrap().len(), 1);
+        assert_eq!(store.harness_history("p", 1).unwrap()[0].0, 2);
+        assert!(store.harness_history("other", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn harness_rollback_restores_target_bundle_as_new_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("rollback.db")).unwrap();
+        let v1 = sample_bundle("A");
+        let mut v2 = sample_bundle("B");
+        v2.tool_guidance = "different".into();
+        assert_eq!(store.adopt_harness("p", 0, &v1, "first", "reflect").unwrap(), Some(1));
+        assert_eq!(store.adopt_harness("p", 1, &v2, "second", "reflect").unwrap(), Some(2));
+        assert_eq!(store.rollback_harness("p", 99).unwrap(), None);
+        assert_eq!(store.load_harness("p").unwrap().unwrap().0.instructions, "B");
+        assert_eq!(store.rollback_harness("p", 1).unwrap(), Some(3));
+        let (loaded, rev) = store.load_harness("p").unwrap().unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(loaded, v1);
+        let history = store.harness_history("p", 10).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].0, 3);
+        assert_eq!(history[0].1, v1);
+        assert_eq!(history[0].2, "rollback to 1");
+        assert_eq!(history[0].3, "rollback");
+        assert_eq!(store.rollback_harness("missing", 1).unwrap(), None);
+    }
+
     #[test]
     fn archived_worktrees_returns_cwd_and_branch() {
         let dir = tempfile::tempdir().unwrap();
@@ -696,6 +973,46 @@ mod tests {
         assert_eq!(rows[0].1, "old room");
         assert_eq!(rows[0].3, wt_dir);
         assert_eq!(rows[0].4.as_deref(), Some("kiln/t11"));
+    }
+
+    #[test]
+    fn archived_worktrees_returns_all_beyond_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("arch_many.db")).unwrap();
+        for i in 1..=215u64 {
+            let m = ThreadMeta {
+                id: i,
+                title: format!("room {i}"),
+                kind: Kind::Claude,
+                model: None,
+                cwd: dir.path().join(format!("wt-{i}")),
+                branch: Some(format!("kiln/t{i}")),
+                session: None,
+                bili: false,
+                effort: None,
+                spend: 0.0,
+                prior: 0.0,
+                tokens: 0,
+                parent: None,
+                lane: None,
+                done: None,
+                stopped: false,
+                delegate: true,
+                auto: false,
+                orchestrate: false,
+                python: false,
+                native: false,
+                drive: None,
+                standing: None,
+                helper: false,
+            };
+            store.save(&m, &[], None).unwrap();
+            store.set_archived(i, true).unwrap();
+        }
+        let rows = store.archived_worktrees().unwrap();
+        assert_eq!(rows.len(), 215);
+        assert!(rows.iter().any(|(id, _, _, _, br)| *id == 1 && br.as_deref() == Some("kiln/t1")));
+        assert!(rows.iter().any(|(id, _, _, _, br)| *id == 215 && br.as_deref() == Some("kiln/t215")));
     }
 
     #[test]

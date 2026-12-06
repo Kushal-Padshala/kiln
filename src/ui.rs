@@ -203,6 +203,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.hits.extend(hh);
     }
     if let Some(mut menu) = app.menu.take() {
+        if menu.kind == crate::menu::Kind::Search {
+            app.ensure_search_fresh(&menu.query);
+        }
         let data = app.menu_data(&menu);
         app.menu_rows = crate::menu::draw(f.buffer_mut(), area, area.bottom(), &mut menu, &data, &pal);
         app.menu = Some(menu);
@@ -1392,6 +1395,23 @@ pub(crate) fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, p
             hits.push((Rect::new(x, y, w, 1), Hit::Run("native".into())));
             y += 1;
         }
+        if y < bottom {
+            let on = app.auto_evolve;
+            let rev = app.harness_revision_for(root);
+            let label = match rev {
+                Some(v) => format!("Auto-evolve harness & memory (v{v})"),
+                None => "Auto-evolve harness & memory".into(),
+            };
+            buf.set_string(x, y, "✦", if on { dim.fg(pal.ok) } else { dim });
+            buf.set_string(x + 2, y, fit(&label, wu.saturating_sub(8)), ink);
+            let sw = if on { " on " } else { " off " };
+            buf.set_string(x + w - sw.width() as u16, y, sw, btn);
+            hits.push((
+                Rect::new(x, y, w, 1),
+                Hit::Run(if on { "evolve off" } else { "evolve on" }.into()),
+            ));
+            y += 1;
+        }
         y += 1;
     }
 
@@ -1595,6 +1615,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let open = app.todo_open(&project);
     let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
     let app_auto = app.auto_of(i);
+    let app_evolve = app.auto_evolve;
     let docked = app.dock_open();
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
@@ -1621,6 +1642,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     }
     if t.meta.python && t.meta.parent.is_none() && t.delegated.is_none() {
         lead.push((" λ python ".into(), hs.fg(pal.ok), Hit::Run("python".into())));
+    }
+    if app_evolve && t.meta.parent.is_none() && t.delegated.is_none() {
+        lead.push((" ✦ evolve ".into(), hs.fg(pal.ok), Hit::Run("evolve off".into())));
     }
     if open > 0 || ringing {
         let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
@@ -2875,12 +2899,11 @@ fn draw_empty(buf: &mut Buffer, r: Rect, pal: &Pal, installed: &[(String, bool)]
 }
 
 fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
-    let turn = matches!(app.view, View::Diff { turn: true, .. });
-    let mode = if turn { "this turn ▸" } else { "all uncommitted ▸" };
-    let mx = (r.x + r.width).saturating_sub(mode.width() as u16 + 2);
-    if r.height > 0 && mx > r.x + 38 {
-        app.hits.push((Rect::new(mx, r.y, mode.width() as u16, 1), Hit::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))));
-    }
+    let has_turn = app.diff_has_turn();
+    let (mode, nav) = match &app.view {
+        View::Diff { mode, nav, .. } => (*mode, *nav),
+        _ => return,
+    };
     let mut jump = app.diff_jump.take();
     let View::Diff { text, scroll, cache, sel, confirm, .. } = &mut app.view else { return };
     if r.height == 0 {
@@ -2895,9 +2918,49 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     buf.set_string(r.x + 11, r.y, format!("{files} files"), hs.fg(pal.dim));
     buf.set_string(r.x + 22, r.y, format!("+{adds}"), hs.fg(pal.ok));
     buf.set_string(r.x + 29, r.y, format!("−{dels}"), hs.fg(pal.ember));
-    // Which diff, clickable: cycles this turn → all uncommitted → back to chat (like ctrl-d).
-    if mx > r.x + 38 {
-        buf.set_string(mx, r.y, mode, hs.fg(pal.beacon));
+    let modes: &[crate::app::DiffMode] = if has_turn || mode == crate::app::DiffMode::Turn {
+        &[
+            crate::app::DiffMode::Turn,
+            crate::app::DiffMode::Unstaged,
+            crate::app::DiffMode::Staged,
+            crate::app::DiffMode::All,
+        ]
+    } else {
+        &[
+            crate::app::DiffMode::Unstaged,
+            crate::app::DiffMode::Staged,
+            crate::app::DiffMode::All,
+        ]
+    };
+    let tabs_w: u16 = modes.iter().map(|m| m.short().width() as u16 + 2).sum::<u16>()
+        + if nav { 6 } else { 0 };
+    if r.x + r.width >= r.x + 39 + tabs_w {
+        let mut cx = (r.x + r.width).saturating_sub(tabs_w + 1);
+        if nav {
+            let lbl = "[nav]";
+            buf.set_string(cx, r.y, lbl, hs.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            app.hits.push((Rect::new(cx, r.y, lbl.width() as u16, 1), Hit::DiffNav));
+            cx += lbl.width() as u16 + 1;
+        }
+        for &m in modes {
+            let lbl = format!(" {} ", m.short());
+            let lw = lbl.width() as u16;
+            let st = if m == mode {
+                Style::new().bg(pal.ground).fg(pal.beacon).add_modifier(Modifier::BOLD)
+            } else {
+                hs.fg(pal.dim)
+            };
+            buf.set_string(cx, r.y, &lbl, st);
+            app.hits.push((Rect::new(cx, r.y, lw, 1), Hit::DiffMode(m)));
+            cx += lw;
+        }
+    } else {
+        let mode_lbl = format!("{} ▸", mode.label());
+        let mx = (r.x + r.width).saturating_sub(mode_lbl.width() as u16 + 2);
+        if mx > r.x + 38 {
+            buf.set_string(mx, r.y, &mode_lbl, hs.fg(pal.beacon));
+            app.hits.push((Rect::new(mx, r.y, mode_lbl.width() as u16, 1), Hit::DiffCycleMode));
+        }
     }
     let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
     let w = body.width.saturating_sub(4);
@@ -2907,12 +2970,18 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         for l in text.lines() {
             let l = l.replace('\t', "    ");
             if let Some(p) = l.strip_prefix("+++ ") {
-                lang = crate::hl::lang_of(p.trim_start_matches("b/")).to_string();
+                if let Some(p) = crate::app::unquote_diff_header_path(p, "b/") {
+                    lang = crate::hl::lang_of(&p).to_string();
+                }
             }
             let s = fit(&l, w as usize);
             let pad = (w as usize).saturating_sub(s.width());
-            let line = if l.starts_with("diff ") {
-                let path = l.rsplit(" b/").next().unwrap_or(&l).to_string();
+            let line = if let Some(rest) = l.strip_prefix("diff --git ") {
+                let (old_p, new_p) = crate::app::parse_diff_git_paths(rest);
+                let path = match old_p {
+                    Some(ref old) if old != &new_p => format!("{old} → {new_p}"),
+                    _ => new_p,
+                };
                 Line::from(vec![
                     Span::styled(" ▍", Style::new().fg(pal.beacon)),
                     Span::styled(fit(&path, w as usize - 3), Style::new().fg(pal.ink).add_modifier(Modifier::BOLD)),
@@ -2954,7 +3023,9 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let tail = format!(" b/{p}");
             if let Some(ti) = targets.iter().position(|t| {
                 t.kind == crate::app::DiffKind::File
-                    && (t.path == p || text.lines().nth(t.line).is_some_and(|l| l.ends_with(&tail)))
+                    && (t.path == p
+                        || t.rename_from.as_deref() == Some(p.as_str())
+                        || text.lines().nth(t.line).is_some_and(|l| l.ends_with(&tail)))
             }) {
                 *sel = ti;
                 *scroll = targets[ti].line;
@@ -2998,14 +3069,47 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         if is_header {
             let chips: Vec<(&str, Hit, Style)> = if confirm {
                 vec![
-                    (" y confirm ", Hit::DiffDiscard, Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD)),
-                    (" n cancel ", Hit::DiffCancel, Style::new().bg(pal.ground).fg(pal.ink)),
+                    (
+                        if nav { " y confirm " } else { " confirm " },
+                        Hit::DiffDiscard,
+                        Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD),
+                    ),
+                    (
+                        if nav { " n cancel " } else { " cancel " },
+                        Hit::DiffCancel,
+                        Style::new().bg(pal.ground).fg(pal.ink),
+                    ),
+                ]
+            } else if mode == crate::app::DiffMode::Staged {
+                vec![
+                    (
+                        if nav { " U unstage " } else { " unstage " },
+                        Hit::DiffUnstage,
+                        Style::new().bg(pal.ground).fg(pal.beacon),
+                    ),
+                    (
+                        if nav { " ↵ quote " } else { " quote " },
+                        Hit::DiffQuote,
+                        Style::new().bg(pal.ground).fg(pal.beacon),
+                    ),
                 ]
             } else {
                 vec![
-                    (" s stage ", Hit::DiffStage, Style::new().bg(pal.ground).fg(pal.ok)),
-                    (" x discard ", Hit::DiffDiscard, Style::new().bg(pal.ground).fg(pal.ember)),
-                    (" ↵ quote ", Hit::DiffQuote, Style::new().bg(pal.ground).fg(pal.beacon)),
+                    (
+                        if nav { " s stage " } else { " stage " },
+                        Hit::DiffStage,
+                        Style::new().bg(pal.ground).fg(pal.ok),
+                    ),
+                    (
+                        if nav { " x discard " } else { " discard " },
+                        Hit::DiffDiscard,
+                        Style::new().bg(pal.ground).fg(pal.ember),
+                    ),
+                    (
+                        if nav { " ↵ quote " } else { " quote " },
+                        Hit::DiffQuote,
+                        Style::new().bg(pal.ground).fg(pal.beacon),
+                    ),
                 ]
             };
             let total_w: u16 = chips.iter().map(|(s, _, _)| s.width() as u16 + 1).sum();
@@ -3283,12 +3387,43 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 }
 
 /// Worktree manager: inspect, merge, and prune leftover room worktrees.
+fn draw_worktree_confirm_bar(
+    buf: &mut Buffer,
+    body: &mut Rect,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+    accent: Color,
+    label: &str,
+    confirm_btn: &str,
+    confirm_hit: Option<Hit>,
+) {
+    if body.height < 2 {
+        return;
+    }
+    let cancel_btn = " [Cancel] ";
+    let bw = (confirm_btn.width() + cancel_btn.width() + 2) as u16;
+    let bar_style = Style::new().bg(pal.wall).fg(accent).add_modifier(Modifier::BOLD);
+    buf.set_string(body.x, body.y, " ".repeat(body.width as usize), bar_style);
+    buf.set_string(body.x + 2, body.y, fit(label, body.width.saturating_sub(bw + 4) as usize), bar_style);
+    if body.width > bw + 6 {
+        let cx = body.right().saturating_sub(cancel_btn.width() as u16 + 1);
+        buf.set_string(cx, body.y, cancel_btn, Style::new().bg(pal.wall).fg(pal.dim));
+        hits.push((Rect::new(cx, body.y, cancel_btn.width() as u16, 1), Hit::WorktreeCancelConfirm));
+        if let Some(hit) = confirm_hit {
+            let fx = cx.saturating_sub(confirm_btn.width() as u16 + 1);
+            buf.set_string(fx, body.y, confirm_btn, Style::new().bg(accent).fg(pal.on_light).add_modifier(Modifier::BOLD));
+            hits.push((Rect::new(fx, body.y, confirm_btn.width() as u16, 1), hit));
+        }
+    }
+    *body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+}
+
 fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::app::WorktreeOwner;
     if r.height < 2 || r.width < 16 {
         return;
     }
-    let View::Worktrees { items, sel, scroll, confirm_remove, busy, error, .. } = &mut app.view else { return };
+    let View::Worktrees { items, sel, scroll, main_dirty, confirm_merge, confirm_remove, busy, error, .. } = &mut app.view else { return };
     let hs = Style::new().bg(pal.wall).fg(pal.dim);
     buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
     buf.set_string(r.x + 2, r.y, "worktrees", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
@@ -3301,6 +3436,8 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         "working…".to_string()
     } else if items.is_none() {
         "loading…".to_string()
+    } else if *main_dirty {
+        format!("{count} · main dirty")
     } else {
         format!("{count}")
     };
@@ -3333,39 +3470,54 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
     }
     if let Some(confirm_path) = confirm_remove.as_ref() {
-        if body.height >= 2 {
-            let matching_idx = items.as_ref().and_then(|l| l.iter().position(|it| &it.wt.path == confirm_path));
-            let label = matching_idx
-                .and_then(|idx| items.as_ref()?.get(idx))
-                .map(|it| {
-                    let b = it.wt.branch.as_deref().unwrap_or("worktree");
-                    let why = match (it.wt.dirty, it.wt.ahead > 0) {
-                        (true, true) => "dirty + unmerged",
-                        (true, false) => "dirty",
-                        (false, true) => "unmerged",
-                        (false, false) => "active",
-                    };
-                    format!("⚠ Force remove {why} {b}?")
-                })
-                .unwrap_or_else(|| "⚠ Force remove worktree?".into());
-            let confirm_btn = " [Confirm force remove] ";
-            let cancel_btn = " [Cancel] ";
-            let bw = (confirm_btn.width() + cancel_btn.width() + 2) as u16;
-            let bar_style = Style::new().bg(pal.wall).fg(pal.ember).add_modifier(Modifier::BOLD);
-            buf.set_string(body.x, body.y, " ".repeat(body.width as usize), bar_style);
-            buf.set_string(body.x + 2, body.y, fit(&label, body.width.saturating_sub(bw + 4) as usize), bar_style);
-            if body.width > bw + 6 {
-                let cx = body.right().saturating_sub(cancel_btn.width() as u16 + 1);
-                buf.set_string(cx, body.y, cancel_btn, Style::new().bg(pal.wall).fg(pal.dim));
-                app.hits.push((Rect::new(cx, body.y, cancel_btn.width() as u16, 1), Hit::WorktreeCancelConfirm));
-                if let Some(idx) = matching_idx {
-                    let fx = cx.saturating_sub(confirm_btn.width() as u16 + 1);
-                    buf.set_string(fx, body.y, confirm_btn, Style::new().bg(pal.ember).fg(pal.on_light).add_modifier(Modifier::BOLD));
-                    app.hits.push((Rect::new(fx, body.y, confirm_btn.width() as u16, 1), Hit::WorktreeRemove(idx, true)));
+        let matching_idx = items.as_ref().and_then(|l| l.iter().position(|it| &it.wt.path == confirm_path));
+        let item = matching_idx.and_then(|idx| items.as_ref()?.get(idx));
+        let label = item
+            .map(|it| {
+                let b = it.wt.branch.as_deref().unwrap_or("worktree");
+                match (it.wt.dirty, it.wt.ahead) {
+                    (true, n @ 1..) => format!("⚠ Force remove dirty {b} (+{n} ahead; branch kept)?"),
+                    (true, 0) => format!("⚠ Force remove dirty {b}?"),
+                    (false, n @ 1..) => format!("⚠ Remove {b} (+{n} unmerged; branch kept)?"),
+                    (false, 0) => format!("⚠ Remove active {b} (stops live session)?"),
                 }
-            }
-            body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
-        }
+            })
+            .unwrap_or_else(|| "⚠ Remove worktree?".into());
+        let btn = if item.is_some_and(|it| it.wt.dirty) { " [Confirm force remove] " } else { " [Confirm remove] " };
+        draw_worktree_confirm_bar(
+            buf,
+            &mut body,
+            &mut app.hits,
+            pal,
+            pal.ember,
+            &label,
+            btn,
+            matching_idx.map(|idx| Hit::WorktreeRemove(idx, true)),
+        );
+    } else if let Some(confirm_path) = confirm_merge.as_ref() {
+        let matching_idx = items.as_ref().and_then(|l| l.iter().position(|it| &it.wt.path == confirm_path));
+        let label = matching_idx
+            .and_then(|idx| items.as_ref()?.get(idx))
+            .map(|it| {
+                let b = it.wt.branch.as_deref().unwrap_or("worktree");
+                match (it.wt.dirty, it.wt.ahead) {
+                    (true, n @ 1..) => format!("⚠ Merge {b} (+{n} commit(s); dirty files stay in worktree)?"),
+                    (true, 0) => format!("⚠ Merge {b} into main (dirty files stay in worktree)?"),
+                    (false, n @ 1..) => format!("⚠ Merge {b} (+{n} commit(s)) into main?"),
+                    (false, 0) => format!("⚠ Merge {b} into main?"),
+                }
+            })
+            .unwrap_or_else(|| "⚠ Merge branch into main?".into());
+        draw_worktree_confirm_bar(
+            buf,
+            &mut body,
+            &mut app.hits,
+            pal,
+            pal.beacon,
+            &label,
+            " [Confirm merge] ",
+            matching_idx.map(|idx| Hit::WorktreeMerge(idx, true)),
+        );
     }
 
     let dim = Style::new().fg(pal.dim);
@@ -3400,7 +3552,8 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     *scroll = (*scroll).min(list.len().saturating_sub(view));
     let (sel_i, scroll_i) = (*sel, *scroll);
-    let confirm_path = confirm_remove.clone();
+    let confirm_remove_path = confirm_remove.clone();
+    let confirm_merge_path = confirm_merge.clone();
     let w = body.width as usize;
 
     for (n, item) in list.iter().enumerate().skip(scroll_i).take(view) {
@@ -3423,7 +3576,7 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
         // Right-aligned inline action chips.
         let mut right_x = body.right().saturating_sub(1);
-        let confirming_this = confirm_path.as_ref().is_some_and(|p| p == &item.wt.path);
+        let confirming_this = confirm_remove_path.as_ref().is_some_and(|p| p == &item.wt.path);
         let rem_lbl = if confirming_this { " [confirm!] " } else { " [remove] " };
         let rem_w = rem_lbl.width() as u16;
         if right_x > body.x + 28 + rem_w {
@@ -3437,12 +3590,18 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             app.hits.push((Rect::new(right_x, y, rem_w, 1), Hit::WorktreeRemove(n, confirming_this)));
         }
         if item.wt.branch.is_some() {
-            let merge_lbl = " [merge] ";
+            let confirming_merge = confirm_merge_path.as_ref().is_some_and(|p| p == &item.wt.path);
+            let merge_lbl = if confirming_merge { " [confirm!] " } else { " [merge] " };
             let mw = merge_lbl.width() as u16;
             if right_x > body.x + 28 + mw {
                 right_x -= mw;
-                buf.set_string(right_x, y, merge_lbl, base.fg(if on { pal.ink } else { pal.dim }));
-                app.hits.push((Rect::new(right_x, y, mw, 1), Hit::WorktreeMerge(n)));
+                let merge_st = if confirming_merge {
+                    Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                } else {
+                    base.fg(if on { pal.ink } else { pal.dim })
+                };
+                buf.set_string(right_x, y, merge_lbl, merge_st);
+                app.hits.push((Rect::new(right_x, y, mw, 1), Hit::WorktreeMerge(n, confirming_merge)));
             }
         }
         if !matches!(item.owner, WorktreeOwner::Orphaned) {
@@ -3864,31 +4023,41 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
                 ("⇄", "This project / all", key(KeyCode::Tab, none)),
             ];
         }
-        View::Diff { turn, confirm, .. } => {
+        View::Diff { mode, confirm, nav, .. } => {
             left = vec![
                 ("←", "Back", key(KeyCode::Esc, none)),
-                ("⟲", if *turn { "All changes" } else { "This turn" }, key(KeyCode::Char('d'), ctrl)),
-                ("+", "Stage", Hit::DiffStage),
-                ("−", "Unstage", Hit::DiffUnstage),
-                ("×", if *confirm { "Confirm discard" } else { "Discard" }, Hit::DiffDiscard),
-                ("↩", "Quote", Hit::DiffQuote),
-                ("✓", "Commit", Hit::Type("/commit ".into())),
-                ("↑", "Push", run("push")),
-                ("⇡", "Pull request", run("pr")),
+                ("⟲", mode.label(), Hit::DiffCycleMode),
+                ("⇥", if *nav { "Type" } else { "Nav keys" }, Hit::DiffNav),
             ];
+            if *mode == crate::app::DiffMode::Staged {
+                left.push(("−", "Unstage", Hit::DiffUnstage));
+            } else {
+                left.push(("+", "Stage", Hit::DiffStage));
+                left.push(("−", "Unstage", Hit::DiffUnstage));
+                left.push(("×", if *confirm { "Confirm discard" } else { "Discard" }, Hit::DiffDiscard));
+            }
+            left.push(("↩", "Quote", Hit::DiffQuote));
+            left.push(("✓", "Commit", Hit::Type("/commit ".into())));
+            left.push(("↑", "Push", run("push")));
+            left.push(("⇡", "Pull request", run("pr")));
         }
-        View::Worktrees { sel, confirm_remove, .. } => {
+        View::Worktrees { sel, confirm_merge, confirm_remove, .. } => {
             let sel = *sel;
             if confirm_remove.is_some() {
                 left = vec![
-                    ("✓", "Confirm force remove", Hit::WorktreeRemove(sel, true)),
+                    ("✓", "Confirm remove", Hit::WorktreeRemove(sel, true)),
+                    ("×", "Cancel", Hit::WorktreeCancelConfirm),
+                ];
+            } else if confirm_merge.is_some() {
+                left = vec![
+                    ("✓", "Confirm merge", Hit::WorktreeMerge(sel, true)),
                     ("×", "Cancel", Hit::WorktreeCancelConfirm),
                 ];
             } else {
                 left = vec![
                     ("←", "Back", key(KeyCode::Esc, none)),
                     ("↵", "Focus", Hit::WorktreeFocus(sel)),
-                    ("⇄", "Merge", Hit::WorktreeMerge(sel)),
+                    ("⇄", "Merge", Hit::WorktreeMerge(sel, false)),
                     ("×", "Remove", Hit::WorktreeRemove(sel, false)),
                     ("✂", "Prune orphaned", Hit::WorktreePruneOrphaned),
                     ("↻", "Refresh", Hit::WorktreeRefresh),
@@ -3938,8 +4107,7 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
     if let Some(t) = focused.filter(|t| t.meta.lane.is_none()) {
         let i = app.focus;
         let typed = !app.input.trim().is_empty();
-        if matches!(t.meta.kind, crate::provider::Kind::Claude | crate::provider::Kind::Codex)
-            && !t.meta.bili && !t.busy && t.meta.drive.is_none() && !app.comparisons.contains_key(&t.meta.id) && r.width >= 110 {
+        if !t.meta.bili && !t.busy && t.meta.drive.is_none() && !app.comparisons.contains_key(&t.meta.id) && r.width >= 110 {
             tail.push((" compare ".into(), base, Hit::Compare));
         }
         if r.width >= 100 {
@@ -4292,9 +4460,10 @@ index 111..222 100644
             text: diff.into(),
             scroll: 0,
             cache: None,
-            turn: false,
+            mode: crate::app::DiffMode::All,
             sel: 1,
             confirm: false,
+            nav: false,
         };
         let area = Rect::new(0, 0, 100, 16);
         let mut buf = Buffer::empty(area);
@@ -4304,6 +4473,76 @@ index 111..222 100644
         assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffStage)));
         assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffDiscard)));
         assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffQuote)));
+    }
+
+    #[tokio::test]
+    async fn draw_launcher_and_pane_show_evolve_badge_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::at(dir.path().join("ui_evolve.db")).unwrap();
+        let proj = crate::todo::project_of(dir.path());
+        let key = format!("agy:{proj}");
+        store
+            .adopt_harness(
+                &key,
+                0,
+                &crate::store::HarnessBundle { instructions: "Use tests".into(), ..Default::default() },
+                "init",
+                "compare",
+            )
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), dir.path().to_path_buf(), tx, Some(store));
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Evolve UI".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+        };
+        app.threads.push(crate::app::Thread::new(meta, Vec::new(), true));
+        app.welcome = false;
+        app.focus = 0;
+        app.auto_evolve = true;
+        app.dock_details = true;
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let hits = draw_launcher(&mut buf, area, &app, 0, &pal);
+        let rendered: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Auto-evolve harness & memory (v1)"), "{rendered}");
+        assert!(hits.iter().any(|(_, h)| matches!(h, Hit::Run(c) if c == "evolve off")));
+
+        let pane_area = Rect::new(0, 0, 120, 10);
+        let mut pane_buf = Buffer::empty(pane_area);
+        draw_pane(&mut pane_buf, pane_area, &mut app, 0, true, Tabs::Chip, &pal);
+        let pane_text: String = (0..1)
+            .map(|y| (0..pane_area.width).map(|x| pane_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pane_text.contains("evolve"), "{pane_text}");
     }
 }
 

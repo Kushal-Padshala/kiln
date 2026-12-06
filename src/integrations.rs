@@ -57,36 +57,63 @@ fn file_secret(path: &Path, name: &str) -> Option<String> {
     map.get(name).filter(|v| !v.is_empty()).cloned()
 }
 
+fn read_secrets_map(path: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| {
+            format!("{} is corrupt; refusing to overwrite saved keys", path.display())
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
 fn write_secrets_file(path: &Path, map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     use std::io::Write;
     let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("secrets.json"),
+        std::process::id()
+    ));
+    let write_tmp = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(b"\n").map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let mut file = opts.open(path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    Ok(())
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 fn file_set_secret(path: &Path, name: &str, value: &str) -> Result<(), String> {
     validate_secret(value)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
-    let mut map: std::collections::BTreeMap<String, String> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut map = read_secrets_map(path)?;
     map.insert(name.to_string(), value.to_string());
     write_secrets_file(path, &map)
 }
@@ -785,6 +812,52 @@ mod tests {
         file_forget(&path, "slack");
         assert_eq!(file_secret(&path, "slack"), None);
         file_forget(&path, "missing");
+    }
+
+    #[test]
+    fn secrets_update_is_atomic_and_rejects_corrupt_or_unreadable() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        file_set_secret(&path, "linear", "lin_keep").unwrap();
+
+        let mut held = std::fs::File::open(&path).unwrap();
+        file_set_secret(&path, "slack", "xoxb-new").unwrap();
+        let mut old = String::new();
+        held.read_to_string(&mut old).unwrap();
+        assert!(old.contains("lin_keep"), "{old}");
+        assert!(!old.contains("xoxb-new"), "in-place write replaced the old inode: {old}");
+        let new = std::fs::read_to_string(&path).unwrap();
+        assert!(new.contains("lin_keep") && new.contains("xoxb-new"), "{new}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let corrupt = "{not json";
+        std::fs::write(&path, corrupt).unwrap();
+        let err = file_set_secret(&path, "slack", "xoxb-overwrite").unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kept = "{\"linear\":\"lin_keep\"}\n";
+            std::fs::write(&path, kept).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_to_string(&path).is_err() {
+                let err = file_set_secret(&path, "slack", "xoxb").unwrap_err();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let body = std::fs::read_to_string(&path).unwrap();
+                assert!(body.contains("lin_keep") && !body.contains("xoxb"), "{body} (err {err})");
+            } else {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
     }
 
     #[cfg(unix)]

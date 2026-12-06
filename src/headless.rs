@@ -1,8 +1,8 @@
-//! Headless CLI runner (`kiln run`) for one-shot prompts, goal loops, standing jobs, and CI.
+//! Headless CLI runner (`kiln run`) for one-shot prompts, goal loops, standing jobs,
+//! Harness² self-evolution, and CI.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::anyhow;
 use serde_json::{json, Value};
@@ -16,8 +16,6 @@ use crate::provider::{self, Kind, Spec};
 use crate::standing::{self, Card, Standing};
 use crate::store::Store;
 
-static SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
-
 pub const HELP: &str = "\
 kiln run — run a coding agent headlessly for CI, goal loops, or standing jobs
 
@@ -25,29 +23,37 @@ USAGE:
   kiln run [OPTIONS] <prompt...>
   kiln run [OPTIONS] --goal <text> [--check <cmd>] [--budget <n>]
   kiln run [OPTIONS] --standing <room_id|all>
+  kiln run [OPTIONS] --evolve [--k <n>] [--mode sequential|parallel] [--check <cmd>] <task...>
 
 OPTIONS:
   -a, --agent <name>         Agent provider: claude (default), codex, agy, opencode,
                              a preset (cursor, copilot, grok, ...), or agents.json entry
   -m, --model <model>        Model id override
   -d, --dir <path>           Working directory (default: current directory)
-      --auto                 Auto-allow risky tools (write, edit, bash, integrations)
-      --ephemeral            Do not read/write kiln.db (invalid with --standing)
+      --auto                 Auto-allow risky tools (write, edit, bash, integrations,
+                             memory upsert/remove, skill create/patch/delete)
+      --ephemeral            Do not read/write kiln.db (invalid with --standing or --evolve)
       --goal <text>          Run a goal loop until --check passes or agent says GOAL MET
-      --check <cmd>          Shell command run after each goal turn (requires --goal)
+      --check <cmd>          Goal: shell command after each turn (requires --goal).
+                             Evolve: Harness² verification gate (requires --evolve).
       --budget <n>           Maximum turns for --goal (default: 8; requires --goal)
       --standing <id|all>    Run due standing job(s) from Store and record runs_today/note/cards
       --force                Run specified --standing job(s) even if next run is in the future
+      --evolve               Evolve this project's harness on the task (Harness²), then adopt on ADOPT
+      --k <n>                Sequential rounds or parallel candidates (default: 1; requires --evolve)
+      --mode <mode>          sequential (default) or parallel (requires --evolve)
   -h, --help                 Show this help message
 
 POLICY:
-  Read-only tools (read, grep, glob, ls, github_issues, github_ci, linear_issues) are
-  always allowed. Without --auto, mutating/shell tools are safely denied unless permitted
-  by a standing room's autopilot rules.
+  Read-only tools (read, grep, glob, ls, github_issues, github_ci, linear_issues) and
+  read-only memory/skill actions (memory_manage read|list, skill_manage list|read) are
+  always allowed. Without --auto, mutating tools, including memory upsert/remove and
+  skill create/patch/delete, are denied unless a standing room's autopilot allows them.
 
 EXIT STATUS:
-  0  Turn/goal/standing run succeeded (or no standing jobs were due)
-  1  Invalid arguments, provider error/exit, or goal budget exhausted";
+  0  Turn, goal, standing, or evolve run succeeded (KEEP keeps the baseline;
+     no standing jobs due is success)
+  1  Invalid arguments, provider error/exit, goal budget exhausted, or harness evolution failed";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandingTarget {
@@ -65,6 +71,13 @@ pub enum Mode {
         budget: u32,
     },
     Standing(StandingTarget),
+    /// Harness² self-evolution (`kiln run --evolve`).
+    Evolve {
+        task: String,
+        k: usize,
+        harness_mode: crate::harness::Mode,
+        check: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +103,9 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
     let mut check: Option<String> = None;
     let mut budget: Option<u32> = None;
     let mut standing_target: Option<StandingTarget> = None;
+    let mut evolve = false;
+    let mut evolve_k: Option<usize> = None;
+    let mut evolve_mode: Option<crate::harness::Mode> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut rest_positional = false;
 
@@ -156,6 +172,21 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
                 let raw = next_val(flag, inline, &mut i)?;
                 standing_target = Some(parse_standing_target(&raw)?);
             }
+            "--evolve" if inline.is_none() => evolve = true,
+            "--k" => {
+                let raw = next_val(flag, inline, &mut i)?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --k {raw:?}: expected an integer >= 1"))?;
+                if n == 0 {
+                    return Err("--k must be at least 1".into());
+                }
+                evolve_k = Some(n);
+            }
+            "--mode" => {
+                let raw = next_val(flag, inline, &mut i)?;
+                evolve_mode = Some(parse_evolve_mode(&raw)?);
+            }
             s if s.starts_with('-') => {
                 return Err(format!("unknown option: {a} (see `kiln run --help`)"));
             }
@@ -166,6 +197,17 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
 
     let prompt = prompt_parts.join(" ");
     let has_prompt = !prompt.trim().is_empty();
+
+    if evolve_k.is_some() && !evolve {
+        return Err("--k requires --evolve".into());
+    }
+    if evolve_mode.is_some() && !evolve {
+        return Err("--mode requires --evolve".into());
+    }
+    let selected = usize::from(standing_target.is_some()) + usize::from(goal.is_some()) + usize::from(evolve);
+    if selected > 1 {
+        return Err("--evolve, --goal, and --standing are mutually exclusive".into());
+    }
 
     if let Some(target) = standing_target {
         if goal.is_some() || check.is_some() || budget.is_some() || has_prompt {
@@ -182,6 +224,37 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
             ephemeral,
             force,
             mode: Mode::Standing(target),
+        });
+    }
+
+    if evolve {
+        if ephemeral {
+            return Err("--evolve requires Store and cannot be used with --ephemeral".into());
+        }
+        if budget.is_some() {
+            return Err("--budget requires --goal".into());
+        }
+        if !has_prompt {
+            return Err("--evolve requires a task (see `kiln run --help`)".into());
+        }
+        if let Some(ref c) = check {
+            if c.trim().is_empty() {
+                return Err("--check command cannot be empty".into());
+            }
+        }
+        return Ok(RunOpts {
+            agent,
+            model,
+            dir,
+            auto,
+            ephemeral,
+            force,
+            mode: Mode::Evolve {
+                task: prompt.trim().to_string(),
+                k: evolve_k.unwrap_or(1),
+                harness_mode: evolve_mode.unwrap_or(crate::harness::Mode::Sequential),
+                check: check.map(|c| c.trim().to_string()),
+            },
         });
     }
 
@@ -213,11 +286,11 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
     }
 
     if check.is_some() || budget.is_some() {
-        return Err("--check and --budget require --goal".into());
+        return Err("--check requires --goal or --evolve; --budget requires --goal".into());
     }
 
     if !has_prompt {
-        return Err("missing prompt, --goal, or --standing (see `kiln run --help`)".into());
+        return Err("missing prompt, --goal, --standing, or --evolve (see `kiln run --help`)".into());
     }
 
     Ok(RunOpts {
@@ -229,6 +302,14 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
         force,
         mode: Mode::Prompt(prompt),
     })
+}
+
+fn parse_evolve_mode(raw: &str) -> Result<crate::harness::Mode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sequential" => Ok(crate::harness::Mode::Sequential),
+        "parallel" => Ok(crate::harness::Mode::Parallel),
+        _ => Err(format!("invalid --mode {raw:?}: expected sequential or parallel")),
+    }
 }
 
 fn parse_standing_target(raw: &str) -> Result<StandingTarget, String> {
@@ -450,6 +531,25 @@ async fn run_opts(opts: RunOpts) -> anyhow::Result<()> {
             let store = if opts.ephemeral { None } else { Store::open().ok() };
             run_goal(&opts, kind, cwd, text.clone(), check.clone(), *budget, store).await
         }
+        Mode::Evolve { task, k, harness_mode, check } => {
+            let cwd = resolve_dir(opts.dir.as_deref())?;
+            let kind = match opts.agent.as_deref() {
+                Some(a) => resolve_kind(a)?,
+                None => Kind::Claude,
+            };
+            let store = Store::open()?;
+            run_evolve(
+                kind,
+                cwd,
+                opts.model.clone(),
+                task.clone(),
+                *k,
+                *harness_mode,
+                check.clone(),
+                store,
+            )
+            .await
+        }
     }
 }
 
@@ -461,10 +561,11 @@ fn resolve_dir(dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(p.canonicalize()?)
 }
 
-/// RAII guard for the temporary Unix socket.
+/// RAII guard for the temporary Unix socket and its private directory.
 struct SockGuard {
     path: PathBuf,
     accept_task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for SockGuard {
@@ -474,10 +575,28 @@ impl Drop for SockGuard {
     }
 }
 
+/// Owner-only directory (`0700`) created with that mode, so the socket path is
+/// not a predictable name in `/tmp` and is never briefly world-accessible.
+fn private_sock_dir() -> Option<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("kiln-run-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    Some(dir)
+}
+
 fn bind_socket(out: UnboundedSender<Msg>) -> Option<(PathBuf, SockGuard)> {
-    let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("kiln-run-{}-{seq}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = private_sock_dir()?;
+    let path = dir.path().join("kiln.sock");
     let listener = tokio::net::UnixListener::bind(&path).ok()?;
     #[cfg(unix)]
     {
@@ -494,8 +613,23 @@ fn bind_socket(out: UnboundedSender<Msg>) -> Option<(PathBuf, SockGuard)> {
         SockGuard {
             path,
             accept_task,
+            _dir: dir,
         },
     ))
+}
+
+/// Ctrl-C ends a standing run immediately. Any other turn error is recorded
+/// and later due rooms still run.
+fn standing_interrupted(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.to_string() == "interrupted")
+}
+
+fn push_standing_failure(failures: &mut Vec<String>, room: ThreadId, err: &anyhow::Error) -> anyhow::Result<()> {
+    if standing_interrupted(err) {
+        anyhow::bail!("interrupted");
+    }
+    failures.push(format!("room #{room}: {err:#}"));
+    Ok(())
 }
 
 async fn serve_link(stream: tokio::net::UnixStream, out: UnboundedSender<Msg>) {
@@ -527,6 +661,55 @@ struct HeadlessContext {
     cards: Vec<Card>,
     posted_card: bool,
     kernel: Option<Kernel>,
+    /// Durable-memory directory (`USER.md`, `memory/`). Tests pass a temp dir.
+    data_dir: PathBuf,
+    /// User skill config dir (`~/.config/kiln`). Project skills use `cwd`'s git root.
+    user_kiln: PathBuf,
+}
+
+fn kiln_dirs() -> (PathBuf, PathBuf) {
+    (crate::store::data_dir(), crate::memory::user_kiln_dir())
+}
+
+fn evolve_write_allowed(auto: bool, standing: Option<&Standing>) -> bool {
+    auto || standing.is_some_and(|st| st.autopilot)
+}
+
+fn evolve_scope(cwd: &Path, raw: Option<&str>) -> Result<crate::memory::Scope, String> {
+    let scope = raw.unwrap_or("project").trim();
+    let scope = if scope.is_empty() { "project" } else { scope };
+    match scope {
+        "user" => Ok(crate::memory::Scope::User),
+        "project" => {
+            let root = crate::git::root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+            Ok(crate::memory::Scope::Project {
+                id: crate::todo::project_of(cwd),
+                root,
+            })
+        }
+        other => Err(format!("unknown scope {other:?}: expected \"user\" or \"project\"")),
+    }
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn format_memory_entries(entries: &[crate::memory::MemoryEntry]) -> String {
+    if entries.is_empty() {
+        return "no memory entries".into();
+    }
+    entries
+        .iter()
+        .map(|e| {
+            if e.text.is_empty() {
+                format!("## {}", e.key)
+            } else {
+                format!("## {}\n{}", e.key, e.text.trim_end())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 impl HeadlessContext {
@@ -536,6 +719,12 @@ impl HeadlessContext {
         if let Some(o) = args.as_object_mut() {
             o.remove("op");
             o.remove("room");
+        }
+
+        if crate::todo::EVOLVE_TOOLS.contains(&op.as_str()) {
+            let res = self.dispatch_evolve(&op, &args);
+            let _ = reply.send(res);
+            return;
         }
 
         if crate::tools::NAMES.contains(&op.as_str()) || crate::integrations::NAMES.contains(&op.as_str()) {
@@ -623,6 +812,162 @@ impl HeadlessContext {
         }
     }
 
+    fn dispatch_evolve(&self, op: &str, args: &Value) -> Value {
+        let action = args["action"].as_str().unwrap_or("").trim();
+        if action.is_empty() {
+            return json!({"error": format!("{op} requires action")});
+        }
+        let write = matches!(
+            (op, action),
+            ("memory_manage", "upsert" | "remove") | ("skill_manage", "create" | "patch" | "delete")
+        );
+        let read = matches!(
+            (op, action),
+            ("memory_manage", "read" | "list") | ("skill_manage", "list" | "read")
+        );
+        if !read && !write {
+            return json!({"error": format!("unknown {op} action {action:?}")});
+        }
+        if write && !evolve_write_allowed(self.auto, self.standing.as_ref()) {
+            let reason = format!("{op} {action} denied in headless mode without --auto or standing autopilot");
+            eprintln!("[mcp] denied {op} {action}: {reason}");
+            return json!({"error": reason});
+        }
+        eprintln!("[mcp] {op} {action}");
+        match self.run_evolve_action(op, action, args) {
+            Ok(text) => json!({"text": text}),
+            Err(e) => json!({"error": e}),
+        }
+    }
+
+    fn run_evolve_action(&self, op: &str, action: &str, args: &Value) -> Result<String, String> {
+        let scope = evolve_scope(&self.cwd, args["scope"].as_str())?;
+        match (op, action) {
+            ("memory_manage", "read") => self.memory_read(&scope, args),
+            ("memory_manage", "list") => self.memory_list(&scope),
+            ("memory_manage", "upsert") => self.memory_upsert(&scope, args),
+            ("memory_manage", "remove") => self.memory_remove(&scope, args),
+            ("skill_manage", "list") => self.skill_list(&scope),
+            ("skill_manage", "read") => self.skill_read(&scope, args),
+            ("skill_manage", "create") => self.skill_create(&scope, args),
+            ("skill_manage", "patch") => self.skill_patch(&scope, args),
+            ("skill_manage", "delete") => self.skill_delete(&scope, args),
+            _ => Err(format!("unknown {op} action {action:?}")),
+        }
+    }
+
+    fn memory_read(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let entries = crate::memory::read_memory_at(&self.data_dir, scope).map_err(|e| format!("{e:#}"))?;
+        if let Some(key) = arg_str(args, "key") {
+            return match entries.iter().find(|e| e.key == key) {
+                Some(e) if e.text.is_empty() => Ok(format!("## {key}")),
+                Some(e) => Ok(format!("## {key}\n{}", e.text.trim_end())),
+                None => Ok(format!("no memory entry {key}")),
+            };
+        }
+        Ok(format_memory_entries(&entries))
+    }
+
+    fn memory_list(&self, scope: &crate::memory::Scope) -> Result<String, String> {
+        let keys = crate::memory::list_memory_at(&self.data_dir, scope).map_err(|e| format!("{e:#}"))?;
+        if keys.is_empty() {
+            Ok("no memory entries".into())
+        } else {
+            Ok(keys.join("\n"))
+        }
+    }
+
+    fn memory_upsert(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let key = arg_str(args, "key").ok_or_else(|| "upsert requires key".to_string())?;
+        let Some(entry) = args.get("entry").and_then(|v| v.as_str()) else {
+            return Err("upsert requires entry".into());
+        };
+        crate::memory::upsert_memory_at(&self.data_dir, scope, key, entry).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("remembered {key}"))
+    }
+
+    fn memory_remove(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let key = arg_str(args, "key").ok_or_else(|| "remove requires key".to_string())?;
+        let removed = crate::memory::remove_memory_at(&self.data_dir, scope, key).map_err(|e| format!("{e:#}"))?;
+        if removed {
+            Ok(format!("removed {key}"))
+        } else {
+            Ok(format!("no memory entry {key}"))
+        }
+    }
+
+    fn skill_list(&self, scope: &crate::memory::Scope) -> Result<String, String> {
+        let skills = crate::memory::list_skills_at(&self.user_kiln, scope).map_err(|e| format!("{e:#}"))?;
+        if skills.is_empty() {
+            Ok("no skills".into())
+        } else {
+            Ok(crate::memory::format_skills_index(&skills))
+        }
+    }
+
+    fn skill_read(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let name = arg_str(args, "name").ok_or_else(|| "read requires name".to_string())?;
+        let skill = crate::memory::read_skill_at(&self.user_kiln, scope, name).map_err(|e| format!("{e:#}"))?;
+        let mut text = format!("# {}\n", skill.name);
+        if !skill.description.is_empty() {
+            text.push('\n');
+            text.push_str(&skill.description);
+            text.push('\n');
+        }
+        if !skill.body.is_empty() {
+            text.push('\n');
+            text.push_str(skill.body.trim_end());
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    fn skill_create(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let name = arg_str(args, "name").ok_or_else(|| "create requires name".to_string())?;
+        let draft = crate::memory::SkillDraft {
+            name: name.to_string(),
+            description: args["description"].as_str().unwrap_or("").to_string(),
+            tags: Vec::new(),
+            body: args["content"].as_str().unwrap_or("").to_string(),
+        };
+        let skill = crate::memory::create_skill_at(&self.user_kiln, scope, name, &draft).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("created skill {} at {}", skill.slug, skill.path.display()))
+    }
+
+    fn skill_patch(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let name = arg_str(args, "name").ok_or_else(|| "patch requires name".to_string())?;
+        let body = match (args["old"].as_str(), args["new"].as_str()) {
+            (Some(old), Some(new)) => crate::memory::BodyPatch::ReplaceExact {
+                from: old.to_string(),
+                to: new.to_string(),
+            },
+            _ => {
+                let Some(content) = args["content"].as_str() else {
+                    return Err("patch requires old and new, or content".into());
+                };
+                crate::memory::BodyPatch::Overwrite(content.to_string())
+            }
+        };
+        let patch = crate::memory::SkillPatch {
+            name: None,
+            description: args["description"].as_str().map(str::to_string),
+            tags: None,
+            body,
+        };
+        let skill = crate::memory::patch_skill_at(&self.user_kiln, scope, name, &patch).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("patched skill {} (version {})", skill.slug, skill.version))
+    }
+
+    fn skill_delete(&self, scope: &crate::memory::Scope, args: &Value) -> Result<String, String> {
+        let name = arg_str(args, "name").ok_or_else(|| "delete requires name".to_string())?;
+        let removed = crate::memory::delete_skill_at(&self.user_kiln, scope, name).map_err(|e| format!("{e:#}"))?;
+        if removed {
+            Ok(format!("deleted skill {name}"))
+        } else {
+            Ok(format!("no skill {name}"))
+        }
+    }
+
     fn handle_card(&mut self, args: &Value) -> Value {
         let q = args["question"].as_str().unwrap_or("").trim().to_string();
         if q.is_empty() {
@@ -685,6 +1030,7 @@ fn build_spec(
     room_id: ThreadId,
     meta: Option<&ThreadMeta>,
     handoff: Option<String>,
+    store: Option<&Store>,
 ) -> Spec {
     let python = meta.is_some_and(|m| m.python);
     let orchestrate = meta.is_some_and(|m| m.orchestrate);
@@ -723,6 +1069,9 @@ fn build_spec(
         }
     }
 
+    let project_id = crate::todo::project_of(&cwd);
+    let harness = provider::build_harness_spec(store, &kind, &project_id, &cwd);
+
     Spec {
         kind,
         cwd,
@@ -736,6 +1085,7 @@ fn build_spec(
             .and_then(|m| m.session.as_deref())
             .is_some_and(|s| s.starts_with("fork:")),
         instructions: (!instructions.is_empty()).then_some(instructions),
+        harness,
         link,
         full: auto,
         orchestrate,
@@ -755,12 +1105,16 @@ struct TurnResult {
     blocks: Vec<Block>,
 }
 
-async fn run_turn(
+async fn run_turn<F>(
     cmd_tx: &UnboundedSender<Cmd>,
     msg_rx: &mut UnboundedReceiver<Msg>,
     ctx: &mut HeadlessContext,
     prompt: String,
-) -> anyhow::Result<TurnResult> {
+    ctrl_c: &mut std::pin::Pin<&mut F>,
+) -> anyhow::Result<TurnResult>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
     cmd_tx
         .send(Cmd::Prompt {
             text: prompt,
@@ -901,7 +1255,9 @@ async fn run_turn(
                     _ => {}
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            // One listener for the whole turn: a fresh `ctrl_c()` each iteration
+            // drops the previous waiter and can miss SIGINT in the gap.
+            _ = ctrl_c.as_mut() => {
                 let _ = cmd_tx.send(Cmd::Interrupt);
                 anyhow::bail!("interrupted");
             }
@@ -912,6 +1268,185 @@ async fn run_turn(
         println!();
     }
     Ok(res)
+}
+
+/// Fold an ADOPT [`crate::harness::Outcome`] into `bundle`.
+/// A KEEP outcome leaves `bundle` unchanged and returns false.
+fn apply_harness_outcome(
+    bundle: &mut crate::store::HarnessBundle,
+    outcome: &crate::harness::Outcome,
+    task: &str,
+    new_revision: i64,
+    at: i64,
+) -> bool {
+    if !outcome.adopted {
+        return false;
+    }
+    bundle.instructions.clone_from(&outcome.components.instructions);
+    bundle.tool_guidance.clone_from(&outcome.components.tool_guidance);
+    bundle.guardrails.clone_from(&outcome.components.guardrails);
+    bundle.subagent_policy.clone_from(&outcome.components.subagent_policy);
+    bundle.meta_prompt.clone_from(&outcome.components.meta_prompt);
+    bundle.lessons.push(crate::store::LessonEntry {
+        revision: new_revision,
+        task: task.to_string(),
+        verdict: "ADOPT".into(),
+        lesson: outcome.lesson.clone(),
+        score: None,
+        at,
+    });
+    true
+}
+
+fn bundle_recipe(bundle: &crate::store::HarnessBundle) -> String {
+    crate::harness::Components {
+        instructions: bundle.instructions.clone(),
+        tool_guidance: bundle.tool_guidance.clone(),
+        guardrails: bundle.guardrails.clone(),
+        subagent_policy: bundle.subagent_policy.clone(),
+        meta_prompt: bundle.meta_prompt.clone(),
+    }
+    .to_json()
+}
+
+fn report_evolve(event: &crate::harness::Update) {
+    use crate::harness::{Update, STAGES};
+    let stage_name = |stage: usize| STAGES.get(stage).copied().unwrap_or("stage");
+    match event {
+        Update::Source(label) => eprintln!("[evolve] {label}"),
+        Update::Started(stage) => eprintln!("[evolve] {}", stage_name(*stage)),
+        Update::Evidence { stage, answer, cost } => {
+            let line = provider::one_line(answer, 160);
+            if line.is_empty() {
+                eprintln!("[evolve] {} · ${cost:.4}", stage_name(*stage));
+            } else {
+                eprintln!("[evolve] {} · ${cost:.4} · {line}", stage_name(*stage));
+            }
+        }
+        Update::Finished(_) => {}
+    }
+}
+
+async fn run_evolve(
+    kind: Kind,
+    cwd: PathBuf,
+    model: Option<String>,
+    task: String,
+    k: usize,
+    harness_mode: crate::harness::Mode,
+    check: Option<String>,
+    store: Store,
+) -> anyhow::Result<()> {
+    let project_id = crate::todo::project_of(&cwd);
+    let project_key = format!("{}:{project_id}", kind.name());
+    let column_lesson = store
+        .recipe(&project_key)?
+        .map(|(_, lesson, _)| lesson)
+        .unwrap_or_default();
+    let (mut bundle, revision) = match store.load_harness(&project_key)? {
+        Some((bundle, revision)) => (bundle, revision),
+        None => {
+            let mut bundle = crate::store::HarnessBundle::default();
+            bundle.instructions = "Complete the supplied task accurately.".into();
+            (bundle, 0)
+        }
+    };
+    let prior_lesson = bundle
+        .lessons
+        .last()
+        .map(|l| l.lesson.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(column_lesson);
+    let mode_label = match harness_mode {
+        crate::harness::Mode::Sequential => "sequential",
+        crate::harness::Mode::Parallel => "parallel",
+    };
+    eprintln!(
+        "[evolve] {project_key} · revision {revision} · {mode_label} · k={k}{}",
+        check.as_deref().map(|c| format!(" · check `{c}`")).unwrap_or_default()
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = crate::harness::Run {
+        id: 1,
+        serial: 1,
+        dir: cwd,
+        kind,
+        lesson: prior_lesson,
+        model,
+        effort: None,
+        objective: task.clone(),
+        recipe: bundle_recipe(&bundle),
+        out: tx,
+    };
+    let cfg = crate::harness::Config {
+        mode: harness_mode,
+        k,
+        verify_cmd: check,
+        ..crate::harness::Config::default()
+    };
+    let worker = tokio::spawn(async move {
+        run.execute_with(cfg).await;
+    });
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut finished: Option<Result<Option<(String, String)>, String>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = ctrl_c.as_mut() => {
+                worker.abort();
+                anyhow::bail!("interrupted");
+            }
+            msg = rx.recv() => {
+                let Some(msg) = msg else { break };
+                if let Msg::Experiment(_, _, event) = msg {
+                    if let crate::harness::Update::Finished(res) = event {
+                        finished = Some(res);
+                    } else {
+                        report_evolve(&event);
+                    }
+                }
+            }
+        }
+    }
+    let joined = worker.await;
+
+    match finished {
+        Some(Ok(Some((recipe_json, lesson)))) => {
+            let outcome = crate::harness::Outcome {
+                adopted: true,
+                components: crate::harness::Components::from_legacy_or_json(&recipe_json),
+                lesson: lesson.clone(),
+                reflection: String::new(),
+                verify_passed: None,
+                verify_output: None,
+                total_cost: 0.0,
+            };
+            let new_rev = revision.saturating_add(1);
+            if !apply_harness_outcome(&mut bundle, &outcome, &task, new_rev, crate::todo::now()) {
+                anyhow::bail!("expected an ADOPT outcome");
+            }
+            match store.adopt_harness(&project_key, revision, &bundle, &lesson, "headless")? {
+                Some(saved) => {
+                    println!("harness revision {saved}");
+                    eprintln!("[evolve] adopted revision {saved}");
+                    Ok(())
+                }
+                None => anyhow::bail!("harness revision changed while evolving; kept the newer version"),
+            }
+        }
+        Some(Ok(None)) => {
+            eprintln!("[evolve] kept baseline harness");
+            Ok(())
+        }
+        Some(Err(e)) => anyhow::bail!("harness evolution failed: {e}"),
+        None => match joined {
+            Err(e) => anyhow::bail!("harness evolution ended without a result: {e}"),
+            Ok(()) => anyhow::bail!("harness evolution ended without a result"),
+        },
+    }
 }
 
 async fn run_prompt(
@@ -940,7 +1475,9 @@ async fn run_prompt(
         room_id,
         None,
         None,
+        store.as_ref(),
     );
+    let (data_dir, user_kiln) = kiln_dirs();
     let mut ctx = HeadlessContext {
         room_id,
         cwd,
@@ -950,9 +1487,13 @@ async fn run_prompt(
         cards,
         posted_card: false,
         kernel: None,
+        data_dir,
+        user_kiln,
     };
     let cmd_tx = provider::spawn(room_id, spec, msg_tx);
-    let turn = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt).await?;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let turn = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt, &mut ctrl_c).await?;
     drop(cmd_tx);
 
     if let Some(why) = turn.exited {
@@ -995,7 +1536,9 @@ async fn run_goal(
         room_id,
         None,
         None,
+        store.as_ref(),
     );
+    let (data_dir, user_kiln) = kiln_dirs();
     let mut ctx = HeadlessContext {
         room_id,
         cwd: cwd.clone(),
@@ -1005,6 +1548,8 @@ async fn run_goal(
         cards,
         posted_card: false,
         kernel: None,
+        data_dir,
+        user_kiln,
     };
     let cmd_tx = provider::spawn(room_id, spec, msg_tx);
 
@@ -1017,14 +1562,21 @@ async fn run_goal(
         paused: false,
     };
     let mut prompt = drive::goal_prompt(&text, check.as_deref());
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     let outcome = loop {
+        tokio::select! {
+            biased;
+            _ = ctrl_c.as_mut() => anyhow::bail!("interrupted"),
+            _ = std::future::ready(()) => {}
+        }
         let turn_num = match &goal {
             Drive::Goal { turns, .. } => *turns,
             _ => 0,
         };
         eprintln!("[goal {turn_num}/{budget}] starting turn");
-        let turn = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt).await?;
+        let turn = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt, &mut ctrl_c).await?;
         if let Some(why) = turn.exited {
             drop(cmd_tx);
             anyhow::bail!("provider exited during goal turn {turn_num}: {why}");
@@ -1115,8 +1667,17 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
 
     let mut failures: Vec<String> = Vec::new();
     let mut ran = 0usize;
+    // One SIGINT listener for every due room. Recreating it per turn drops
+    // signals that arrive between rooms, and an interrupt must not start the next one.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     for mut meta in due_rooms.drain(..) {
+        tokio::select! {
+            biased;
+            _ = ctrl_c.as_mut() => anyhow::bail!("interrupted"),
+            _ = std::future::ready(()) => {}
+        }
         let mut blocks = store.blocks(meta.id).unwrap_or_default();
         let cards = store.cards().unwrap_or_default();
         let waiting = cards
@@ -1186,7 +1747,9 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
             meta.id,
             Some(&meta),
             handoff,
+            Some(&store),
         );
+        let (data_dir, user_kiln) = kiln_dirs();
         let mut ctx = HeadlessContext {
             room_id: meta.id,
             cwd,
@@ -1196,6 +1759,8 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
             cards,
             posted_card: false,
             kernel: None,
+            data_dir,
+            user_kiln,
         };
 
         eprintln!(
@@ -1206,7 +1771,7 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
             meta.standing.as_ref().map_or(0, |s| s.budget),
         );
         let cmd_tx = provider::spawn(meta.id, spec, msg_tx);
-        let turn_res = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt).await;
+        let turn_res = run_turn(&cmd_tx, &mut msg_rx, &mut ctx, prompt, &mut ctrl_c).await;
         drop(cmd_tx);
         drop(_sock_guard);
 
@@ -1261,11 +1826,14 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
                 }
             }
             Err(e) => {
+                let interrupted = standing_interrupted(&e);
                 if let Some(st) = &mut meta.standing {
-                    st.note = "failed".into();
+                    st.note = if interrupted { "interrupted".into() } else { "failed".into() };
                 }
                 store.save(&meta, &blocks, Some(run_from.min(blocks.len())))?;
-                failures.push(format!("room #{}: {e:#}", meta.id));
+                // Interrupt stops the whole standing run. Other errors are recorded
+                // and the next due room still runs.
+                push_standing_failure(&mut failures, meta.id, &e)?;
             }
         }
     }
@@ -1541,6 +2109,8 @@ mod tests {
             cards: Vec::new(),
             posted_card: false,
             kernel: None,
+            data_dir: dir.path().to_path_buf(),
+            user_kiln: dir.path().to_path_buf(),
         };
 
         // Read-only tool succeeds without --auto.
@@ -1577,5 +2147,326 @@ mod tests {
         let saved = ctx.store.as_ref().unwrap().cards().unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].question, "Rollback?");
+    }
+
+    #[test]
+    fn standing_interrupt_stops_before_later_rooms() {
+        let rooms = [
+            (1u64, None),
+            (2, Some("interrupted")),
+            (3, Some("provider exploded")),
+        ];
+        let mut seen = Vec::new();
+        let mut failures = Vec::new();
+        let stopped = (|| {
+            for (id, err) in rooms {
+                seen.push(id);
+                if let Some(msg) = err {
+                    push_standing_failure(&mut failures, id, &anyhow::anyhow!(msg))?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })();
+        assert!(stopped.unwrap_err().to_string() == "interrupted");
+        assert_eq!(seen, vec![1, 2], "interrupt must not start the next due room");
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let mut seen = Vec::new();
+        let mut failures = Vec::new();
+        let done = (|| {
+            for (id, err) in [(1u64, Some("provider exploded")), (2, None)] {
+                seen.push(id);
+                if let Some(msg) = err {
+                    push_standing_failure(&mut failures, id, &anyhow::anyhow!(msg))?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })();
+        assert!(done.is_ok());
+        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(failures, vec!["room #1: provider exploded".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_socket_lives_in_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (path, guard) = bind_socket(tx).expect("bind socket");
+        let dir = path.parent().expect("socket dir");
+        assert_ne!(dir, std::env::temp_dir().as_path());
+        let dir_mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let sock_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("kiln.sock"));
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cli_parses_evolve_flags() {
+        assert!(HELP.contains("--evolve"));
+        assert!(HELP.contains("--k"));
+        assert!(HELP.contains("sequential"));
+        assert!(HELP.contains("parallel"));
+        assert!(HELP.contains("--check"));
+
+        let o = parse_args(&sv(&[
+            "--evolve",
+            "--k",
+            "2",
+            "--mode",
+            "parallel",
+            "--check",
+            "cargo test",
+            "tighten",
+            "the",
+            "harness",
+        ]))
+        .unwrap();
+        assert_eq!(
+            o.mode,
+            Mode::Evolve {
+                task: "tighten the harness".into(),
+                k: 2,
+                harness_mode: crate::harness::Mode::Parallel,
+                check: Some("cargo test".into()),
+            }
+        );
+
+        let o = parse_args(&sv(&["--evolve", "--mode=sequential", "--k=1", "do the thing"])).unwrap();
+        assert_eq!(
+            o.mode,
+            Mode::Evolve {
+                task: "do the thing".into(),
+                k: 1,
+                harness_mode: crate::harness::Mode::Sequential,
+                check: None,
+            }
+        );
+
+        let o = parse_args(&sv(&["--agent", "codex", "--evolve", "ship it"])).unwrap();
+        assert_eq!(o.agent.as_deref(), Some("codex"));
+        assert!(matches!(
+            o.mode,
+            Mode::Evolve {
+                k: 1,
+                harness_mode: crate::harness::Mode::Sequential,
+                check: None,
+                ..
+            }
+        ));
+
+        assert!(parse_args(&sv(&["--evolve"])).is_err());
+        assert!(parse_args(&sv(&["--k", "2", "task"])).is_err());
+        assert!(parse_args(&sv(&["--mode", "parallel", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--k", "0", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--k", "nope", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--mode", "sideways", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--goal", "x", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--standing", "all", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--ephemeral", "task"])).is_err());
+        assert!(parse_args(&sv(&["--evolve", "--budget", "2", "task"])).is_err());
+        assert!(parse_args(&sv(&["--check", "cargo test", "--evolve"])).is_err());
+    }
+
+    async fn ask(ctx: &mut HeadlessContext, req: Value) -> Value {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctx.handle_delegate(req, tx);
+        rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn evolve_tools_allow_reads_and_gate_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+
+        let mut ctx = HeadlessContext {
+            room_id: 3,
+            cwd: cwd.clone(),
+            auto: false,
+            standing: None,
+            store: None,
+            cards: Vec::new(),
+            posted_card: false,
+            kernel: None,
+            data_dir: data,
+            user_kiln: config,
+        };
+
+        let listed = ask(&mut ctx, json!({"op": "memory_manage", "action": "list", "scope": "project"})).await;
+        assert_eq!(listed["text"].as_str(), Some("no memory entries"), "{listed}");
+        let read = ask(&mut ctx, json!({"op": "memory_manage", "action": "read"})).await;
+        assert!(read["text"].as_str().unwrap_or("").contains("no memory"), "{read}");
+        let skills = ask(&mut ctx, json!({"op": "skill_manage", "action": "list"})).await;
+        assert_eq!(skills["text"].as_str(), Some("no skills"), "{skills}");
+        let missing = ask(&mut ctx, json!({"op": "skill_manage", "action": "read", "name": "review"})).await;
+        let err = missing["error"].as_str().unwrap_or("");
+        assert!(!err.contains("--auto"), "{missing}");
+        assert!(err.contains("not found"), "{missing}");
+
+        for req in [
+            json!({"op": "memory_manage", "action": "upsert", "key": "style", "entry": "be brief"}),
+            json!({"op": "memory_manage", "action": "remove", "key": "style"}),
+            json!({"op": "skill_manage", "action": "create", "name": "review", "description": "Check diffs", "content": "Look at the diff."}),
+            json!({"op": "skill_manage", "action": "patch", "name": "review", "old": "Look at the diff.", "new": "Read the diff."}),
+            json!({"op": "skill_manage", "action": "delete", "name": "review"}),
+        ] {
+            let resp = ask(&mut ctx, req).await;
+            assert!(resp["error"].as_str().unwrap_or("").contains("--auto"), "{resp}");
+        }
+
+        let mut st = Standing::new("watch".into(), 1800, 0);
+        st.autopilot = true;
+        ctx.standing = Some(st);
+        let remembered = ask(
+            &mut ctx,
+            json!({"op": "memory_manage", "action": "upsert", "scope": "project", "key": "pilot", "entry": "on"}),
+        )
+        .await;
+        assert_eq!(remembered["text"].as_str(), Some("remembered pilot"), "{remembered}");
+        ctx.standing = None;
+        ctx.auto = false;
+        let denied = ask(
+            &mut ctx,
+            json!({"op": "memory_manage", "action": "upsert", "key": "nope", "entry": "x"}),
+        )
+        .await;
+        assert!(denied["error"].as_str().unwrap_or("").contains("--auto"), "{denied}");
+
+        ctx.auto = true;
+        let up = ask(
+            &mut ctx,
+            json!({"op": "memory_manage", "action": "upsert", "scope": "project", "key": "style", "entry": "be brief"}),
+        )
+        .await;
+        assert_eq!(up["text"].as_str(), Some("remembered style"), "{up}");
+        let got = ask(&mut ctx, json!({"op": "memory_manage", "action": "read", "key": "style"})).await;
+        assert!(got["text"].as_str().unwrap_or("").contains("be brief"), "{got}");
+        let keys = ask(&mut ctx, json!({"op": "memory_manage", "action": "list", "scope": "project"})).await;
+        assert!(keys["text"].as_str().unwrap_or("").contains("style"), "{keys}");
+        let user = ask(
+            &mut ctx,
+            json!({"op": "memory_manage", "action": "upsert", "scope": "user", "key": "tone", "entry": "calm"}),
+        )
+        .await;
+        assert_eq!(user["text"].as_str(), Some("remembered tone"), "{user}");
+        let tone = ask(&mut ctx, json!({"op": "memory_manage", "action": "read", "scope": "user", "key": "tone"})).await;
+        assert!(tone["text"].as_str().unwrap_or("").contains("calm"), "{tone}");
+        let gone = ask(&mut ctx, json!({"op": "memory_manage", "action": "remove", "key": "style"})).await;
+        assert_eq!(gone["text"].as_str(), Some("removed style"), "{gone}");
+
+        let created = ask(
+            &mut ctx,
+            json!({"op": "skill_manage", "action": "create", "scope": "project", "name": "review", "description": "Check diffs", "content": "Look at the diff."}),
+        )
+        .await;
+        assert!(created["text"].as_str().unwrap_or("").contains("created skill review"), "{created}");
+        let body = ask(&mut ctx, json!({"op": "skill_manage", "action": "read", "name": "review"})).await;
+        assert!(body["text"].as_str().unwrap_or("").contains("Look at the diff."), "{body}");
+        let patched = ask(
+            &mut ctx,
+            json!({"op": "skill_manage", "action": "patch", "name": "review", "old": "Look at the diff.", "new": "Read the diff."}),
+        )
+        .await;
+        assert!(patched.get("error").is_none(), "{patched}");
+        let body = ask(&mut ctx, json!({"op": "skill_manage", "action": "read", "name": "review"})).await;
+        assert!(body["text"].as_str().unwrap_or("").contains("Read the diff."), "{body}");
+        let index = ask(&mut ctx, json!({"op": "skill_manage", "action": "list", "scope": "project"})).await;
+        assert!(index["text"].as_str().unwrap_or("").contains("review"), "{index}");
+        let deleted = ask(&mut ctx, json!({"op": "skill_manage", "action": "delete", "name": "review"})).await;
+        assert_eq!(deleted["text"].as_str(), Some("deleted skill review"), "{deleted}");
+    }
+
+    #[test]
+    fn apply_outcome_merges_bundle_and_adopts() {
+        let mut bundle = crate::store::HarnessBundle {
+            instructions: "old".into(),
+            tool_guidance: "old tools".into(),
+            guardrails: "old guards".into(),
+            subagent_policy: "old subs".into(),
+            skills_index: "keep me".into(),
+            meta_prompt: "old meta".into(),
+            lessons: vec![crate::store::LessonEntry {
+                revision: 1,
+                task: "prior".into(),
+                verdict: "ADOPT".into(),
+                lesson: "earlier".into(),
+                score: None,
+                at: 1,
+            }],
+        };
+        let keep = crate::harness::Outcome {
+            adopted: false,
+            components: crate::harness::Components {
+                instructions: "nope".into(),
+                ..crate::harness::Components::default()
+            },
+            lesson: "keep it".into(),
+            reflection: String::new(),
+            verify_passed: None,
+            verify_output: None,
+            total_cost: 0.0,
+        };
+        let snapshot = bundle.clone();
+        assert!(!apply_harness_outcome(&mut bundle, &keep, "task", 2, 10));
+        assert_eq!(bundle, snapshot);
+
+        let adopt = crate::harness::Outcome {
+            adopted: true,
+            components: crate::harness::Components {
+                instructions: "new instr".into(),
+                tool_guidance: "use rg".into(),
+                guardrails: "no force".into(),
+                subagent_policy: "one worker".into(),
+                meta_prompt: "cite evidence".into(),
+            },
+            lesson: "tests must pass".into(),
+            reflection: "ADOPT".into(),
+            verify_passed: Some(true),
+            verify_output: Some("ok".into()),
+            total_cost: 0.2,
+        };
+        assert!(apply_harness_outcome(&mut bundle, &adopt, "fix the parser", 1, 99));
+        assert_eq!(bundle.instructions, "new instr");
+        assert_eq!(bundle.tool_guidance, "use rg");
+        assert_eq!(bundle.guardrails, "no force");
+        assert_eq!(bundle.subagent_policy, "one worker");
+        assert_eq!(bundle.meta_prompt, "cite evidence");
+        assert_eq!(bundle.skills_index, "keep me");
+        assert_eq!(bundle.lessons.len(), 2);
+        assert_eq!(bundle.lessons[0].lesson, "earlier");
+        assert_eq!(bundle.lessons[1].revision, 1);
+        assert_eq!(bundle.lessons[1].task, "fix the parser");
+        assert_eq!(bundle.lessons[1].verdict, "ADOPT");
+        assert_eq!(bundle.lessons[1].lesson, "tests must pass");
+        assert_eq!(bundle.lessons[1].at, 99);
+        assert_eq!(bundle.lessons[1].score, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("harness.db")).unwrap();
+        let key = "claude:/tmp/proj";
+        assert_eq!(
+            store.adopt_harness(key, 0, &bundle, "tests must pass", "headless").unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            store.adopt_harness(key, 0, &bundle, "stale", "headless").unwrap(),
+            None
+        );
+        let (loaded, rev) = store.load_harness(key).unwrap().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(loaded, bundle);
+        let history = store.harness_history(key, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, 1);
+        assert_eq!(history[0].3, "headless");
+        assert_eq!(history[0].2, "tests must pass");
     }
 }
