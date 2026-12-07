@@ -222,6 +222,7 @@ pub struct Spec {
     pub python: bool,
     /// Use the CLI's built-in tools and system prompt instead of kiln's own.
     pub native: bool,
+    pub discover: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.

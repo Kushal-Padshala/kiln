@@ -36,6 +36,7 @@ pub enum Hit {
     DocExternal,
     ConnectPage(usize),
     Connect(usize),
+    ConnectCard(usize),
     ConnectBack,
     ConnectRefresh,
     ConnectLogin,
@@ -3658,6 +3659,7 @@ impl App {
                 if !models.is_empty() {
                     self.catalog.insert(agent, models);
                     write_json("models.json", &self.catalog);
+                    self.fix_effort();
                 }
             }
             Msg::Agent(id, ev) => self.on_agent(id, ev),
@@ -4108,6 +4110,7 @@ impl App {
                 if self.catalog.get(&name) != Some(&m) {
                     self.catalog.insert(name, m);
                     write_json("models.json", &self.catalog);
+                    self.fix_effort();
                 }
             }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
@@ -4391,6 +4394,7 @@ impl App {
             orchestrate,
             python: py,
             native: t.meta.native,
+            discover: false,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
@@ -6941,7 +6945,7 @@ impl App {
                 }
                 // Typing on the list starts the highlighted agent with that letter.
                 KeyCode::Char(_) if !ctrl && !alt && self.connection.is_none() => {
-                    self.click(Hit::Connect(self.connection_cursor), 0, 0);
+                    self.click(Hit::ConnectCard(self.connection_cursor), 0, 0);
                     if !self.welcome { self.plain_key(k); }
                 }
                 KeyCode::Enter => {
@@ -7160,6 +7164,12 @@ impl App {
     fn discover_models(&mut self) {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         for agent in self.ready_agents() {
+            if matches!(
+                self.connection_status(&agent),
+                crate::connect::Status::Missing | crate::connect::Status::SignedOut
+            ) {
+                continue;
+            }
             if !self.discovering.insert(agent.clone()) { continue; }
             let Some(kind) = self.parse_kind(&agent) else { continue };
             let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or(self.cwd.clone());
@@ -7168,7 +7178,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, discover: true };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -7198,6 +7208,19 @@ impl App {
         self.menu = Some(m);
         if kind == MenuKind::Search {
             self.ensure_search_fresh("");
+        }
+        self.fix_effort();
+    }
+
+    fn open_model_menu_for(&mut self, agent: &str) {
+        self.open_menu(MenuKind::Model);
+        let tab = self.ready_agents().iter().position(|a| a == agent).map(|pos| pos + 1);
+        let effort = self.focused().and_then(|t| t.meta.effort.clone());
+        if let (Some(m), Some(tab)) = (self.menu.as_mut(), tab) {
+            m.tab = tab;
+            m.sel = 0;
+            m.top = 0;
+            m.effort = effort;
         }
         self.fix_effort();
     }
@@ -8015,7 +8038,7 @@ impl App {
             let e = effort.clone().unwrap();
             t.meta.effort = effort;
             match (&t.meta.kind, &t.tx) {
-                (Kind::Codex, Some(tx)) => {
+                (Kind::Codex | Kind::Agy | Kind::OpenCode | Kind::Acp { .. }, Some(tx)) => {
                     let _ = tx.send(Cmd::SetEffort(e));
                 }
                 // Claude takes reasoning as a launch flag: restart it on the next
@@ -8025,8 +8048,7 @@ impl App {
                     notes.push(format!("reasoning → {e} (applies from your next message)"));
                 }
                 (Kind::Claude, Some(_)) => notes.push(format!("reasoning → {e} (after this turn, on restart)")),
-                (Kind::Codex | Kind::Claude, None) => notes.push(format!("reasoning → {e}")),
-                _ => notes.push(format!("{} doesn't take a reasoning level", t.meta.kind.name())),
+                (_, None) => notes.push(format!("reasoning → {e}")),
             }
         }
         for n in notes {
@@ -8252,12 +8274,28 @@ impl App {
                     if self.login_cmd(name).is_some() { self.login_request = Some(name.clone()); }
                 }
             }
+            Hit::ConnectCard(i) => {
+                if i < self.installed.len() {
+                    self.connection_cursor = i;
+                    let (name, installed) = self.installed[i].clone();
+                    let status = self.connection_status(&name);
+                    if installed && status.can_reuse() {
+                        self.pending_connection = None;
+                        self.welcome = false;
+                        self.new_open = false;
+                        self.slash(&format!("new {name}"));
+                    } else {
+                        self.click(Hit::Connect(i), col, row);
+                    }
+                }
+            }
             Hit::ConnectStart => {
                 if let Some((name,true)) = self.connection.and_then(|i| self.installed.get(i)).cloned() {
                     if !self.connection_status(&name).can_reuse() { return; }
                     self.pending_connection = None;
                     self.welcome = false; self.new_open = false;
                     self.slash(&format!("new {name}"));
+                    self.open_model_menu_for(&name);
                 }
             }
             Hit::Link(svc) => {
@@ -11470,6 +11508,93 @@ index 111..222 100644
         assert!(!iso_git.join("dirty.txt").exists());
         std::fs::write(iso_git.join("committed.txt"), "mutated\n").unwrap();
         assert_eq!(std::fs::read_to_string(repo.path().join("committed.txt")).unwrap(), "clean\n");
+    }
+
+    #[tokio::test]
+    async fn agy_hydrogen_exposes_and_applies_thinking_levels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("agy".into(), true)];
+        app.discovering.insert("agy".into());
+        app.catalog.insert(
+            "agy".into(),
+            vec![ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+            }],
+        );
+        app.new_thread(Kind::Agy, None, false, false, None);
+        app.open_menu(MenuKind::Model);
+
+        app.menu_click(crate::menu::TAB + 1);
+        let menu = app.menu.as_ref().unwrap();
+        let data = app.menu_data(menu);
+        assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(menu.effort.as_deref(), Some("high"));
+
+        app.use_model("agy", "gemini-4-hydrogen", Some("medium".into()));
+        assert_eq!(app.threads[0].meta.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("medium"));
+        assert!(app.threads[0].blocks.iter().all(|b| !matches!(b, Block::Notice(s) if s.contains("doesn't take a reasoning level"))));
+
+        let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.use_model("agy", "gemini-4-hydrogen", Some("xhigh".into()));
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("xhigh"));
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(ref e)) if e == "xhigh"));
+    }
+
+    #[tokio::test]
+    async fn selecting_agy_under_new_opens_model_picker_on_agy_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("claude".into(), true), ("agy".into(), true)];
+        app.discovering.insert("claude".into());
+        app.discovering.insert("agy".into());
+        app.auth.insert("claude".into(), crate::connect::Status::Subscription);
+        app.auth.insert("agy".into(), crate::connect::Status::External);
+        app.catalog.insert(
+            "claude".into(),
+            vec![ModelInfo {
+                id: "opus".into(),
+                label: "Opus".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into()],
+                default_effort: Some("medium".into()),
+            }],
+        );
+        app.catalog.insert(
+            "agy".into(),
+            vec![ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+            }],
+        );
+
+        app.click(Hit::Connect(1), 0, 0);
+        assert!(!app.welcome);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.kind, Kind::Agy);
+        let menu = app.menu.as_ref().expect("model picker should open");
+        assert_eq!(menu.kind, MenuKind::Model);
+        assert_eq!(menu.tab, 2);
+        let data = app.menu_data(menu);
+        assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(menu.effort.as_deref(), Some("high"));
+
+        app.welcome = true;
+        app.menu = None;
+        app.click(Hit::ConnectCard(0), 0, 0);
+        assert!(!app.welcome);
+        assert!(app.menu.is_none());
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(app.threads[1].meta.kind, Kind::Claude);
     }
 }
 

@@ -250,7 +250,7 @@ impl Executor for ProviderExecutor {
             Kind::Claude => call_claude(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Codex => call_codex(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Agy | Kind::OpenCode | Kind::Acp { .. } => {
-                call_acp(&self.kind, &req, self.model.as_deref()).await
+                call_acp(&self.kind, &req, self.model.as_deref(), self.effort.as_deref()).await
             }
         }
     }
@@ -1476,7 +1476,14 @@ async fn send_acp_prompt(
     .await
 }
 
-async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result<ExecOutput> {
+fn acp_thought_config(options: &[Value]) -> Option<(&str, Option<&str>)> {
+    options
+        .iter()
+        .find(|o| o["category"] == "thought_level" || o["id"] == "thought_level")
+        .map(|o| (o["id"].as_str().unwrap_or("thought_level"), o["currentValue"].as_str()))
+}
+
+async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>, effort: Option<&str>) -> Result<ExecOutput> {
     let (program, mut cmd) = build_acp_command(kind, req)?;
     let mut child = cmd
         .spawn()
@@ -1512,8 +1519,10 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
 
         let mut session_req_id: Option<i64> = None;
         let mut config_req_id: Option<i64> = None;
+        let mut thought_req_id: Option<i64> = None;
         let mut prompt_req_id: Option<i64> = None;
         let mut session_id: Option<String> = None;
+        let mut config_options: Vec<Value> = Vec::new();
         let mut saw_prompt_done = false;
         let mut answer = String::new();
 
@@ -1549,6 +1558,9 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                         .context("ACP session/new missing sessionId")?
                         .to_string();
                     session_id = Some(s.clone());
+                    if let Some(opts) = v["result"]["configOptions"].as_array() {
+                        config_options = opts.clone();
+                    }
                     if let Some(m) = model {
                         let cfg_id = next_id;
                         next_id += 1;
@@ -1563,6 +1575,21 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                             }),
                         )
                         .await?;
+                    } else if let Some((cid, current)) = effort.and_then(|e| acp_thought_config(&config_options).filter(|(_, cur)| *cur != Some(e))) {
+                        let _ = current;
+                        let cfg_id = next_id;
+                        next_id += 1;
+                        thought_req_id = Some(cfg_id);
+                        send_acp_json(
+                            &mut stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": cfg_id,
+                                "method": "session/set_config_option",
+                                "params": { "sessionId": s, "configId": cid, "value": effort.unwrap() }
+                            }),
+                        )
+                        .await?;
                     } else {
                         let pid = next_id;
                         next_id += 1;
@@ -1570,6 +1597,31 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                         send_acp_prompt(&mut stdin, pid, &s, &combined_prompt).await?;
                     }
                 } else if Some(id) == config_req_id {
+                    let s = session_id.as_deref().context("missing ACP sessionId")?.to_string();
+                    if let Some(opts) = v["result"]["configOptions"].as_array() {
+                        config_options = opts.clone();
+                    }
+                    if let Some((cid, _)) = effort.and_then(|e| acp_thought_config(&config_options).filter(|(_, cur)| *cur != Some(e))) {
+                        let cfg_id = next_id;
+                        next_id += 1;
+                        thought_req_id = Some(cfg_id);
+                        send_acp_json(
+                            &mut stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": cfg_id,
+                                "method": "session/set_config_option",
+                                "params": { "sessionId": s, "configId": cid, "value": effort.unwrap() }
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        let pid = next_id;
+                        next_id += 1;
+                        prompt_req_id = Some(pid);
+                        send_acp_prompt(&mut stdin, pid, &s, &combined_prompt).await?;
+                    }
+                } else if Some(id) == thought_req_id {
                     let s = session_id.as_deref().context("missing ACP sessionId")?;
                     let pid = next_id;
                     next_id += 1;
