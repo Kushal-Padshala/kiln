@@ -166,6 +166,16 @@ class Kiln:
         return self._marks
 
 
+QUIT_KEYS = 1 + 4 + len("/quit") + 1  # End, 4× C-u, /quit, Enter
+
+
+def compute(marks, lo=0, hi=float("inf")):
+    """Per-frame render time without the terminal write (draw_us minus push_us)."""
+    d = [(t, v) for t, n, v in marks if n == "draw_us" and lo <= t <= hi]
+    p = [v for t, n, v in marks if n == "push_us" and lo <= t <= hi]
+    return [a[1] - b for a, b in zip(d, p)] if len(p) == len(d) else [v for _, v in d]
+
+
 def after(marks, t0, name):
     return next((t for t, n, _ in marks if n == name and t >= t0), None)
 
@@ -290,19 +300,26 @@ def typing(load_threads=0):
     time.sleep(3)
     cpu = (cpu_s([h.pid]) - c0) / (time.time() - t0) * 100
     m = h.quit()
+    # Only the typed keys count. Setup keys land while new rooms glide in, and
+    # tmux 3.8 holds a pane's output for ~270 ms when send-keys arrives during heavy
+    # output (a plain python writer shows the same), which says nothing about kiln.
+    # The last QUIT_KEYS key marks are quit()'s; the TYPED before them are ours.
+    typed = len(text * 2)
+    keyts = [t for t, n, _ in m if n == "key"][-(typed + QUIT_KEYS):-QUIT_KEYS]
     lat, frames = [], []
-    for t, n, _ in m:
-        if n == "key":
-            f = after(m, t, "frame")
-            if f:
-                lat.append(f - t)
+    for t in keyts:
+        f = after(m, t, "frame")
+        if f:
+            lat.append(f - t)
     draws = [v for t, n, v in m if n == "draw_us"]
     fbytes = [v for t, n, v in m if n == "frame"]
     tag = f"under load ({load_threads} agents streaming 300 tok/s)" if load_threads else "idle"
     print(f"\n## typing {tag}")
     row(f"key → frame p50 {tag}", ms(pct(lat, .5)), f"n={len(lat)}")
     row(f"key → frame p99 {tag}", ms(pct(lat, .99)), "")
-    row(f"draw p50 / p99 {tag}", f"{pct(draws, .5)} / {pct(draws, .99)} µs", "")
+    row(f"draw p50 / p99 {tag}", f"{pct(draws, .5)} / {pct(draws, .99)} µs", "render + terminal write")
+    ren = compute(m)
+    row(f"render p50 / p99 {tag}", f"{pct(ren, .5)} / {pct(ren, .99)} µs", "kiln's own CPU per frame")
     row(f"bytes per frame p50 {tag}", f"{pct(fbytes, .5)} B", "")
     if load_threads:
         row(f"kiln CPU {tag}", f"{cpu:.1f} %", "")
@@ -329,13 +346,13 @@ def streaming():
     dones = all_named(m, "done")
     for (s, _), (e, _), name in zip(sends, dones, ["20k tokens", "50 KB markdown"]):
         deltas = [(t, v) for t, v in all_named(m, "delta") if s <= t <= e]
-        draws = [v for t, n, v in m if n == "draw_us" and s <= t <= e]
+        draws = compute(m, s, e)
         secs = (e - deltas[0][0]) / 1e6
         row(f"{name}: kiln ingest", f"{len(deltas) / secs:,.0f} chunks/s", f"{sum(v for _, v in deltas) / secs / 1024:.0f} KB/s")
-        row(f"{name}: draw p50 / max", f"{pct(draws, .5)} / {max(draws)} µs", f"{len(draws)} frames")
+        row(f"{name}: render p50 / max", f"{pct(draws, .5)} / {max(draws)} µs", f"{len(draws)} frames")
         q = max(1, len(draws) // 5)
         if len(draws) >= 5:
-            row(f"{name}: draw first vs last fifth", f"{st.median(draws[:q]):.0f} → {st.median(draws[-q:]):.0f} µs",
+            row(f"{name}: render first vs last fifth", f"{st.median(draws[:q]):.0f} → {st.median(draws[-q:]):.0f} µs",
                 "flat = linear; growing = re-rendering whole reply")
 
 
@@ -356,9 +373,9 @@ def long_thread():
     c1 = cpu_s([h.pid])
     rss1 = rss_kb([h.pid])
     m = h.quit()
-    draws = [v for t, n, v in m if n == "draw_us"]
+    draws = compute(m)
     row("scroll 100 pages + 5 resizes: CPU", f"{(c1 - c0) * 1000:.0f} ms", "total")
-    row("draw p50 / p99 / max", f"{pct(draws, .5)} / {pct(draws, .99)} / {max(draws)} µs", f"{len(draws)} frames")
+    row("render p50 / p99 / max", f"{pct(draws, .5)} / {pct(draws, .99)} / {max(draws)} µs", f"{len(draws)} frames")
     row("kiln RSS before / after scroll", f"{rss0 / 1024:.1f} / {rss1 / 1024:.1f} MB", "")
 
 
@@ -387,9 +404,12 @@ def at_rest():
     pids = tree(h.pid)
     row(f"kiln RSS with {n} idle agents", f"{rss_kb([h.pid]) / 1024:.1f} MB",
         f"tree {rss_kb(pids) / 1024:.1f} MB ({len(pids) - 1} child procs)")
-    c0, t0 = cpu_s(pids), time.time()
+    # Per pid, so an agent kiln reaps mid-window doesn't subtract its whole lifetime.
+    c0, t0 = {p: cpu_s([p]) for p in pids}, time.time()
     time.sleep(5)
-    row(f"idle CPU with {n} idle agents (tree)", f"{(cpu_s(pids) - c0) / (time.time() - t0) * 100:.2f} %", "")
+    live = [p for p in pids if sh("ps", "-p", p, "-o", "pid=").strip()]
+    used = sum(cpu_s([p]) - c0[p] for p in live)
+    row(f"idle CPU with {n} idle agents (tree)", f"{used / (time.time() - t0) * 100:.2f} %", f"{len(live) - 1} agents still up")
     h.quit()
 
 

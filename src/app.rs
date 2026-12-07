@@ -1322,13 +1322,13 @@ impl App {
         self.welcome && self.motion_ok && (self.entering() || self.last_input.elapsed() < Duration::from_secs(45))
     }
 
-    /// Art that needs frames: the welcome's kiln, or the landscape drifting
-    /// while an agent works (smooth at 60 fps instead of stepping).
+    /// Art that needs frames at 60 fps: the welcome's kiln, the rekindle, a room
+    /// gliding in. The landscape drifting while an agent works does not: it moves
+    /// in steps of a quarter second (scene.rs), which the 8 fps tick already draws.
     pub fn art_moving(&self) -> bool {
         self.ambient()
             || self.rekindling()
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
-            || (self.scenery && self.motion_ok && !self.welcome && self.threads.iter().any(|t| t.busy))
     }
 
     /// Restarting into your rooms: the fire is rekindled while the room comes up.

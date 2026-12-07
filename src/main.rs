@@ -211,7 +211,9 @@ async fn run() -> anyhow::Result<()> {
                 let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate);
                 terminal.draw(|f| ui::draw(f, &mut app))?;
                 let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate);
+                let t1 = Instant::now();
                 let n = terminal.backend_mut().writer_mut().push()?;
+                perf::mark("push_us", t1.elapsed().as_micros() as u64);
                 app.dirty = false;
                 last_draw = Instant::now();
                 if perf::on() {

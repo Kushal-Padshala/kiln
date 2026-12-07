@@ -28,7 +28,7 @@
 - **A side panel that does things.** Live diffs, todos and reminders, usage across every agent, and **docs and papers**: PDFs, epub, docx, pptx, xlsx and Markdown, read right beside the chat.
 - **Agents get kiln's tools.** Todos, reminders, hand-offs and document reading (`doc_read`) arrive over a built-in MCP server. Just ask. No slash commands needed.
 - **Loops, goals, standing jobs.** `/goal all tests pass check: cargo test` keeps going until it's true.
-- **Smooth and alive.** Pixel-art skies, a kiln that lights when you arrive, and a renderer that only redraws when something changes.
+- **Smooth and alive.** Pixel-art skies, a kiln that lights when you arrive, and a renderer that only redraws when something changes. Sub-millisecond keypresses, even with agents streaming.
 
 ## Install
 
@@ -39,6 +39,18 @@ cd your-project && kiln
 ```
 
 Needs Rust and at least one agent CLI (`claude`, `codex`, `agy`, `opencode`, …). kiln detects your existing logins on launch.
+
+## Fast
+
+| | |
+|---|---|
+| cold start → first frame | **3.8 ms** |
+| keypress → frame, idle · 3 agents streaming | **0.19 ms** · **0.23 ms** p50 |
+| kiln CPU with 3 agents streaming 300 tok/s | **9.6 %** |
+| CPU at rest, 40 rooms loaded | **0 %** |
+| memory, empty · 40 rooms | **9 MB** · **22 MB** |
+
+Apple M6, measured by [`bench/run.py`](bench/run.py) against a fake agent ([full results](bench/results-now.md)).
 
 ## Keys
 

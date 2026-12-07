@@ -503,25 +503,37 @@ noon palette, `KILN_COLOR=256` to force 256-colour output.
 ## Performance
 
 `python3 bench/run.py <label>` drives the release binary in tmux against a
-fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`;
-`--real` adds one turn each on claude, codex and agy. Apple M4:
+fake ACP agent (`bench/fakeagent.py`) and writes `bench/results-<label>.md`
+(full table: [`bench/results-now.md`](../bench/results-now.md)); `--real` adds
+one turn each on claude, codex and agy. Apple M6, 120×40:
 
-| | before | after |
-|---|---|---|
-| cold start → first frame | ~4–7 ms | unchanged (run-to-run noise) |
-| relaunch, 40 threads / 7.5k blocks | 61 ms | 9.7 ms |
-| kiln RSS, 40 threads loaded | 37 MB | 9.9 MB |
-| key → frame p99, 3 agents streaming | 44 ms | 1.5 ms |
-| key → frame p99, idle | 0.4 ms | 1.6 ms (still < 1 frame) |
-| kiln CPU, 3 agents × 300 tok/s | 16.6 % | 11.0 % |
-| 20k-token reply, draw p50 | 1.6 ms | 0.8 ms |
-| long thread scroll draw p99 | 42 ms | 5.2 ms |
-| idle CPU | 0 % | 0 % |
-| first token → on screen (kiln's part) | | 0.5–10 ms |
-| codex / claude tree after idle reap | 556 / 509 MB | 4 / 5 MB |
+| | |
+|---|---|
+| cold start → first frame | 3.8 ms |
+| relaunch, 40 threads / 7.5k blocks → first frame | 4.5 ms |
+| key → frame p50 / p99, idle | 0.19 / 0.55 ms |
+| key → frame p50 / p99, 3 agents streaming 300 tok/s | 0.23 / 4.5 ms |
+| render per frame p50 / p99, under that load | 0.26 / 4.7 ms |
+| kiln CPU, under that load | 9.6 % |
+| ingest, flat-out stream | 500k chunks/s (2.5 MB/s) |
+| first token → on screen (kiln's part) | ~13 ms (one frame of coalescing) |
+| enter → prompt on the agent's stdin | 0.06 ms |
+| long thread (3,600 blocks), scroll render p50 | 1.3 ms |
+| idle CPU, 40 threads loaded / 8 idle agents | 0 % / 0 % |
+| RSS: empty / 40 threads / 3 agents streaming | 9.3 / 22 / 23 MB |
+| binary | 9.8 MB |
 
-Known: the frame that ends a long reply re-renders it whole (17–40 ms once
-for a 50 KB answer).
+How it stays there:
+
+- **Draw only on change.** Frames are coalesced (cap 120 fps) and nothing ticks at rest.
+- **The sky is cached.** It re-renders only when the camera moves. Drift steps four times a second, panning snaps to whole lines (a line moves the near layer ~0.2 px), and a pixel keeps its old colour unless it moved by more than a grain step, so a drifting sky sends only what visibly changed to the terminal.
+- **Noise only where clouds can be.** Clear sky skips the cloud noise entirely.
+- **Lazy everything.** Threads load on open, layout is bottom-up, saves are incremental, idle agents are reaped.
+
+Note on the harness: tmux 3.8 holds a pane's output for ~270 ms when `send-keys`
+arrives during heavy output (a plain Python writer shows the same), so typing
+latency is measured on the typed keys, not on the keystrokes that set rooms up.
+`push_us` marks split the terminal write from kiln's own render time.
 
 
 Onboarding can be checked without provider accounts with

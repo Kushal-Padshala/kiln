@@ -180,8 +180,13 @@ impl Scene {
         let band = ease(((v - l.band.0) / 0.25).min(1.0)) * ease(((l.band.1 - v) / 0.3).min(1.0));
         let u = x / self.w - 0.5;
         let frame = 0.72 + 0.55 * (u.abs() * 2.0).min(1.0).powf(1.4) - 0.25 * (-((v - 0.42) / 0.16).powi(2)).exp() * (1.0 - u.abs() * 2.0).max(0.0);
-        let n = billow((x + l.off) / l.sx, y / l.sy, l.seed);
         let t = 1.0 - self.cover;
+        // billow() stays below 1, so where the envelope alone can't clear the cover
+        // threshold there is no cloud: skip the noise (most of the clear sky).
+        if band * frame <= t * 0.8 {
+            return 0.0;
+        }
+        let n = billow((x + l.off) / l.sx, y / l.sy, l.seed);
         ((n * band * frame - t * 0.8) / 0.11).clamp(0.0, 1.0)
     }
 
@@ -234,6 +239,9 @@ impl Scene {
 
 type Key = (Rect, u32, u32, u32, u32, Color, u8, i32);
 
+/// Seconds of drift between sky renders: the near layer moves ~0.3 px a step.
+const DRIFT_STEP: f32 = 0.25;
+
 thread_local! {
     /// The last two rendered skies (room and welcome use different horizons).
     static CACHE: std::cell::RefCell<Vec<(Key, std::rc::Rc<(Vec<Rgb>, Vec<bool>)>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -241,8 +249,18 @@ thread_local! {
 
 /// Paint the sky for `frame` into `region`. Rendered pixels are kept while the
 /// camera is still, so a resting screen costs nothing; while it moves (scroll,
-/// drift) each frame renders afresh, so motion is continuous.
+/// drift) it re-renders in the smallest steps that show.
 pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, alpha: impl Fn(u16, u16) -> f32) {
+    // The clouds drift about a pixel a second while an agent works, and warmth eases
+    // over half a second: rendering them at frame rate (up to 120 times a second,
+    // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
+    // change that shows, so a working screen re-renders the sky ~4 times a second.
+    let mut look = look;
+    look.drift = (look.drift / DRIFT_STEP).floor() * DRIFT_STEP;
+    look.warm = (look.warm * 24.0).round() / 24.0;
+    // Scrolling glides through fractional lines, but a line moves the near layer
+    // only ~0.2 px: whole lines look the same and render once per line, not per frame.
+    look.pan = look.pan.round();
     let key: Key = (frame, horizon.to_bits(), look.pan.to_bits(), look.drift.to_bits(), look.warm.to_bits(), pal.ground, look.variant, look.seed);
     let data = CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -251,13 +269,31 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
         }
         let scene = Scene::new(frame, pal, look, horizon);
         let rows = frame.height * 2;
+        let stars = PRESETS[look.variant as usize % PRESETS.len()].stars && is_night(pal.ground);
+        // The same sky a moment earlier (only drift, warmth or pan moved). A pixel
+        // keeps its old colour unless it moved by more than a grain step: otherwise
+        // the grain flickers across the whole sky on every drift step, and every flip
+        // is an escape sequence to the terminal. Only what visibly moved is resent.
+        let prev = c
+            .iter()
+            .rev()
+            .find(|(k, _)| k.0 == key.0 && k.1 == key.1 && k.5 == key.5 && k.6 == key.6 && k.7 == key.7)
+            .map(|(_, d)| d.clone());
+        let step = if scene.tc { 1.5 / 28.0 } else { 0.0 };
         let mut v = Vec::with_capacity(frame.width as usize * rows as usize);
         let mut clear = Vec::with_capacity(v.capacity());
         for py in 0..rows {
             for cx in 0..frame.width {
                 let (x, y) = (cx as f32 + 0.5, py as f32 + 0.5);
-                v.push(scene.finish(scene.pixel(x, y), frame.x + cx, py));
-                clear.push(scene.layers.iter().all(|l| scene.density(l, x, y) < 0.02) && y < scene.horizon * 0.8);
+                let mut p = scene.finish(scene.pixel(x, y), frame.x + cx, py);
+                if let Some(old) = prev.as_ref().and_then(|d| d.0.get(v.len())) {
+                    if (0..3).all(|i| (p[i] - old[i]).abs() <= step) {
+                        p = *old;
+                    }
+                }
+                v.push(p);
+                // Only skies that show stars need to know where it's clear.
+                clear.push(stars && y < scene.horizon * 0.8 && scene.layers.iter().all(|l| scene.density(l, x, y) < 0.02));
             }
         }
         let v = std::rc::Rc::new((v, clear));
