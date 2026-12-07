@@ -305,6 +305,7 @@ pub struct Thread {
     /// Last time any token or tool event arrived.
     pub heard: Instant,
     pub since: Instant,
+    pub updated: u64,
     /// The user named this room; automatic titles leave it alone.
     pub renamed: bool,
     /// An interrupt was sent; the error that ends this turn is expected.
@@ -422,6 +423,7 @@ impl Thread {
             ctx: None,
             heard: Instant::now(),
             since: Instant::now(),
+            updated: unix_now(),
             renamed: false,
             interrupting: false,
             stopped: false,
@@ -1027,6 +1029,7 @@ impl App {
                     let stopped = m.stopped;
                     let mut t = Thread::new(m, Vec::new(), false);
                     t.stopped = stopped;
+                    t.updated = updated;
                     // Room clocks continue from when the thread last changed, not from launch.
                     let ago = Duration::from_secs(now.saturating_sub(updated));
                     t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
@@ -3543,7 +3546,7 @@ impl App {
     fn save(&mut self, i: usize) {
         if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get_mut(i)) {
             let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
-            if store.save(&t.meta, &t.blocks, from).is_ok() {
+            if store.save_at(&t.meta, &t.blocks, from, t.updated).is_ok() {
                 t.dirty_from = usize::MAX;
                 self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
             }
@@ -4040,6 +4043,7 @@ impl App {
                 }
                 t.busy = false;
                 t.since = Instant::now();
+                t.updated = unix_now();
                 if let (Some(sent), Some(first)) = (t.sent_at.take(), t.first_at.take()) {
                     let secs = t.since.duration_since(first).as_secs_f32();
                     // ~4 bytes per token: an estimate, labelled as one.
@@ -4203,6 +4207,7 @@ impl App {
                 }
                 l.busy = true;
                 l.since = Instant::now();
+                l.updated = unix_now();
                 self.threads.push(l);
                 let j = self.threads.len() - 1;
                 self.save(j);
@@ -4249,6 +4254,7 @@ impl App {
                 l.meta.done = Some(ok);
                 l.busy = false;
                 l.since = Instant::now();
+                l.updated = unix_now();
                 l.unread = !shown;
                 self.save(j);
                 self.refresh_live(id);
@@ -4490,6 +4496,7 @@ impl App {
         t.interrupting = false;
         t.busy = true;
         t.since = Instant::now();
+        t.updated = unix_now();
         t.sent_at = Some(t.since);
         t.first_at = None;
         t.out_bytes = 0;
@@ -4807,6 +4814,8 @@ impl App {
             self.welcome = false;
             self.view = View::Chat;
             self.set_focus(i);
+            self.threads[i].since = Instant::now();
+            self.threads[i].updated = unix_now();
             self.save(i);
             let title = self.threads[i].meta.title.clone();
             self.say(format!("restored {title}"));
@@ -4816,11 +4825,15 @@ impl App {
     fn load_room_into_memory(&mut self, id: ThreadId) {
         let Some(s) = self.store.as_ref() else { return };
         let Ok(saved) = s.load_room(id) else { return };
-        for (m, _) in saved {
+        let now = unix_now();
+        for (m, updated) in saved {
             if self.idx(m.id).is_none() {
                 let stopped = m.stopped;
                 let mut t = Thread::new(m, Vec::new(), false);
                 t.stopped = stopped;
+                t.updated = updated;
+                let ago = Duration::from_secs(now.saturating_sub(updated));
+                t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
                 self.threads.push(t);
             }
         }
@@ -6214,6 +6227,12 @@ impl App {
             helper: false,
         };
         let mut t = Thread::new(meta, blocks, true);
+        if f.when > 0 {
+            let when = f.when as u64;
+            t.updated = when;
+            let ago = Duration::from_secs(unix_now().saturating_sub(when));
+            t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
+        }
         t.push(Block::Notice(format!("resumed {} session {}; the agent keeps its own context", f.kind.name(), short_id(&f.id))));
         self.threads.push(t);
         let i = self.threads.len() - 1;
@@ -7740,7 +7759,10 @@ impl App {
             return (Vec::new(), Vec::new());
         }
         let mut order: Vec<usize> = (0..self.threads.len()).collect();
-        order.sort_by(|&a, &b| (self.threads[b].since, b).cmp(&(self.threads[a].since, a)));
+        order.sort_by(|&a, &b| {
+            (self.threads[b].updated, self.threads[b].since, b)
+                .cmp(&(self.threads[a].updated, self.threads[a].since, a))
+        });
 
         let mut loaded_ids = Vec::new();
         let mut seen: HashSet<(ThreadId, usize)> = HashSet::new();
@@ -11596,6 +11618,36 @@ index 111..222 100644
         assert_eq!(app.threads.len(), 2);
         assert_eq!(app.threads[1].meta.kind, Kind::Claude);
     }
+
+    #[tokio::test]
+    async fn reload_preserves_last_prompt_times_order_and_focuses_newest_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("kiln.db");
+        let now = unix_now();
+        let old_ts = now.saturating_sub(500 * 86_400);
+        let mid_ts = now.saturating_sub(3_600);
+        let new_ts = now.saturating_sub(45);
+        {
+            let mut s = Store::at(db_path.clone()).unwrap();
+            s.save_at(&test_meta(1, "Very old chat", None, None), &[Block::User("old".into())], Some(0), old_ts).unwrap();
+            s.save_at(&test_meta(2, "Middle chat", None, None), &[Block::User("mid".into())], Some(0), mid_ts).unwrap();
+            s.save_at(&test_meta(3, "Latest chat", None, None), &[Block::User("new".into())], Some(0), new_ts).unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), tmp.path().to_path_buf(), tx, Some(Store::at(db_path.clone()).unwrap()));
+        assert_eq!(app.threads.len(), 3);
+        assert_eq!(app.threads[app.focus].meta.id, 3);
+        assert_eq!(app.focus, 2);
+        assert_eq!(app.threads[0].updated, old_ts);
+        assert_eq!(app.threads[1].updated, mid_ts);
+        assert_eq!(app.threads[2].updated, new_ts);
+
+        app.save_all();
+        let reloaded = Store::at(db_path).unwrap().load().unwrap();
+        let got: Vec<(u64, u64)> = reloaded.into_iter().map(|(m, u)| (m.id, u)).collect();
+        assert_eq!(got, vec![(1, old_ts), (2, mid_ts), (3, new_ts)]);
+    }
 }
 
 fn resolve_login_cmd(agents: &HashMap<String, Vec<String>>, name: &str) -> Option<(String, &'static [&'static str])> {
@@ -11674,6 +11726,13 @@ fn osc52(text: &str) {
     let mut o = std::io::stdout();
     let _ = o.write_all(seq.as_bytes());
     let _ = o.flush();
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn ago(secs: i64) -> String {

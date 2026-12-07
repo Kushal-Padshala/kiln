@@ -375,12 +375,21 @@ impl Store {
 
     /// Write the thread row, and blocks from index `from` on (`None`: row only).
     pub fn save(&mut self, m: &ThreadMeta, blocks: &[Block], from: Option<usize>) -> anyhow::Result<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        self.save_at(m, blocks, from, now)
+    }
+
+    pub fn save_at(&mut self, m: &ThreadMeta, blocks: &[Block], from: Option<usize>, updated: u64) -> anyhow::Result<()> {
         let tx = self.db.transaction()?;
         let acp = match &m.kind {
             Kind::Acp { cmd, .. } => Some(serde_json::to_string(cmd)?),
             _ => None,
         };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        let ts = if updated > 0 {
+            updated as i64
+        } else {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
+        };
         tx.execute(
             "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
@@ -394,7 +403,7 @@ impl Store {
                 m.branch,
                 m.session,
                 m.bili as i64,
-                now,
+                ts,
                 m.effort,
                 m.spend,
                 m.tokens as i64,
@@ -1375,5 +1384,18 @@ mod tests {
         let excl = s.search_excluding("oauth", &[1, 4], 20).unwrap();
         assert_eq!(excl.len(), 1);
         assert_eq!(excl[0].thread_id, 3);
+    }
+
+    #[test]
+    fn save_at_preserves_distinct_timestamps_and_orders_oldest_to_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::at(dir.path().join("kiln.db")).unwrap();
+        s.save_at(&test_meta(1, "Oldest", None, None), &[], None, 1_700_000_100).unwrap();
+        s.save_at(&test_meta(2, "Newest", None, None), &[], None, 1_700_000_900).unwrap();
+        s.save_at(&test_meta(3, "Middle", None, None), &[], None, 1_700_000_500).unwrap();
+
+        let loaded = s.load().unwrap();
+        let ids_and_ts: Vec<(u64, u64)> = loaded.into_iter().map(|(m, ts)| (m.id, ts)).collect();
+        assert_eq!(ids_and_ts, vec![(1, 1_700_000_100), (3, 1_700_000_500), (2, 1_700_000_900)]);
     }
 }
