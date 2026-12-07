@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Every coding agent you're signed in to, in one terminal"
 license = "MIT"
+homepage = "https://github.com/ratnam1510/kiln"
 repository = "https://github.com/ratnam1510/kiln"
 readme = "README.md"
 
@@ -34,4 +35,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "fat"
 # unwind (not abort) so kill_on_drop still reaps agents on a panic
