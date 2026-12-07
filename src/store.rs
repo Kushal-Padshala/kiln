@@ -10,6 +10,19 @@ use serde::{Deserialize, Serialize};
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub id: i64,
+    pub name: String,
+    pub cwd: Option<PathBuf>,
+    pub collapsed: bool,
+}
+
+pub(crate) fn project_contains(dir: &Path, cwd: &Path) -> bool {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    cwd.starts_with(dir) && !cwd.ancestors().take_while(|p| *p != dir).any(|p| p.join(".git").exists())
+}
+
 /// A transcript search match returned from the store or live in-memory threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -174,7 +187,7 @@ impl Store {
     }
 
     pub fn at(path: PathBuf) -> anyhow::Result<Store> {
-        let db = Connection::open(&path)?;
+        let mut db = Connection::open(&path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -239,6 +252,21 @@ impl Store {
             db.execute_batch(HARNESS_HISTORY_SQL)?;
             db.execute_batch("PRAGMA user_version = 11")?;
         }
+        if v < 12 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < 12 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS folders(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                        cwd TEXT, collapsed INTEGER NOT NULL DEFAULT 0);
+                     ALTER TABLE threads ADD COLUMN folder INTEGER;
+                     CREATE INDEX IF NOT EXISTS threads_folder ON threads(folder) WHERE folder IS NOT NULL;
+                     PRAGMA user_version = 12;",
+                )?;
+            }
+            tx.commit()?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
@@ -248,6 +276,75 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn folders(&self) -> anyhow::Result<Vec<Folder>> {
+        let mut q = self.db.prepare("SELECT id,name,cwd,collapsed FROM folders ORDER BY id")?;
+        let rows = q.query_map([], |r| Ok(Folder {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            cwd: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            collapsed: r.get(3)?,
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn add_folder(&self, name: &str, cwd: Option<&Path>) -> anyhow::Result<i64> {
+        self.db.execute("INSERT INTO folders(name,cwd) VALUES (?1,?2)", params![name, cwd.map(Path::to_string_lossy)])?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn collect_project_chats(&mut self, folder: i64) -> anyhow::Result<Vec<u64>> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dir: String = tx.query_row("SELECT cwd FROM folders WHERE id=?1 AND cwd IS NOT NULL", [folder], |r| r.get(0))?;
+        let dir = Path::new(&dir);
+        let mut ids = Vec::new();
+        {
+            let mut q = tx.prepare(
+                "SELECT id,cwd FROM threads WHERE parent IS NULL AND folder IS NULL AND COALESCE(archived,0)=0 AND cwd IS NOT NULL",
+            )?;
+            for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, cwd) = row?;
+                if project_contains(dir, Path::new(&cwd)) {
+                    ids.push(id);
+                }
+            }
+        }
+        {
+            let mut update = tx.prepare("UPDATE threads SET folder=?1 WHERE id=?2")?;
+            for &id in &ids {
+                update.execute(params![folder, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids.into_iter().map(|id| id as u64).collect())
+    }
+
+    pub fn update_folder(&self, f: &Folder) -> anyhow::Result<()> {
+        let n = self.db.execute(
+            "UPDATE folders SET name=?2,cwd=?3,collapsed=?4 WHERE id=?1",
+            params![f.id, f.name, f.cwd.as_deref().map(Path::to_string_lossy), f.collapsed],
+        )?;
+        anyhow::ensure!(n == 1, "folder no longer exists");
+        Ok(())
+    }
+
+    pub fn remove_folder(&mut self, id: i64) -> anyhow::Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE threads SET folder=NULL WHERE folder=?1", [id])?;
+        tx.execute("DELETE FROM folders WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_room_folder(&self, room: u64, folder: Option<i64>) -> anyhow::Result<()> {
+        let n = self.db.execute(
+            "UPDATE threads SET folder=?2 WHERE id=?1 AND parent IS NULL
+             AND (?2 IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id=?2))",
+            params![room as i64, folder],
+        )?;
+        anyhow::ensure!(n == 1, "room or folder no longer exists");
+        Ok(())
     }
 
     pub fn handoff(&self, id: u64) -> Option<String> {
@@ -391,8 +488,8 @@ impl Store {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
         };
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26))",
             params![
                 m.id as i64,
                 m.title,
@@ -418,7 +515,8 @@ impl Store {
                 m.python as i64,
                 m.native as i64,
                 m.standing.as_ref().and_then(|d| serde_json::to_string(d).ok()),
-                m.helper as i64
+                m.helper as i64,
+                m.folder
             ],
         )?;
         if let Some(from) = from {
@@ -455,10 +553,13 @@ impl Store {
         Ok(())
     }
 
-    /// The 40 most recent rooms and their lanes (metadata and last-changed time;
-    /// blocks load lazily).
+    /// Folder rooms plus the 40 most recent rooms, with their lanes (blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
-        self.load_where("SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 40", [])
+        self.load_where(
+            "SELECT id FROM (SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC, id DESC LIMIT 40)
+             UNION SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 AND folder IS NOT NULL",
+            [],
+        )
     }
 
     /// One room and its lanes (restoring it from the archive).
@@ -502,8 +603,8 @@ impl Store {
     fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(&format!(
             "WITH top AS ({top})
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper
-             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC"
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder
+             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC, id DESC"
         ))?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map(p, |r| {
@@ -538,6 +639,7 @@ impl Store {
                     native: r.get::<_, Option<i64>>(22)?.is_some_and(|a| a != 0),
                     standing: r.get::<_, Option<String>>(23)?.and_then(|j| serde_json::from_str(&j).ok()),
                     helper: r.get::<_, Option<i64>>(24)?.is_some_and(|a| a != 0),
+                    folder: r.get(25)?,
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -936,7 +1038,7 @@ mod tests {
         assert_eq!(obj.tool_guidance, "");
         assert_eq!(store.load_harness("missing").unwrap(), None);
         let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11);
+        assert_eq!(v, 12);
     }
 
     #[test]
@@ -1117,6 +1219,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         store.save(&m, &[], None).unwrap();
         assert!(store.archived_worktrees().unwrap().is_empty());
@@ -1159,6 +1262,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -1198,6 +1302,7 @@ mod tests {
             native: false,
             standing: Some(crate::standing::Standing::new("watch CI".into(), 1800, 5)),
             helper: true,
+            folder: None,
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![
@@ -1280,6 +1385,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         }
     }
 
@@ -1384,6 +1490,65 @@ mod tests {
         let excl = s.search_excluding("oauth", &[1, 4], 20).unwrap();
         assert_eq!(excl.len(), 1);
         assert_eq!(excl[0].thread_id, 3);
+    }
+
+    #[test]
+    fn folder_migration_preserves_legacy_room_and_archived_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiln.db");
+        let mut store = Store::at(path.clone()).unwrap();
+        let mut meta = test_meta(1, "Existing chat", None, None);
+        meta.cwd = dir.path().to_path_buf();
+        store.save_at(&meta, &[Block::User("keep this".into())], Some(0), 100).unwrap();
+        store.db.execute_batch(
+            "DROP INDEX threads_folder; ALTER TABLE threads DROP COLUMN folder;
+             DROP TABLE folders; PRAGMA user_version = 11;",
+        ).unwrap();
+        drop(store);
+
+        let store = Store::at(path.clone()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].0.folder, None);
+        assert_eq!(loaded[0].1, 100);
+        let id = store.add_folder("Final project", Some(&meta.cwd)).unwrap();
+        let mut folder = store.folders().unwrap().pop().unwrap();
+        folder.name = "Capstone".into();
+        folder.collapsed = true;
+        store.update_folder(&folder).unwrap();
+        store.set_room_folder(meta.id, Some(id)).unwrap();
+        assert_eq!(store.load().unwrap()[0].1, 100);
+        store.set_archived(meta.id, true).unwrap();
+        drop(store);
+
+        let mut store = Store::at(path).unwrap();
+        assert_eq!(store.folders().unwrap(), vec![folder]);
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.folder, Some(id));
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.cwd, meta.cwd);
+        assert!(store.load().unwrap().is_empty());
+        store.remove_folder(id).unwrap();
+        assert!(store.folders().unwrap().is_empty());
+        assert_eq!(store.archived().unwrap()[0].0, meta.id);
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.folder, None);
+        assert!(matches!(&store.blocks(meta.id).unwrap()[..], [Block::User(s)] if s == "keep this"));
+    }
+
+    #[test]
+    fn grouped_room_and_its_lanes_stay_visible_beyond_recent_room_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("kiln.db")).unwrap();
+        let folder = store.add_folder("Old work", None).unwrap();
+        for id in 1..=43 {
+            store.save_at(&test_meta(id, "Chat", None, None), &[], None, id).unwrap();
+        }
+        store.set_room_folder(1, Some(folder)).unwrap();
+        store.save_at(&test_meta(44, "Side chat", Some(1), None), &[], None, 44).unwrap();
+
+        let saved = store.load().unwrap();
+        assert_eq!(saved.len(), 42);
+        assert_eq!(saved[0].0.id, 1);
+        assert_eq!(saved[0].0.folder, Some(folder));
+        assert_eq!(saved.last().unwrap().0.parent, Some(1));
+        assert!(!saved.iter().any(|(m, _)| m.id == 2));
     }
 
     #[test]

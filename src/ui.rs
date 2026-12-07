@@ -10,6 +10,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Block, Hit, Thread, ToolState, View};
+use crate::menu::Folders;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::md;
 use crate::provider::one_line;
@@ -35,6 +36,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.tick_look();
     app.panes.clear();
     app.rooms.clear();
+    app.side_list = None;
     app.hits.clear();
 
     app.menu_rows.clear();
@@ -96,7 +98,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let side = Rect::new(area.x, area.y, cw, area.height);
         draw_side(f.buffer_mut(), side, app, &pal);
         main = Rect::new(area.x + cw, area.y, area.width - cw, area.height);
-    } else if !app.threads.is_empty() {
+    } else if !app.threads.is_empty() || !app.folders.is_empty() {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
         // No sidebar: the newest card sits above the room, so a decision is never hidden.
@@ -523,6 +525,12 @@ fn shelf(app: &App, i: usize) -> usize {
     }
 }
 
+enum SideRow {
+    Shelf(usize, usize),
+    Folder(usize),
+    Room(usize, bool),
+}
+
 /// The left column at ≥120 columns: a button to start a room, then every room on
 /// shelves (Needs you, Working, Done, Rooms), then buttons for what is everywhere.
 fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -554,13 +562,17 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let cwd = app.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| app.cwd.clone());
     let name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("~").to_string();
     let branch = app.focused().and_then(|t| t.meta.branch.clone());
-    buf.set_string(x, y, fit(&name, inner), base.fg(pal.ink).add_modifier(Modifier::BOLD));
+    let folder_x = r.x + w - 10;
+    let project_w = folder_x.saturating_sub(x + 1) as usize;
+    buf.set_string(x, y, fit(&name, project_w), base.fg(pal.ink).add_modifier(Modifier::BOLD));
     if let Some(b) = branch {
-        let used = name.width().min(inner) + 2;
-        if used + 4 < inner {
-            buf.set_string(x + used as u16, y, fit(&format!("⑂ {b}"), inner - used), base.fg(pal.dim));
+        let used = name.width().min(project_w) + 2;
+        if used + 4 < project_w {
+            buf.set_string(x + used as u16, y, fit(&format!("⑂ {b}"), project_w - used), base.fg(pal.dim));
         }
     }
+    buf.set_string(folder_x, y, " + folder ", base.bg(pal.wall).fg(pal.ink));
+    app.hits.push((Rect::new(folder_x, y, 10, 1), Hit::Folders(Folders::New)));
     y += 2;
     if app.new_open {
         // One button per agent; the first ready one is what typing would start.
@@ -605,54 +617,85 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let tops = app.top();
     let mut order: Vec<(usize, usize)> = tops.iter().map(|&i| (shelf(app, i), i)).collect();
     order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].updated), std::cmp::Reverse(app.threads[i].since)));
-    let foot_h = 3u16;
-    let avail = r.bottom().saturating_sub(y + foot_h);
+    let list_end = r.bottom() - 3;
+    let avail = list_end.saturating_sub(y);
     let names = ["Needs you", "In progress", "Ready to review", "Standing agents", "Conversations"];
     let root = app.root_of(app.focus);
-    // Rows the list needs: two per room, one per shelf heading, a gap between shelves.
-    let mut rows: Vec<(Option<usize>, Option<usize>)> = Vec::new(); // (heading shelf, room)
-    let mut last = usize::MAX;
-    for &(s, i) in &order {
-        if s != last {
-            rows.push((Some(s), None));
-            last = s;
+    let mut rows = Vec::new();
+    for s in 0..4 {
+        let rooms = order.iter().filter(|o| o.0 == s);
+        let count = rooms.clone().count();
+        if count > 0 {
+            rows.push(SideRow::Shelf(s, count));
+            rows.extend(rooms.map(|&(_, i)| SideRow::Room(i, false)));
         }
-        rows.push((None, Some(i)));
     }
-    let h_of = |r: &(Option<usize>, Option<usize>)| if r.0.is_some() { 2u16 } else { 2 };
-    // Keep the focused room on screen.
-    let fpos = rows.iter().position(|r| r.1 == Some(root)).unwrap_or(0);
-    let mut first = 0;
-    while first < fpos && rows[first..=fpos].iter().map(h_of).sum::<u16>() > avail {
-        first += 1;
+    let idle: Vec<_> = order.iter().filter_map(|&(s, i)| (s == 4).then_some(i)).collect();
+    if !idle.is_empty() || !app.folders.is_empty() {
+        rows.push(SideRow::Shelf(4, idle.len()));
+        for (k, f) in app.folders.iter().enumerate() {
+            rows.push(SideRow::Folder(k));
+            if !f.collapsed {
+                rows.extend(idle.iter().copied().filter(|&i| app.threads[i].meta.folder == Some(f.id)).map(|i| SideRow::Room(i, true)));
+            }
+        }
+        rows.extend(idle.into_iter()
+            .filter(|&i| !app.folders.iter().any(|f| Some(f.id) == app.threads[i].meta.folder))
+            .map(|i| SideRow::Room(i, false)));
     }
-    if first > 0 {
-        buf.set_string(x, y, format!("↑ {first} more"), base.fg(pal.dim));
-        y += 1;
-    }
-    app.side_order = rows.iter().filter_map(|r| r.1).collect();
+    let capacity = (avail / 2) as usize;
+    let pager = rows.len() > capacity && avail >= 3;
+    let page = ((avail - u16::from(pager)) / 2) as usize;
+    let max_first = rows.len().saturating_sub(page);
+    let fpos = rows.iter().position(|r| matches!(r, SideRow::Room(i, _) if *i == root))
+        .or_else(|| rows.iter().position(|r| matches!(r, SideRow::Folder(k)
+            if app.threads.get(root).is_some_and(|t| t.meta.folder == Some(app.folders[*k].id)))));
+    let auto_first = if order.first().is_some_and(|&(s, _)| s == 0) {
+        0
+    } else {
+        fpos.map_or(0, |p| (p + 1).saturating_sub(page))
+    };
+    let first = app.side_scroll.unwrap_or(auto_first).min(max_first);
+    let list_top = y;
+    app.side_list = Some(Rect::new(r.x, list_top, w, avail));
+    app.side_first = first;
+    app.side_max = max_first;
+    app.side_order = rows.iter().filter_map(|r| match r { SideRow::Room(i, _) => Some(*i), _ => None }).collect();
     let step = app.step();
-    let list_end = r.bottom() - foot_h;
-    for (k, row) in rows.iter().enumerate().skip(first) {
-        if y + 2 > list_end {
-            buf.set_string(x, list_end.saturating_sub(1), format!("↓ {} more", rows.len() - k), base.fg(pal.dim));
-            break;
-        }
-        if let Some(s) = row.0 {
-            if k > first {
-                y += 1;
+    for row in rows.iter().skip(first).take(page) {
+        let (i, nested) = match *row {
+            SideRow::Shelf(s, count) => {
+                let yy = y + u16::from(y != list_top);
+                let col = if s == 0 { pal.signal } else { pal.dim };
+                let label = format!("{}  {count}", names[s]);
+                buf.set_string(x, yy, &label, base.fg(col).add_modifier(Modifier::BOLD));
+                let used = label.width() + 2;
+                if used < inner {
+                    buf.set_string(x + used as u16, yy, "─".repeat(inner - used), base.fg(pal.haze));
+                }
+                y += 2;
+                continue;
             }
-            let count = order.iter().filter(|o| o.0 == s).count();
-            let col = if s == 0 { pal.signal } else { pal.dim };
-            buf.set_string(x, y, format!("{}  {count}", names[s]), base.fg(col).add_modifier(Modifier::BOLD));
-            let used = names[s].width() + count.to_string().width() + 4;
-            if used < inner {
-                buf.set_string(x + used as u16, y, "─".repeat(inner-used), base.fg(pal.haze));
+            SideRow::Folder(k) => {
+                let f = &app.folders[k];
+                let here = f.collapsed && app.threads.get(root).is_some_and(|t| t.meta.folder == Some(f.id));
+                let st = if here { base.bg(pal.wall) } else { base };
+                buf.set_style(Rect::new(r.x, y, w, 2), st);
+                let arrow = if f.collapsed { "▸" } else { "▾" };
+                buf.set_string(x, y, fit(&format!("{arrow} {}", f.name), inner - 6), st.add_modifier(Modifier::BOLD));
+                let detail = f.cwd.as_ref().map_or_else(|| "Chat folder".into(), |p| p.display().to_string());
+                buf.set_string(x + 2, y + 1, fit(&detail, inner - 2), st.fg(pal.dim));
+                let end = x + inner as u16;
+                app.hits.push((Rect::new(x, y, inner as u16, 2), Hit::FolderToggle(f.id)));
+                buf.set_string(end - 6, y, " + ", st.fg(pal.ink));
+                app.hits.push((Rect::new(end - 6, y, 3, 1), Hit::Folders(Folders::Agents(f.id))));
+                buf.set_string(end - 3, y, " … ", st.fg(pal.dim));
+                app.hits.push((Rect::new(end - 3, y, 3, 1), Hit::Folders(Folders::Open(f.id))));
+                y += 2;
+                continue;
             }
-            y += 1;
-            continue;
-        }
-        let Some(i) = row.1 else { continue };
+            SideRow::Room(i, nested) => (i, nested),
+        };
         let t = &app.threads[i];
         let here = i == root;
         // The room you are in sits on the wall colour; heat lives in its left column.
@@ -661,11 +704,12 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_style(rr, st);
         // State is a small coloured mark on the row, not a filled block.
         let (mark, mst) = state_mark(t, step, pal, st);
-        buf.set_string(r.x + 1, y, mark, mst);
+        let indent = if nested { 2 } else { 0 };
+        buf.set_string(x + indent, y, mark, mst);
         let when = clock(now.saturating_sub(t.updated));
-        let tw = inner.saturating_sub(when.width() + 4);
+        let tw = inner.saturating_sub(when.width() + 4 + indent as usize);
         let title_st = if here || t.unread { st.add_modifier(Modifier::BOLD) } else { st };
-        buf.set_string(x + 3, y, fit(&t.meta.title, tw), title_st);
+        buf.set_string(x + 3 + indent, y, fit(&t.meta.title, tw), title_st);
         buf.set_string(r.x + w - when.width() as u16 - 1, y, &when, st.fg(pal.dim));
         let mut sub = t.meta.kind.name().to_string();
         if let Some(m) = &t.meta.model {
@@ -694,8 +738,8 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             badge = format!("+{a} −{d}");
         }
         let badge = badge.trim().to_string();
-        let sw = inner.saturating_sub(badge.width() + 4);
-        buf.set_string(x + 3, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.55)));
+        let sw = inner.saturating_sub(badge.width() + 4 + indent as usize);
+        buf.set_string(x + 3 + indent, y + 1, fit(&sub, sw), st.fg(mix(pal.hue(&t.meta.kind), pal.dim, 0.55)));
         if !badge.is_empty() {
             buf.set_string(r.x + w - badge.width() as u16 - 1, y + 1, &badge, st.fg(pal.dim));
         }
@@ -703,7 +747,20 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         app.hits.push((rr, Hit::Focus(i)));
         y += 2;
     }
-    if tops.is_empty() && !app.new_open {
+    if pager {
+        let more = rows.len().saturating_sub(first + page);
+        let mut px = x;
+        for (n, arrow, d) in [(first, "↑", -(page as isize)), (more, "↓", page as isize)] {
+            if n > 0 {
+                let label = format!("{arrow} {n} more");
+                let width = label.width() as u16;
+                buf.set_string(px, y, &label, base.fg(pal.dim));
+                app.hits.push((Rect::new(px, y, width, 1), Hit::SidebarScroll(d)));
+                px += width + 2;
+            }
+        }
+    }
+    if tops.is_empty() && app.folders.is_empty() && !app.new_open && avail >= 2 {
         buf.set_string(x, y, "No rooms yet.", base.fg(pal.ink).add_modifier(Modifier::BOLD));
         buf.set_string(x, y + 1, fit("Choose an agent to begin.", inner), base.fg(pal.dim));
     }
@@ -738,7 +795,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 }
 
 /// One-row strip of windows for narrow terminals.
-fn draw_strip(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+fn draw_strip(buf: &mut Buffer, mut r: Rect, app: &mut App, pal: &Pal) {
+    if r.width >= 50 || app.threads.is_empty() {
+        r.width -= 9;
+        let button = Rect::new(r.right(), r.y, 9, 1);
+        buf.set_string(button.x, button.y, " Folders ", Style::new().bg(pal.wall).fg(pal.ink));
+        app.hits.push((button, Hit::Folders(Folders::List)));
+    }
     let tops = app.top();
     let n = tops.len();
     if n == 0 {
@@ -2581,7 +2644,10 @@ fn draw_hero(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     let foot = if !app.threads.is_empty() { "esc back to your rooms" } else { "←→ choose · type to start · / commands · ctrl-c quit" };
     let fy = r.bottom() - 1;
-    put(buf, Rect::new(x, fy, w, 1), foot, base.fg(pal.dim));
+    let folders = Rect::new(x + w - 9, fy, 9, 1);
+    put(buf, Rect::new(x, fy, w - 10, 1), foot, base.fg(pal.dim));
+    buf.set_string(folders.x, fy, " Folders ", base.bg(pal.wall));
+    app.hits.push((folders, Hit::Folders(Folders::List)));
     if !app.threads.is_empty() {
         app.hits.push((Rect::new(x, fy, foot.width() as u16, 1), Hit::ConnectBack));
     }
@@ -4540,6 +4606,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         app.threads.push(crate::app::Thread::new(meta, blocks, true));
         app.welcome = false;
@@ -4637,6 +4704,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         app.threads.push(crate::app::Thread::new(meta, Vec::new(), true));
         app.welcome = false;
@@ -4694,6 +4762,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         {
             let mut s = crate::store::Store::at(db.clone()).unwrap();
@@ -4714,6 +4783,51 @@ index 111..222 100644
         assert!(latest_pos < older_pos, "Latest room should appear above Older room:\n{rendered}");
         assert!(rendered.contains("2m"), "expected 2m clock:\n{rendered}");
         assert!(rendered.contains("2d"), "expected 2d clock:\n{rendered}");
+
+        let pal = Pal::night();
+        let snapshot = |app: &mut App, height| {
+            let area = Rect::new(0, 0, 32, height);
+            let mut buf = Buffer::empty(area);
+            app.hits.clear();
+            app.rooms.clear();
+            draw_side(&mut buf, area, app, &pal);
+            (0..area.height)
+                .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.folders.push(crate::store::Folder { id: 1, name: "Final project".into(), cwd: None, collapsed: false });
+        app.threads[0].meta.folder = Some(1);
+        app.threads[1].meta.folder = Some(1);
+        let open = snapshot(&mut app, 20);
+        assert!(open.find("Final project").unwrap() < open.find("Latest room").unwrap());
+        assert!(open.find("Latest room").unwrap() < open.find("Older room").unwrap());
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::Folders(Folders::Agents(1)))));
+        app.folders[0].collapsed = true;
+        let closed = snapshot(&mut app, 20);
+        assert!(closed.contains("▸ Final project"));
+        assert!(!closed.contains("Latest room") && !closed.contains("Older room"));
+
+        app.threads[0].approvals.push_back(crate::event::ApprovalReq {
+            token: serde_json::Value::Null, title: "Review this".into(), detail: String::new(), choices: vec![], allow: None,
+        });
+        let pending = snapshot(&mut app, 20);
+        assert!(pending.find("Needs you").unwrap() < pending.find("Older room").unwrap());
+        assert!(pending.find("Older room").unwrap() < pending.find("Final project").unwrap());
+        assert!(!pending.contains("Latest room"));
+
+        for id in 2..=10 {
+            app.folders.push(crate::store::Folder { id, name: format!("Folder {id}"), cwd: None, collapsed: false });
+        }
+        assert!(!snapshot(&mut app, 20).contains("Folder 10"));
+        let list = app.side_list.unwrap();
+        for _ in 0..6 {
+            app.on_event(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollDown,
+                column: list.x + 1, row: list.y + 1, modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert!(snapshot(&mut app, 20).contains("Folder 10"));
     }
 }
 

@@ -14,6 +14,7 @@ use crate::theme::{mix, Pal};
 /// The popup, `/help` and the dispatcher all read this table.
 pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("new", "n", "[agent] [wt] [bili] [model]", "start a new room"),
+    ("folder", "", "[new|move]", "organize chats or open a chat in a project"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
     ("side", "", "[agent]", "open a side chat, on this agent or another"),
     ("fork", "", "[agent]", "branch this conversation, on this agent or another"),
@@ -73,6 +74,19 @@ pub enum Kind {
     Import,
     Archived,
     Search,
+    Folders(Folders),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Folders {
+    List,
+    New,
+    Open(i64),
+    Agents(i64),
+    Move(u64),
+    Name(Option<i64>),
+    Path(Option<i64>),
+    Remove(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +99,14 @@ pub enum Act {
     Model(String, String),
     Focus(usize),
     OpenModels,
+    Folders(Folders),
+    FolderName(Option<i64>, String),
+    FolderPath(Option<i64>, String),
+    FolderStart(i64, String),
+    FolderCollect(i64),
+    FolderMove(u64, Option<i64>),
+    FolderToggle(i64),
+    FolderRemove(i64),
     /// Open a native session: index into the import list.
     Import(usize),
     /// Bring an archived room back.

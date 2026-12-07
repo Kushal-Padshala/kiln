@@ -11,10 +11,10 @@ use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Msg, ThreadId};
-use crate::menu::{self, Act, Data as MenuData, Item, Kind as MenuKind, Menu};
+use crate::menu::{self, Act, Data as MenuData, Folders, Item, Kind as MenuKind, Menu};
 use crate::git;
 use crate::provider::{self, Kind, Spec};
-use crate::store::Store;
+use crate::store::{Folder, Store};
 use crate::theme::Pal;
 
 pub const BUCKET_MS: u64 = 500;
@@ -118,6 +118,9 @@ pub enum Hit {
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
     NewMenu,
+    Folders(Folders),
+    FolderToggle(i64),
+    SidebarScroll(isize),
     /// Send room's composer (the rule's send button).
     Send(usize),
     /// Stop a background command: room, its key.
@@ -185,6 +188,7 @@ pub struct ThreadMeta {
     pub standing: Option<crate::standing::Standing>,
     /// Started by another agent's hand-off (shows as a helper after relaunch).
     pub helper: bool,
+    pub folder: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -750,11 +754,12 @@ pub struct RoomMenu {
 }
 
 /// What the room menu offers: label, key, action.
-pub const ROOM_ACTIONS: [(&str, char, &str); 6] = [
+pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Open beside", 'b', "beside"),
     ("Rename", 'r', "rename"),
     ("Fork into a new chat", 'f', "fork"),
     ("Copy last reply", 'c', "copy"),
+    ("Move to folder…", 'm', "folder"),
     ("Archive", 'a', "archive"),
     ("Delete", 'd', "delete"),
 ];
@@ -913,6 +918,11 @@ pub struct App {
     pub dock_details: bool,
     /// Rooms in the order the sidebar shows them (for ⌘1–9).
     pub side_order: Vec<usize>,
+    pub side_list: Option<Rect>,
+    pub side_first: usize,
+    pub side_max: usize,
+    pub side_scroll: Option<usize>,
+    pub folders: Vec<Folder>,
     /// Archived rooms, read when the Archived list opens.
     pub archived: Vec<(u64, String, String, u64)>,
     /// Last key, click or scroll: the welcome's fire breathes for a while after it.
@@ -1039,6 +1049,7 @@ pub struct App {
 impl App {
     pub fn new(pal: Pal, cwd: PathBuf, out: UnboundedSender<Msg>, store: Option<Store>) -> App {
         let mut threads = Vec::new();
+        let folders = store.as_ref().map_or_else(|| Ok(Vec::new()), Store::folders);
         if let Some(s) = &store {
             if let Ok(saved) = s.load() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -1110,7 +1121,7 @@ impl App {
             quit_armed: None,
             view: View::Chat,
             deferred: false,
-            flash: None,
+            flash: folders.as_ref().err().map(|e| (format!("couldn't load folders: {e}"), Instant::now())),
             next_id,
             agents,
             history: Vec::new(),
@@ -1171,6 +1182,11 @@ impl App {
             dock_sel: 0,
             dock_details: false,
             side_order: Vec::new(),
+            side_list: None,
+            side_first: 0,
+            side_max: 0,
+            side_scroll: None,
+            folders: folders.unwrap_or_default(),
             archived: Vec::new(),
             last_input: Instant::now(),
             emblem: None,
@@ -4354,6 +4370,7 @@ impl App {
                     drive: None,
                     standing: None,
                     helper: false,
+                    folder: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
                 if !prompt.is_empty() {
@@ -4684,7 +4701,7 @@ impl App {
     }
 
     fn new_thread(&mut self, kind: Kind, model: Option<String>, worktree: bool, bili: bool, cwd: Option<PathBuf>) -> usize {
-        self.new_thread_with(kind, model, None, worktree, bili, cwd)
+        self.new_thread_with(kind, model, None, worktree, bili, cwd, None)
     }
 
     fn new_thread_with(
@@ -4695,6 +4712,7 @@ impl App {
         worktree: bool,
         bili: bool,
         cwd: Option<PathBuf>,
+        folder: Option<i64>,
     ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -4737,6 +4755,7 @@ impl App {
             drive: None,
             standing: None,
             helper: false,
+            folder,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -4866,6 +4885,7 @@ impl App {
             let i = self.idx(id).unwrap_or(0);
             self.focus = i;
             if changed {
+                self.side_scroll = None;
                 self.unstash(i);
             }
             self.ensure_loaded(i);
@@ -5077,6 +5097,7 @@ impl App {
         let Ok(saved) = s.load_room(id) else { return };
         let now = unix_now();
         for (m, updated) in saved {
+            self.next_id = self.next_id.max(m.id + 1);
             if self.idx(m.id).is_none() {
                 let stopped = m.stopped;
                 let mut t = Thread::new(m, Vec::new(), false);
@@ -5093,11 +5114,14 @@ impl App {
     /// row in the list (not a lane beside the room).
     pub fn fork_room(&mut self, i: usize) {
         self.ensure_loaded(i);
-        let title = self.threads[self.root_of(i)].meta.title.clone();
+        let root = &self.threads[self.root_of(i)].meta;
+        let title = root.title.clone();
+        let folder = root.folder;
         match self.open_lane_at(i, true, None, None, true) {
             Ok(j) => {
                 let t = &mut self.threads[j];
                 t.meta.parent = None;
+                t.meta.folder = folder;
                 t.meta.title = format!("{title} · fork");
                 self.split = None;
                 self.left = None;
@@ -5147,6 +5171,7 @@ impl App {
                 self.ensure_loaded(i);
                 self.copy_last();
             }
+            "folder" => self.open_folders(Folders::Move(self.threads[i].meta.id)),
             "archive" => self.remove_room(i, true),
             "delete" => self.remove_room(i, false),
             _ => {}
@@ -5369,6 +5394,7 @@ impl App {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -5797,6 +5823,7 @@ impl App {
                 drive: None,
                 standing: None,
                 helper: true,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -6475,6 +6502,7 @@ impl App {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t = Thread::new(meta, blocks, true);
         if f.when > 0 {
@@ -6943,6 +6971,12 @@ impl App {
                 self.secret_buf.push_str(s.trim());
                 self.dirty = true;
             }
+            Event::Paste(s) if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) => {
+                let m = self.menu.as_mut().unwrap();
+                m.query.push_str(&s.trim().replace(['\r', '\n'], " "));
+                m.sel = 0;
+                m.top = 0;
+            }
             Event::Paste(s) => {
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
                 // Dragging files into the terminal pastes their paths: they attach.
@@ -7006,6 +7040,10 @@ impl App {
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                        if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
+                            self.scroll_sidebar(-d);
+                            return;
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
                             Some(i) if matches!(self.view, View::Chat) || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
@@ -7061,9 +7099,16 @@ impl App {
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
                         // Right-click a room: its menu, where you clicked.
-                        let room = self.hits.iter().rev().find(|(r, h)| hit(r) && matches!(h, Hit::Focus(_))).map(|p| p.1.clone());
+                        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+                            return;
+                        }
+                        let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
+                            .or_else(|| self.hits.iter().rev().find_map(|(r, h)| match h {
+                                Hit::Focus(i) if hit(r) => Some(*i),
+                                _ => None,
+                            }));
                         self.room_menu = match room {
-                            Some(Hit::Focus(i)) if i < self.threads.len() => {
+                            Some(i) if i < self.threads.len() => {
                                 let r = self.root_of(i);
                                 Some(RoomMenu { room: self.threads[r].meta.id, x: m.column, y: m.row, sel: 0, confirm: false })
                             }
@@ -7206,6 +7251,9 @@ impl App {
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+            return self.menu_key(k);
         }
         if self.app_key(k) {
             return;
@@ -7482,6 +7530,299 @@ impl App {
         }
     }
 
+    fn scroll_sidebar(&mut self, d: isize) {
+        let first = self.side_scroll.unwrap_or(self.side_first);
+        self.side_scroll = Some(first.saturating_add_signed(d).min(self.side_max));
+        self.dirty = true;
+    }
+
+    fn open_folders(&mut self, page: Folders) {
+        self.welcome = false;
+        self.view = View::Chat;
+        self.open_menu(MenuKind::Folders(page));
+    }
+
+    fn folder_data(&self, page: Folders, query: &str) -> MenuData {
+        let open = |label: &str, detail: &str, page| Item::new(label, detail, Act::Folders(page));
+        let folder = |id| self.folders.iter().find(|f| f.id == id);
+        let detail = |f: &Folder| f.cwd.as_ref().map_or_else(|| "Chat folder".into(), |p| p.display().to_string());
+        let new = || open("+ New folder…", "Create a chat folder or link a project directory", Folders::New);
+        let mut items = Vec::new();
+        let mut filter = true;
+        let placeholder = match page {
+            Folders::List => {
+                items.push(new());
+                if let Some(t) = self.threads.get(self.root_of(self.focus)) {
+                    items.push(open("Move this chat…", "Choose a folder for the current chat", Folders::Move(t.meta.id)));
+                }
+                items.extend(self.folders.iter().map(|f| Item::new(&f.name, detail(f), Act::Folders(Folders::Open(f.id)))));
+                "Find a folder…".into()
+            }
+            Folders::New => {
+                items.push(open("Chat folder", "Group chats without linking a directory", Folders::Name(None)));
+                items.push(open("Project folder", "Open new and existing chats for a directory", Folders::Path(None)));
+                "Choose a folder type…".into()
+            }
+            Folders::Open(id) => {
+                if let Some(f) = folder(id) {
+                    items.push(open("+ New chat…", &detail(f), Folders::Agents(id)));
+                    items.push(open("Rename folder…", "", Folders::Name(Some(id))));
+                    if f.cwd.is_some() {
+                        items.push(Item::new("Add existing Kiln chats", "Find ungrouped chats from this directory", Act::FolderCollect(id)));
+                        items.push(open("Change project directory…", "Only new chats use the new directory", Folders::Path(Some(id))));
+                    }
+                    items.push(Item::new(if f.collapsed { "Expand in sidebar" } else { "Collapse in sidebar" }, "", Act::FolderToggle(id)));
+                    items.push(open("Remove folder…", "Keep all chats", Folders::Remove(id)));
+                    let mut rooms: Vec<_> = self.top().into_iter().filter(|&i| self.threads[i].meta.folder == Some(id)).collect();
+                    rooms.sort_by_key(|&i| std::cmp::Reverse((self.threads[i].updated, self.threads[i].since)));
+                    items.extend(rooms.into_iter().map(|i| {
+                        let t = &self.threads[i];
+                        Item::new(&t.meta.title, t.meta.kind.name(), Act::Focus(i)).dot(self.pal.hue(&t.meta.kind))
+                    }));
+                    format!("{} · find a chat or action…", f.name)
+                } else {
+                    "Folder not found".into()
+                }
+            }
+            Folders::Agents(id) => {
+                items.extend(self.ready_agents().into_iter().map(|a| {
+                    Item::new(&a, "", Act::FolderStart(id, a.clone())).dot(self.agent_hue(&a))
+                }));
+                match (folder(id), items.is_empty()) {
+                    (_, true) => "No agents installed".into(),
+                    (Some(f), false) => format!("Choose an agent for {}…", f.name),
+                    (None, false) => "Folder not found".into(),
+                }
+            }
+            Folders::Move(room) => {
+                let current = self.idx(room).and_then(|i| self.threads[i].meta.folder);
+                if current.is_some() {
+                    items.push(Item::new("No folder", "Take this chat out of its folder", Act::FolderMove(room, None)));
+                }
+                items.extend(self.folders.iter().map(|f| {
+                    Item::new(&f.name, detail(f), Act::FolderMove(room, Some(f.id)))
+                        .hint(if current == Some(f.id) { "current" } else { "" })
+                }));
+                if items.is_empty() {
+                    items.push(new());
+                }
+                "Move chat · its working directory stays the same".into()
+            }
+            Folders::Name(id) => {
+                filter = false;
+                items.push(Item::new(if id.is_some() { "Save name" } else { "Create chat folder" }, "", Act::FolderName(id, query.into())));
+                match id.and_then(folder) {
+                    Some(f) => format!("New name for {}…", f.name),
+                    None => "Type a folder name…".into(),
+                }
+            }
+            Folders::Path(id) => {
+                filter = false;
+                items.push(Item::new(if id.is_some() { "Save directory" } else { "Create project folder" }, "", Act::FolderPath(id, query.into())));
+                if id.is_none() {
+                    let cwd = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).display().to_string();
+                    items.push(Item::new("Use current directory", &cwd, Act::FolderPath(None, cwd.clone())));
+                }
+                "Paste or type a project directory (e.g. ~/projects/app)…".into()
+            }
+            Folders::Remove(id) => {
+                items.push(Item::new("Remove folder only", "Chats become ungrouped; no files or messages are deleted", Act::FolderRemove(id)));
+                folder(id).map_or_else(|| "Remove folder?".into(), |f| format!("Remove {}?", f.name))
+            }
+        };
+        if filter {
+            items = menu::filter(items, query);
+        }
+        MenuData {
+            items,
+            placeholder,
+            keys: vec![("↵".into(), "select".into()), ("↑↓".into(), "move".into()), ("esc".into(), "close".into())],
+            ..Default::default()
+        }
+    }
+
+    fn folder_input_error(&mut self, page: Folders, query: &str, error: impl Into<String>) {
+        self.open_folders(page);
+        if let Some(m) = self.menu.as_mut() {
+            m.query = query.to_string();
+        }
+        self.say(error);
+    }
+
+    fn save_folder_name(&mut self, id: Option<i64>, name: &str) {
+        let name = name.trim();
+        let res = if name.is_empty() || name.chars().any(char::is_control) {
+            Err("enter a folder name".into())
+        } else if self.folders.iter().any(|f| Some(f.id) != id && f.name.eq_ignore_ascii_case(name)) {
+            Err("a folder with that name already exists".into())
+        } else if let Some(id) = id {
+            self.update_folder(id, |f| f.name = name.to_string())
+        } else {
+            self.add_folder(name.to_string(), None).map(|_| ())
+        };
+        match res {
+            Ok(()) => self.say(format!("Folder: {name}")),
+            Err(e) => self.folder_input_error(Folders::Name(id), name, e),
+        }
+    }
+
+    fn save_folder_path(&mut self, id: Option<i64>, input: &str) {
+        let resolve = || {
+            let input = input.trim();
+            if input.is_empty() {
+                return None;
+            }
+            let path = if let Some(rel) = input.strip_prefix("~/") {
+                dirs::home_dir()?.join(rel)
+            } else if input == "~" {
+                dirs::home_dir()?
+            } else {
+                self.cwd.join(input)
+            };
+            let p = path.canonicalize().ok().filter(|p| p.is_dir()).or_else(|| {
+                let paths = dropped_paths(input)?;
+                (paths.len() == 1).then(|| self.cwd.join(&paths[0]).canonicalize().ok()).flatten().filter(|p| p.is_dir())
+            })?;
+            p.to_str()?;
+            Some(p)
+        };
+        let Some(cwd) = resolve() else {
+            return self.folder_input_error(Folders::Path(id), input, "choose an existing directory");
+        };
+        let result = if let Some(id) = id {
+            self.update_folder(id, |f| f.cwd = Some(cwd))
+                .map(|()| self.say("Project directory saved · existing chats unchanged"))
+        } else {
+            let base = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("Project");
+            let mut name = provider::one_line(base, 60);
+            let mut suffix = 2;
+            while self.folders.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            self.add_folder(name, Some(cwd)).map(|id| self.collect_project_chats(id))
+        };
+        if let Err(e) = result {
+            self.folder_input_error(Folders::Path(id), input, e);
+        }
+    }
+
+    fn add_folder(&mut self, name: String, cwd: Option<PathBuf>) -> Result<i64, String> {
+        let id = match &self.store {
+            Some(s) => s.add_folder(&name, cwd.as_deref()).map_err(|e| format!("couldn't create folder: {e}"))?,
+            None => self.folders.last().map_or(1, |f| f.id + 1),
+        };
+        self.folders.push(Folder { id, name, cwd, collapsed: false });
+        self.open_folders(Folders::Open(id));
+        Ok(id)
+    }
+
+    fn collect_project_chats(&mut self, folder: i64) {
+        let Some(dir) = self.folders.iter().find(|f| f.id == folder).and_then(|f| f.cwd.as_deref()) else { return };
+        let ids = match &mut self.store {
+            Some(s) => match s.collect_project_chats(folder) {
+                Ok(ids) => ids,
+                Err(e) => return self.say(format!("couldn't add existing chats: {e}")),
+            },
+            None => self.threads.iter().filter(|t| {
+                t.meta.parent.is_none() && t.meta.folder.is_none() && crate::store::project_contains(dir, &t.meta.cwd)
+            }).map(|t| t.meta.id).collect(),
+        };
+        for &id in &ids {
+            if self.idx(id).is_none() {
+                self.load_room_into_memory(id);
+            }
+            if let Some(i) = self.idx(id) {
+                self.threads[i].meta.folder = Some(folder);
+            }
+        }
+        self.side_scroll = None;
+        self.open_folders(Folders::Open(folder));
+        self.say(match ids.len() {
+            0 => "No ungrouped Kiln chats for this directory".into(),
+            1 => "Added 1 existing chat".into(),
+            n => format!("Added {n} existing chats"),
+        });
+    }
+
+    fn update_folder(&mut self, id: i64, update: impl FnOnce(&mut Folder)) -> Result<(), String> {
+        let f = self.folders.iter_mut().find(|f| f.id == id).ok_or("folder no longer exists")?;
+        let mut next = f.clone();
+        update(&mut next);
+        if let Some(s) = &self.store {
+            s.update_folder(&next).map_err(|e| format!("couldn't update folder: {e}"))?;
+        }
+        *f = next;
+        Ok(())
+    }
+
+    fn toggle_folder(&mut self, id: i64) {
+        if let Err(e) = self.update_folder(id, |f| f.collapsed = !f.collapsed) {
+            self.say(e);
+        }
+    }
+
+    fn remove_folder(&mut self, id: i64) {
+        if let Some(s) = &mut self.store {
+            if let Err(e) = s.remove_folder(id) {
+                return self.say(format!("couldn't remove folder: {e}"));
+            }
+        }
+        self.folders.retain(|f| f.id != id);
+        for t in &mut self.threads {
+            if t.meta.folder == Some(id) {
+                t.meta.folder = None;
+            }
+        }
+        self.say("Folder removed · chats kept");
+    }
+
+    fn move_room_to_folder(&mut self, id: ThreadId, folder: Option<i64>) {
+        let Some(i) = self.idx(id).filter(|&i| self.threads[i].meta.parent.is_none()) else {
+            return self.say("chat no longer exists");
+        };
+        if let Some(folder) = folder {
+            let Some(f) = self.folders.iter().find(|f| f.id == folder) else {
+                return self.say("folder no longer exists");
+            };
+            if let Some(dir) = &f.cwd {
+                let cwd = &self.threads[i].meta.cwd;
+                let same_project = cwd.canonicalize().ok().is_some_and(|cwd| cwd.starts_with(dir))
+                    || crate::todo::project_of(cwd) == crate::todo::project_of(dir);
+                if !same_project {
+                    return self.say("This chat works in another directory. Use a chat folder, or start a new chat in this project.");
+                }
+            }
+        }
+        if let Some(s) = &self.store {
+            if let Err(e) = s.set_room_folder(id, folder) {
+                return self.say(format!("couldn't move chat: {e}"));
+            }
+        }
+        self.threads[i].meta.folder = folder;
+        self.side_scroll = None;
+        self.say(if folder.is_some() { "Chat moved · working directory unchanged" } else { "Chat moved out of folder" });
+    }
+
+    fn start_folder_room(&mut self, id: i64, agent: &str) {
+        let Some(f) = self.folders.iter().find(|f| f.id == id) else {
+            return self.say("folder no longer exists");
+        };
+        let cwd = f.cwd.clone();
+        if let Some(path) = cwd.as_ref().filter(|p| !p.is_dir()) {
+            return self.say(format!("Project directory not found: {} · use … to change it", path.display()));
+        }
+        let Some(kind) = self.parse_kind(agent) else {
+            return self.say(format!("no agent called {agent}"));
+        };
+        if f.collapsed {
+            self.toggle_folder(id);
+        }
+        self.welcome = false;
+        self.new_thread_with(kind, None, None, false, false, cwd, Some(id));
+        self.open_model_menu_for(agent);
+    }
+
     fn open_menu(&mut self, kind: MenuKind) {
         let mut m = Menu::new(kind);
         if kind == MenuKind::Model {
@@ -7566,6 +7907,7 @@ impl App {
             MenuKind::Import => self.import_data(m),
             MenuKind::Archived => self.archived_data(m),
             MenuKind::Search => self.search_data(m),
+            MenuKind::Folders(page) => self.folder_data(page, &m.query),
         }
     }
 
@@ -7678,7 +8020,8 @@ impl App {
             let evolve_cmd = if self.auto_evolve { "evolve off" } else { "evolve on" };
             items.push(Item::new(evolve_label, "toggle automatic self-evolution after turns", Act::Run(evolve_cmd.into())));
         }
-        let acts: [(&str, &str, &str, Act); 24] = [
+        let acts: [(&str, &str, &str, Act); 25] = [
+            ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("Search transcripts…", "search messages across active and archived rooms", "^f", Act::Run("search".into())),
             ("Evolve harness now", "run Harness² self-evolution on this room", "/evolve now", Act::Run("evolve now".into())),
@@ -8024,6 +8367,14 @@ impl App {
             Act::Run(s) => self.slash(&s),
             Act::Focus(i) => self.set_focus(i),
             Act::OpenModels => self.open_menu(MenuKind::Model),
+            Act::Folders(page) => self.open_folders(page),
+            Act::FolderName(id, name) => self.save_folder_name(id, &name),
+            Act::FolderPath(id, path) => self.save_folder_path(id, &path),
+            Act::FolderStart(id, agent) => self.start_folder_room(id, &agent),
+            Act::FolderCollect(id) => self.collect_project_chats(id),
+            Act::FolderMove(room, folder) => self.move_room_to_folder(room, folder),
+            Act::FolderToggle(id) => self.toggle_folder(id),
+            Act::FolderRemove(id) => self.remove_folder(id),
             Act::Import(i) => self.open_import(i),
             Act::Restore(id) => self.restore_room(id),
             Act::Model(agent, id) => self.use_model(&agent, &id, effort),
@@ -8279,7 +8630,7 @@ impl App {
         if !same {
             let Some(kind) = self.parse_kind(agent) else { return };
             if self.threads.is_empty() {
-                self.new_thread_with(kind, model, effort, false, false, None);
+                self.new_thread_with(kind, model, effort, false, false, None, None);
                 return;
             }
             let i = self.focus;
@@ -8663,6 +9014,9 @@ impl App {
                 self.slash(&c)
             }
             Hit::RoomAct(k) => self.room_act(k),
+            Hit::Folders(page) => self.open_folders(page),
+            Hit::FolderToggle(id) => self.toggle_folder(id),
+            Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
             Hit::DockNew => self.open_dock(),
             Hit::Fold { room, block } => {
@@ -9097,6 +9451,15 @@ impl App {
         match menu::command(cmd).unwrap_or(cmd) {
             "agent" => self.standing_cmd(&args),
             "connect" => self.connect_cmd(&args),
+            "folder" => match rest.as_str() {
+                "" => self.open_folders(Folders::List),
+                "new" => self.open_folders(Folders::New),
+                "move" => match self.threads.get(self.root_of(self.focus)) {
+                    Some(t) => self.open_folders(Folders::Move(t.meta.id)),
+                    None => self.say("open a chat first"),
+                },
+                _ => self.say("use /folder, /folder new, or /folder move"),
+            },
             "new" => {
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);
@@ -9162,12 +9525,13 @@ impl App {
                 let note = args[1..].join(" ");
                 let from = src.meta.kind.name().to_string();
                 let cwd = src.meta.cwd.clone();
+                let folder = self.threads[self.root_of(self.focus)].meta.folder;
                 let tail = transcript(src, 4_000);
                 // The whole transcript goes in a file the new agent reads;
                 // only the recent tail is pasted, so a long room can't blow
                 // the target's context in one message.
                 let file = self.export(false);
-                let i = self.new_thread(k, None, false, false, Some(cwd));
+                let i = self.new_thread_with(k, None, None, false, false, Some(cwd), folder);
                 self.threads[i].meta.title = format!("← {from}: {}", if note.is_empty() { "continue" } else { &note });
                 let full = file.map(|p| format!("The full transcript is in {}; read it first.\n\n", p.display())).unwrap_or_default();
                 let prompt = format!(
@@ -9969,6 +10333,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         }
     }
 
@@ -10103,6 +10468,11 @@ mod tests {
             dock_sel: 0,
             dock_details: false,
             side_order: Vec::new(),
+            side_list: None,
+            side_first: 0,
+            side_max: 0,
+            side_scroll: None,
+            folders: Vec::new(),
             archived: Vec::new(),
             last_input: Instant::now(),
             emblem: None,
@@ -10227,6 +10597,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -10307,6 +10678,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -10777,6 +11149,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         store.save(&make_meta(1, "active room", &wt_active, "kiln/t1"), &[], None).unwrap();
         store.save(&make_meta(2, "archived room", &wt_archived, "kiln/t2"), &[], None).unwrap();
@@ -10913,6 +11286,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -10968,6 +11342,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -11087,6 +11462,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -11231,6 +11607,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t2 = Thread::new(empty_meta, Vec::new(), true);
         t2.tx = Some(tx2);
@@ -11269,6 +11646,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t3 = Thread::new(active_meta, vec![Block::User("earlier turn".into())], true);
         t3.tx = Some(tx3);
@@ -11931,6 +12309,176 @@ index 111..222 100644
         assert!(app.menu.is_none());
         assert_eq!(app.threads.len(), 2);
         assert_eq!(app.threads[1].meta.kind, Kind::Claude);
+    }
+
+    #[tokio::test]
+    async fn folder_picker_starts_chats_in_the_selected_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("kiln.db");
+        let launch = tmp.path().canonicalize().unwrap();
+        let final_project = launch.join("Final Project");
+        let other_project = launch.join("Another project");
+        std::fs::create_dir(&final_project).unwrap();
+        std::fs::create_dir(&other_project).unwrap();
+        let (mut app, _) = test_app(launch.clone());
+        app.store = Some(Store::at(db.clone()).unwrap());
+        app.installed = vec![("folder-test".into(), true)];
+        app.agents.insert("folder-test".into(), vec![launch.join("no-test-binary").display().to_string()]);
+        app.discovering.insert("folder-test".into());
+
+        app.input = "unsent draft".into();
+        app.cursor = app.input.len();
+        app.click(Hit::Folders(Folders::New), 0, 0);
+        app.menu_click(1);
+        assert!(matches!(app.menu.as_ref().unwrap().kind, MenuKind::Folders(Folders::Path(None))));
+        app.on_event(Event::Paste(format!("\"{}\"", final_project.display())));
+        assert_eq!(app.input, "unsent draft");
+        app.menu_click(0);
+        let project = app.folders[0].id;
+        assert_eq!(app.folders[0].name, "Final Project");
+        assert_eq!(app.folders[0].cwd.as_deref(), Some(final_project.as_path()));
+        app.menu_click(0);
+        app.menu_click(0);
+        let id = app.focused().unwrap().meta.id;
+        assert_eq!(app.focused().unwrap().meta.folder, Some(project));
+        assert_eq!(app.prepare_spec(app.focus).cwd, final_project);
+        assert_eq!(app.menu.as_ref().unwrap().kind, MenuKind::Model);
+
+        app.slash("folder new");
+        app.menu_click(0);
+        app.on_event(Event::Paste("Research notes".into()));
+        app.menu_click(0);
+        let notes = app.folders[1].id;
+        app.menu_click(0);
+        app.menu_click(0);
+        let notes_room = app.focused().unwrap().meta.id;
+        assert_eq!(app.prepare_spec(app.focus).cwd, launch);
+        assert_eq!(app.focused().unwrap().meta.folder, Some(notes));
+
+        app.move_room_to_folder(notes_room, Some(project));
+        assert_eq!(app.focused().unwrap().meta.folder, Some(notes));
+
+        app.save_folder_path(None, other_project.to_str().unwrap());
+        let other = app.folders[2].id;
+        app.start_folder_room(other, "folder-test");
+        assert_eq!(app.prepare_spec(app.focus).cwd, other_project);
+        assert_eq!(app.focused().unwrap().meta.folder, Some(other));
+        app.set_focus(app.idx(id).unwrap());
+        assert_eq!(app.prepare_spec(app.focus).cwd, final_project);
+
+        std::fs::rename(&other_project, launch.join("Moved project")).unwrap();
+        let count = app.threads.len();
+        app.start_folder_room(other, "folder-test");
+        assert_eq!(app.threads.len(), count, "never start in the launch directory as a fallback");
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s.contains("Project directory not found")));
+        app.toggle_folder(project);
+        app.save_all();
+        let saved = Store::at(db).unwrap();
+        assert!(saved.folders().unwrap()[0].collapsed);
+        assert_eq!(saved.load_room(id).unwrap()[0].0.cwd, final_project);
+        assert_eq!(saved.load_room(id).unwrap()[0].0.folder, Some(project));
+    }
+
+    #[tokio::test]
+    async fn linking_project_opens_existing_chat_history_from_another_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = tmp.path().canonicalize().unwrap();
+        let db = launch.join("kiln.db");
+        let project = launch.join("Capstone");
+        let subdir = project.join("src");
+        let nested_repo = project.join("other-repo");
+        let other = launch.join("Capstone-notes");
+        for dir in [&subdir, &nested_repo.join(".git"), &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut s = Store::at(db.clone()).unwrap();
+        let notes = s.add_folder("Notes", None).unwrap();
+        let mut old = test_meta(1, "Original chat", None, None);
+        old.cwd = subdir.clone();
+        old.session = Some("original-session".into());
+        s.save_at(&old, &[Block::User("original question".into()), Block::Assistant("original answer".into())], Some(0), 10).unwrap();
+        let mut lane = test_meta(2, "Side chat", Some(old.id), Some("Side chat"));
+        lane.cwd = subdir.clone();
+        s.save_at(&lane, &[Block::User("lane history".into())], Some(0), 11).unwrap();
+        for (id, cwd, folder) in [(3, &project, Some(notes)), (4, &project, None), (5, &nested_repo, None)] {
+            let mut m = test_meta(id, "Other chat", None, None);
+            m.cwd = cwd.clone();
+            m.folder = folder;
+            s.save_at(&m, &[Block::User("other question".into())], Some(0), id + 10).unwrap();
+        }
+        s.set_archived(4, true).unwrap();
+        for id in 6..=45 {
+            let mut m = test_meta(id, "Another project chat", None, None);
+            m.cwd = other.clone();
+            s.save_at(&m, &[Block::User("unrelated".into())], Some(0), id + 10).unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), launch.clone(), tx.clone(), Some(s));
+        assert!(app.idx(old.id).is_none(), "the old chat is outside the recent list");
+        app.save_folder_path(None, project.to_str().unwrap());
+        let folder = app.folders.last().unwrap().id;
+        let menu = app.folder_data(Folders::Open(folder), "Original chat");
+        assert_eq!(menu.items.len(), 1);
+        app.act(menu.items[0].act.clone(), None);
+        let room = app.focused().unwrap();
+        assert_eq!(room.meta.id, old.id);
+        assert_eq!(room.meta.cwd, subdir);
+        assert_eq!(room.meta.session, old.session);
+        assert_eq!(room.updated, 10);
+        assert!(matches!(&room.blocks[..], [Block::User(q), Block::Assistant(a)] if q == "original question" && a == "original answer"));
+        let lane = app.idx(lane.id).unwrap();
+        app.ensure_loaded(lane);
+        assert!(matches!(&app.threads[lane].blocks[..], [Block::User(s)] if s == "lane history"));
+        assert_eq!(app.threads[app.idx(45).unwrap()].meta.folder, None);
+
+        let s = app.store.as_mut().unwrap();
+        assert_eq!(s.load_room(3).unwrap()[0].0.folder, Some(notes));
+        assert_eq!(s.archived().unwrap()[0].0, 4);
+        assert_eq!(s.load_room(4).unwrap()[0].0.folder, None);
+        assert_eq!(s.load_room(5).unwrap()[0].0.folder, None);
+        let mut later = test_meta(46, "Later chat", None, None);
+        later.cwd = project;
+        s.save_at(&later, &[Block::User("later question".into())], Some(0), 56).unwrap();
+        let menu = app.folder_data(Folders::Open(folder), "Add existing Kiln chats");
+        assert_eq!(menu.items.len(), 1);
+        app.act(menu.items[0].act.clone(), None);
+        assert_eq!(app.threads[app.idx(later.id).unwrap()].meta.folder, Some(folder));
+        assert!(app.next_id > later.id);
+        app.save_all();
+        drop(app);
+
+        let mut app = App::new(Pal::night(), launch, tx, Some(Store::at(db).unwrap()));
+        let menu = app.folder_data(Folders::Open(folder), "Original chat");
+        app.act(menu.items[0].act.clone(), None);
+        let room = app.focused().unwrap();
+        assert_eq!(room.meta.folder, Some(folder));
+        assert!(matches!(&room.blocks[..], [Block::User(_), Block::Assistant(a)] if a == "original answer"));
+    }
+
+    #[tokio::test]
+    async fn moving_chat_changes_neither_agent_session_directory_nor_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        let mut meta = test_meta(1, "My chat", None, None);
+        meta.cwd = tmp.path().to_path_buf();
+        meta.session = Some("saved-provider-session".into());
+        app.threads.push(Thread::new(meta, vec![Block::User("old question".into())], true));
+        app.threads[0].updated = 200;
+        app.add_folder("Notes".into(), None).unwrap();
+        app.room_menu = Some(RoomMenu { room: 1, x: 0, y: 0, sel: 0, confirm: false });
+        app.room_menu_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.menu_click(0);
+        let room = &app.threads[0];
+        assert_eq!(room.meta.folder, Some(app.folders[0].id));
+        assert_eq!(room.meta.session.as_deref(), Some("saved-provider-session"));
+        assert_eq!(room.meta.cwd, tmp.path());
+        assert_eq!(room.updated, 200);
+        assert!(matches!(&room.blocks[..], [Block::User(s)] if s == "old question"));
+
+        app.remove_folder(app.folders[0].id);
+        assert_eq!(app.threads[0].meta.folder, None);
+        assert_eq!(app.threads.len(), 1);
     }
 
     #[tokio::test]
