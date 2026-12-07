@@ -316,6 +316,83 @@ pub fn place(t: f32, stage: (f32, f32, f32), emblem: Option<(f32, f32, f32)>) ->
     (cx - W * 0.5 * s, cy - H * 0.5 * s, s, alpha * fade_in)
 }
 
+/// Shared kiln forging animation stage used by both `kiln update` CLI and the in-app update overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn render_forge(
+    buf: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    pal: &crate::theme::Pal,
+    clock: f32,
+    progress: f32,
+    title: &str,
+    detail: &str,
+    hint: &str,
+) {
+    use ratatui::style::{Modifier, Style};
+    use unicode_width::UnicodeWidthStr;
+
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let night = crate::scene::is_night(pal.ground);
+    let ground = pix::of(pal.ground);
+    let p = progress.clamp(0.0, 1.0);
+    // Heat the kiln smoothly from brick glow to roaring forge fire with `progress`.
+    let fire_t = 1.95 + p * 1.45;
+    let kiln_h = area.height.saturating_sub(7).max(6);
+    let (wp, hp) = (area.width as f32, kiln_h as f32 * 2.0);
+    let s = (wp / W).min(hp / H) * 0.72;
+    let ox = wp * 0.5 - W * 0.5 * s;
+    let oy = hp * 0.50 - H * 0.5 * s;
+    let mut c = Canvas::new(area.width, kiln_h);
+    paint(
+        &mut c,
+        &Frame { t: fire_t, clock, ox, oy, s, night, alpha: 1.0, stars: 0.7, earth: 1.0 },
+    );
+    // Forge sparks swirling up around the kiln neck as progress climbs.
+    let n = (10.0 + p * 26.0) as i32;
+    let ring_r = (36.0 * s).max(8.0);
+    for i in 0..n {
+        let ang = clock * (1.2 + (i % 3) as f32 * 0.35) + i as f32 * std::f32::consts::TAU / n as f32;
+        let lift = ((clock * 0.65 + hash(i, 19)) % 1.0) * 14.0 * s;
+        let sx = wp * 0.5 + ang.cos() * (ring_r + lift * 0.3);
+        let sy = hp * 0.52 + ang.sin() * ring_r * 0.35 - lift;
+        if sy >= 0.0 && sy < hp {
+            let glow = (0.35 + 0.65 * p) * (0.5 + 0.5 * (clock * 5.0 + i as f32).sin());
+            let col = lerp(pix::rgb(0xFF9640), pix::rgb(0xFFE7B8), hash(i, 29));
+            c.spark(Spark { x: sx * 2.0, y: sy * 2.0, color: col, a: glow });
+        }
+    }
+    c.blit(buf, (area.x, area.y), ground, 1.0);
+
+    // Status typography + gauge centered beneath the kiln.
+    let cy = area.y + kiln_h;
+    let base = Style::new().bg(pal.ground);
+    let put_centered = |buf: &mut ratatui::buffer::Buffer, row: u16, text: &str, style: Style| {
+        if row >= area.bottom() || text.is_empty() {
+            return;
+        }
+        let max_w = area.width.saturating_sub(4) as usize;
+        let tw = text.width().min(max_w);
+        let x = area.x + area.width.saturating_sub(tw as u16) / 2;
+        let shown: String = text.chars().take(max_w).collect();
+        buf.set_string(x, row, shown, style);
+    };
+    put_centered(buf, cy, title, base.fg(pal.ink).add_modifier(Modifier::BOLD));
+    if cy + 2 < area.bottom() {
+        let gauge_w = area.width.saturating_sub(14).clamp(16, 40) as usize;
+        let fill = ((p * gauge_w as f32).round() as usize).min(gauge_w);
+        let pct = format!(" {:>3}%", (p * 100.0).round() as u32);
+        let total = gauge_w + pct.len();
+        let gx = area.x + area.width.saturating_sub(total as u16) / 2;
+        buf.set_string(gx, cy + 2, "━".repeat(fill), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        buf.set_string(gx + fill as u16, cy + 2, "─".repeat(gauge_w - fill), base.fg(pal.wall));
+        buf.set_string(gx + gauge_w as u16, cy + 2, pct, base.fg(pal.dim));
+    }
+    put_centered(buf, cy + 4, detail, base.fg(pal.dim));
+    put_centered(buf, cy + 5, hint, base.fg(pal.dim));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +416,22 @@ mod tests {
         let mouth = c.px[(58 * 120) + 60];
         assert!(mouth[0] > mouth[2] + 0.2, "{mouth:?}");
         assert!(!c.sparks.is_empty());
+    }
+
+    #[test]
+    fn forge_renders_progress_and_title() {
+        let pal = crate::theme::Pal::night();
+        let area = ratatui::layout::Rect::new(0, 0, 70, 26);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+        render_forge(&mut buf, area, &pal, 1.8, 0.72, "forging kiln v0.2.0", "downloading release", "Esc close");
+        let text: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf.cell((x, y)).unwrap().symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("forging kiln v0.2.0"));
+        assert!(text.contains("72%"));
+        assert!(text.contains("Esc close"));
     }
 
     /// Renders the lit kiln for the README logo:

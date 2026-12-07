@@ -32,8 +32,22 @@ pub struct Look {
     pub twinkle: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mood {
+    Dusk,
+    Dawn,
+    Ember,
+    Storm,
+    Night,
+    Aurora,
+    Peaks,
+    Dunes,
+    Sea,
+}
+
 struct Preset {
     name: &'static str,
+    desc: &'static str,
     /// sky top, sky middle, horizon, cloud shadow, cloud light, cloud rim (sun side)
     sky: [u32; 6],
     /// Where the sun sits across the width (0..1).
@@ -41,14 +55,19 @@ struct Preset {
     /// How much of the sky is cloud (0..1).
     cover: f32,
     stars: bool,
+    mood: Mood,
 }
 
-const PRESETS: [Preset; 5] = [
-    Preset { name: "dusk", sky: [0x2A2656, 0x6858A6, 0xE69A7C, 0x463A74, 0xFFCB8C, 0xF2837A], sun_x: 0.52, cover: 0.62, stars: false },
-    Preset { name: "dawn", sky: [0x1C2A58, 0x5876B4, 0xF0B9A2, 0x4F5A8C, 0xFFE4C4, 0xF6A4B2], sun_x: 0.30, cover: 0.55, stars: false },
-    Preset { name: "ember", sky: [0x24162A, 0x642A46, 0xEE7438, 0x441E34, 0xFFB45E, 0xFF6848], sun_x: 0.68, cover: 0.66, stars: false },
-    Preset { name: "storm", sky: [0x141A28, 0x323E58, 0x8A90A8, 0x283044, 0xC6CEE2, 0x98A6C6], sun_x: 0.42, cover: 0.78, stars: false },
-    Preset { name: "night", sky: [0x0A0E1E, 0x18224A, 0x3C3C6C, 0x1A2042, 0x8A96C8, 0x6C7AB2], sun_x: 0.74, cover: 0.48, stars: true },
+const PRESETS: [Preset; 9] = [
+    Preset { name: "dusk", desc: "violet twilight and peach cloud rims", sky: [0x2A2656, 0x6858A6, 0xE69A7C, 0x463A74, 0xFFCB8C, 0xF2837A], sun_x: 0.52, cover: 0.62, stars: false, mood: Mood::Dusk },
+    Preset { name: "dawn", desc: "soft blue morning and rose mist", sky: [0x1C2A58, 0x5876B4, 0xF0B9A2, 0x4F5A8C, 0xFFE4C4, 0xF6A4B2], sun_x: 0.30, cover: 0.55, stars: false, mood: Mood::Dawn },
+    Preset { name: "ember", desc: "warm copper and glowing kiln embers", sky: [0x24162A, 0x642A46, 0xEE7438, 0x441E34, 0xFFB45E, 0xFF6848], sun_x: 0.68, cover: 0.64, stars: false, mood: Mood::Ember },
+    Preset { name: "storm", desc: "slate thunderheads, lightning and rain", sky: [0x141A28, 0x323E58, 0x8A90A8, 0x283044, 0xC6CEE2, 0x98A6C6], sun_x: 0.42, cover: 0.78, stars: false, mood: Mood::Storm },
+    Preset { name: "night", desc: "deep indigo sky, crescent moon and stars", sky: [0x0A0E1E, 0x18224A, 0x3C3C6C, 0x1A2042, 0x8A96C8, 0x6C7AB2], sun_x: 0.74, cover: 0.46, stars: true, mood: Mood::Night },
+    Preset { name: "aurora", desc: "polar night with swaying northern lights", sky: [0x07131E, 0x0E3A4A, 0x3CE6B0, 0x13263E, 0x56F2BE, 0x8A78FF], sun_x: 0.48, cover: 0.44, stars: true, mood: Mood::Aurora },
+    Preset { name: "peaks", desc: "crisp alpine twilight over layered ridges", sky: [0x182442, 0x3A5886, 0xC9D8EE, 0x283B5E, 0xE6EEF8, 0x9EBEE8], sun_x: 0.36, cover: 0.52, stars: false, mood: Mood::Peaks },
+    Preset { name: "dunes", desc: "apricot desert sunset over rolling dunes", sky: [0x2C1820, 0x7A3C38, 0xF0A862, 0x4A2628, 0xFFD08C, 0xF48A5A], sun_x: 0.62, cover: 0.38, stars: false, mood: Mood::Dunes },
+    Preset { name: "sea", desc: "coastal cobalt sky and sunlit rolling surf", sky: [0x0B1F3A, 0x18527C, 0x6ECED8, 0x14385A, 0xA8EEEC, 0x74C8EA], sun_x: 0.28, cover: 0.48, stars: false, mood: Mood::Sea },
 ];
 
 /// Names of the built-in skies, in order.
@@ -63,6 +82,21 @@ pub fn by_name(n: &str) -> Option<u8> {
 
 pub fn name(v: u8) -> &'static str {
     PRESETS[v as usize % PRESETS.len()].name
+}
+
+/// Short description of a built-in sky, for menus.
+pub fn desc(n: &str) -> &'static str {
+    PRESETS.iter().find(|p| p.name == n).map_or("", |p| p.desc)
+}
+
+/// Next sky index after `v`, wrapping around.
+pub fn next_variant(v: u8) -> u8 {
+    ((v as usize + 1) % PRESETS.len()) as u8
+}
+
+/// Accent colour for one preset, used as a swatch dot in `/scene`.
+pub fn preview_color(v: u8) -> Color {
+    pix::to_color(pix::rgb(PRESETS[v as usize % PRESETS.len()].sky[2]))
 }
 
 /// The sky a room gets: picked from its id so each new chat differs from the
@@ -121,6 +155,10 @@ pub struct Scene {
     ground: Rgb,
     cover: f32,
     warm: f32,
+    mood: Mood,
+    pan: f32,
+    drift: f32,
+    seed: i32,
     layers: [Layer; 2],
     /// Full colour: a fine grain for texture. Otherwise ordered dither so the
     /// 256-colour palette doesn't band.
@@ -152,6 +190,10 @@ impl Scene {
             ground: pix::of(pal.ground),
             cover: pr.cover,
             warm: look.warm,
+            mood: pr.mood,
+            pan: look.pan,
+            drift: look.drift,
+            seed: s,
             layers: [
                 // Far: smaller, higher, slower.
                 Layer { sx: 24.0 * k, sy: 12.0 * k, off: look.pan * 0.05 + look.drift * 0.35, seed: 11 + s, band: (0.0, 0.85), shade: 0.0 },
@@ -198,8 +240,47 @@ impl Scene {
         let (dx, dy) = ((x - self.sun.0) / self.w, (y - self.sun.1) / self.h);
         let d2 = dx * dx * 3.0 + dy * dy * 9.0;
         let glow = (-d2 * 9.0).exp() * (0.55 + 0.45 * self.warm) + (-d2 * 1.6).exp() * 0.25;
-        col = lerp(col, lerp(low, rim, 0.4), glow.min(1.0) * 0.6);
+        let glow_k = if matches!(self.mood, Mood::Night | Mood::Aurora) { 0.18 } else { 0.60 };
+        col = lerp(col, lerp(low, rim, 0.4), glow.min(1.0) * glow_k);
+        match self.mood {
+            Mood::Aurora => {
+                let v = y / self.h;
+                let band = (-((v - 0.31) / 0.22).powi(2)).exp();
+                let u = x / self.w.max(1.0);
+                let wave = (u * 7.5 + self.drift * 0.45 + v * 3.2).sin() * 0.5 + 0.5;
+                let wave2 = (u * 12.0 - self.drift * 0.30 + 1.4).sin() * 0.5 + 0.5;
+                let curtain = (pix::noise(x / (self.w * 0.16).max(1.0) + self.drift * 0.14, v * 2.1, self.seed + 71) * 1.2 - 0.32).clamp(0.0, 1.0);
+                let veil = band * curtain * (0.30 + 0.45 * wave + 0.25 * wave2);
+                let ribbon = lerp(low, rim, wave * 0.65 + wave2 * 0.35);
+                col = lerp(col, ribbon, (veil * 0.82).clamp(0.0, 0.82));
+            }
+            Mood::Night => {
+                // Crescent moon high in clear evening sky with soft halo.
+                let (mx, my) = (self.w * 0.78, self.horizon * 0.36);
+                let mr = (self.h * 0.085).max(3.2);
+                let d_main = ((x - mx).powi(2) + ((y - my) * 0.95).powi(2)).sqrt();
+                let d_cut = ((x - (mx - mr * 0.42)).powi(2) + ((y - (my - mr * 0.22)) * 0.95).powi(2)).sqrt();
+                let halo = (-((d_main / mr) * 0.55).powi(2)).exp() * 0.24;
+                col = lerp(col, lit, halo);
+                if d_main < mr && d_cut > mr * 0.82 {
+                    let edge = ((mr - d_main) / 1.2).clamp(0.0, 1.0) * ((d_cut - mr * 0.82) / 1.2).clamp(0.0, 1.0);
+                    col = lerp(col, [0.95, 0.96, 1.0], ease(edge) * 0.92);
+                }
+            }
+            Mood::Dawn => {
+                let mist = (-((y - self.horizon) / (self.h * 0.14).max(1.0)).powi(2)).exp();
+                col = lerp(col, lit, mist * 0.32);
+            }
+            Mood::Ember => {
+                let hearth = (-((y - self.horizon * 1.05) / (self.h * 0.18).max(1.0)).powi(2)).exp();
+                col = lerp(col, rim, hearth * (0.28 + 0.16 * self.warm));
+            }
+            _ => {}
+        }
         for l in &self.layers {
+            if self.mood == Mood::Sea && y > self.horizon * 0.98 {
+                continue;
+            }
             let d = self.density(l, x, y);
             if d <= 0.0 {
                 continue;
@@ -224,9 +305,65 @@ impl Scene {
             // Soft edges: thin cloud lets the sky through.
             col = lerp(col, c, ease(d));
         }
+        // Landscape foregrounds and coastal ocean below horizon.
+        match self.mood {
+            Mood::Peaks => {
+                let u0 = x / self.w.max(1.0) + self.pan * 0.002;
+                let ridge0 = self.horizon * 0.78
+                    + (pix::noise(u0 * 4.5, 1.7, self.seed + 11) - 0.5) * self.h * 0.24
+                    - (u0 * 9.0 + 0.8).sin().abs() * self.h * 0.08;
+                if y >= ridge0 {
+                    let rim_k = (1.0 - (y - ridge0) / 3.2).clamp(0.0, 1.0);
+                    let m_far = lerp(shadow, self.sky[1], 0.45);
+                    col = lerp(m_far, lit, rim_k * 0.55);
+                }
+                let u1 = x / self.w.max(1.0) + self.pan * 0.006;
+                let ridge1 = self.horizon * 0.98
+                    + (pix::noise(u1 * 6.5, 3.1, self.seed + 41) - 0.5) * self.h * 0.22
+                    - (u1 * 13.0 + 2.2).cos().abs() * self.h * 0.06;
+                if y >= ridge1 {
+                    let rim_k = (1.0 - (y - ridge1) / 2.6).clamp(0.0, 1.0);
+                    let m_near = lerp(self.ground, shadow, 0.55);
+                    col = lerp(m_near, rim, rim_k * 0.45);
+                }
+            }
+            Mood::Dunes => {
+                let u0 = x / self.w.max(1.0) + self.pan * 0.002;
+                let d0 = self.horizon * 0.88 + (u0 * 5.2 + self.seed as f32 * 0.1).sin() * self.h * 0.085
+                    + (u0 * 2.4).cos() * self.h * 0.045;
+                if y >= d0 {
+                    let depth = ((y - d0) / (self.h * 0.18).max(1.0)).clamp(0.0, 1.0);
+                    let crest = (1.0 - (y - d0) / 3.0).clamp(0.0, 1.0);
+                    col = lerp(lerp(low, shadow, ease(depth) * 0.8), lit, crest * 0.65);
+                }
+                let u1 = x / self.w.max(1.0) + self.pan * 0.006;
+                let d1 = self.horizon * 1.04 + (u1 * 4.0 + 1.4).cos() * self.h * 0.09;
+                if y >= d1 {
+                    let depth = ((y - d1) / (self.h * 0.16).max(1.0)).clamp(0.0, 1.0);
+                    let slope = (-(u1 * 4.0 + 1.4).sin()).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                    let base = lerp(shadow, lerp(self.ground, shadow, 0.4), ease(depth));
+                    col = lerp(base, rim, (1.0 - depth) * slope * 0.65);
+                }
+            }
+            Mood::Sea => {
+                if y >= self.horizon {
+                    let d = ((y - self.horizon) / (self.h - self.horizon).max(1.0)).clamp(0.0, 1.0);
+                    let deep = lerp(self.sky[1], self.ground, 0.45);
+                    let mut water = lerp(lerp(self.sky[1], low, 0.45), deep, ease(d));
+                    let swell = (x * (0.14 - d * 0.05) + self.drift * 1.3 + y * 0.7).sin()
+                        + (x * 0.07 - self.drift * 0.8 + y * 0.35).cos() * 0.6;
+                    let crest = ((swell - 0.75) / 0.85).clamp(0.0, 1.0);
+                    let glint_path = (-((x - self.sun.0) / (self.w * (0.12 + d * 0.18)).max(1.0)).powi(2)).exp();
+                    water = lerp(water, lit, crest * 0.35 + glint_path * (0.28 + crest * 0.45));
+                    col = water;
+                }
+            }
+            _ => {}
+        }
         // Sink into the ground toward the bottom, so text sits on dark.
         let v = y / self.h;
-        lerp(col, self.ground, ease(((v - 0.48) / 0.52).clamp(0.0, 1.0)).powf(0.85) * 0.94)
+        let sink_start = if matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea) { 0.56 } else { 0.48 };
+        lerp(col, self.ground, ease(((v - sink_start) / (1.0 - sink_start)).clamp(0.0, 1.0)).powf(0.85) * 0.94)
     }
 
     /// Texture: a fine ordered grain in full colour, a proper dither otherwise.
@@ -307,8 +444,16 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
     let (px, clear) = (&data.0, &data.1);
     let ground = pix::of(pal.ground);
     let pr = &PRESETS[look.variant as usize % PRESETS.len()];
-    let stars = pr.stars && is_night(pal.ground);
+    let night_pal = is_night(pal.ground);
+    let stars = pr.stars && night_pal;
     let pan_far = look.pan * 0.03 + look.drift * 0.08;
+    let storm_flash = if pr.mood == Mood::Storm && night_pal {
+        let wave = (look.twinkle * 0.7).sin() * (look.twinkle * 2.9 + 1.3).cos();
+        if wave > 0.86 { ((wave - 0.86) / 0.14).powi(2) * 0.55 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let hz_cell = ((frame.height as f32) * horizon) as u16 + frame.y;
     let w = frame.width as usize;
     let region = region.intersection(frame);
     for y in region.top()..region.bottom() {
@@ -323,8 +468,16 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                 continue;
             }
             let cx = (x - frame.x) as usize;
-            let top = lerp(ground, px[row * w + cx], a);
-            let low = lerp(ground, px[(row + 1) * w + cx], a);
+            let mut top = lerp(ground, px[row * w + cx], a);
+            let mut low = lerp(ground, px[(row + 1) * w + cx], a);
+            if storm_flash > 0.0 {
+                let patch = pix::hash((x / 6) as i32 + (look.twinkle * 0.3) as i32, (y / 3) as i32);
+                if patch > 0.45 && y < hz_cell + 2 {
+                    let f = storm_flash * ((patch - 0.45) / 0.55) * a;
+                    top = lerp(top, pix::rgb(0xDCE6FF), f);
+                    low = lerp(low, pix::rgb(0xDCE6FF), f);
+                }
+            }
             if cell.symbol() != " " {
                 cell.set_bg(pix::to_color(lerp(top, low, 0.5)));
                 continue;
@@ -338,6 +491,49 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                 let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a;
                 let bg = lerp(top, low, 0.5);
                 cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(lerp(bg, pix::rgb(0xDDE4FF), b))).set_bg(pix::to_color(bg));
+            } else if pr.mood == Mood::Ember && night_pal && y + 1 >= hz_cell.saturating_sub(4) && y < frame.bottom().saturating_sub(2) {
+                let drift_y = y as i32 + (look.twinkle * 2.2) as i32;
+                let e = pix::hash(x as i32 * 3 + 5, drift_y * 5 + 11);
+                if e > 0.986 {
+                    let flicker = 0.45 + 0.55 * (look.twinkle * 4.0 + e * 40.0).sin().abs();
+                    let bit = [0x01, 0x04, 0x10, 0x40][(e * 399.0) as usize % 4];
+                    let bg = lerp(top, low, 0.5);
+                    let fg = lerp(bg, pix::rgb(0xFFAE52), flicker * a * 0.9);
+                    cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
+                } else if pix::to_color(top) == pix::to_color(low) {
+                    cell.set_bg(pix::to_color(top));
+                } else {
+                    cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
+                }
+            } else if pr.mood == Mood::Storm && night_pal && y < frame.bottom().saturating_sub(2) {
+                let fall = (y as i32 - (look.twinkle * 11.0) as i32).rem_euclid(19);
+                let col_r = (x as i32 + y as i32 / 2).rem_euclid(17);
+                let r = pix::hash(col_r * 7 + x as i32 / 17, fall + 19);
+                if r > 0.982 {
+                    let bg = lerp(top, low, 0.5);
+                    let fg = lerp(bg, pix::rgb(0x9FB2D6), 0.35 * a);
+                    cell.set_char(if r > 0.991 { '⡇' } else { '⠇' }).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
+                } else if pix::to_color(top) == pix::to_color(low) {
+                    cell.set_bg(pix::to_color(top));
+                } else {
+                    cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
+                }
+            } else if pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
+                let glint = pix::hash(x as i32 * 5 + (look.twinkle * 3.0) as i32, y as i32 * 13);
+                if glint > 0.988 {
+                    let sun_col = (frame.x as f32 + frame.width as f32 * pr.sun_x - x as f32).abs();
+                    if sun_col < frame.width as f32 * 0.16 {
+                        let bg = lerp(top, low, 0.5);
+                        let fg = lerp(bg, pix::rgb(0xD8FAFF), 0.72 * a);
+                        cell.set_char(if glint > 0.994 { '⠉' } else { '⠒' }).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
+                        continue;
+                    }
+                }
+                if pix::to_color(top) == pix::to_color(low) {
+                    cell.set_bg(pix::to_color(top));
+                } else {
+                    cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
+                }
             } else if pix::to_color(top) == pix::to_color(low) {
                 cell.set_bg(pix::to_color(top));
             } else {
@@ -381,5 +577,26 @@ mod tests {
         let a = Scene::new(area, &pal, Look::default(), 0.6);
         let b = Scene::new(area, &pal, Look { pan: 10.0, ..Look::default() }, 0.6);
         assert!(b.layers[1].off - a.layers[1].off > b.layers[0].off - a.layers[0].off);
+    }
+
+    #[test]
+    fn built_in_presets_include_new_landscapes_and_cycle() {
+        let all: Vec<&str> = names().collect();
+        for expected in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+            assert!(all.contains(&expected), "missing preset {expected}");
+            let idx = by_name(expected).expect("preset lookup");
+            assert_eq!(name(idx), expected);
+            assert!(!desc(expected).is_empty());
+        }
+        assert_eq!(next_variant((all.len() - 1) as u8), 0);
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 60, 20);
+        for preset in all {
+            let mut buf = Buffer::empty(area);
+            buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+            let variant = by_name(preset).unwrap();
+            paint(&mut buf, area, &pal, Look { variant, drift: 1.5, twinkle: 2.3, ..Look::default() }, 0.55, area, |_, _| 1.0);
+            assert_ne!(buf.cell((20, 4)).unwrap().bg, pal.ground, "preset {preset} upper sky did not paint");
+        }
     }
 }

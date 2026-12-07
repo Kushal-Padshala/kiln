@@ -24,6 +24,15 @@ pub const STEP_MS: u64 = 125;
 pub const GLIDE_S: f32 = 0.62;
 /// Seconds of the restart animation.
 pub const REKINDLE_S: f32 = 1.9;
+/// Seconds of a landscape toggle or switch crossfade.
+pub const SCENE_FADE_S: f32 = 0.45;
+
+#[derive(Clone, Copy)]
+struct SceneFade {
+    at: Instant,
+    from_scenery: bool,
+    from_look: crate::scene::Look,
+}
 
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
@@ -134,6 +143,8 @@ pub enum Hit {
     WorktreePruneOrphaned,
     /// Worktree manager: refresh list.
     WorktreeRefresh,
+    /// Check / apply an in-app kiln update.
+    Update,
 }
 
 
@@ -1002,6 +1013,7 @@ pub struct App {
     pub scene_pin: Option<u8>,
     pub look: crate::scene::Look,
     look_at: Instant,
+    scene_fade: Option<SceneFade>,
     pub split_percent: u16,
     resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
@@ -1024,6 +1036,14 @@ pub struct App {
     search_cache: SearchCache,
     /// Bumped when persisted search state (saves, archive/restore, deletes) changes.
     search_store_epoch: u64,
+    /// Newer release found in the background at launch.
+    pub update_available: Option<crate::update::ReleaseInfo>,
+    /// Live or preview update stage for the kiln forging overlay.
+    pub update_stage: Option<crate::update::Stage>,
+    pub update_at: Option<Instant>,
+    pub update_preview: bool,
+    pub update_dismissed: bool,
+    pub update_restart: bool,
 }
 
 impl App {
@@ -1130,6 +1150,7 @@ impl App {
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
+            scene_fade: None,
             split_percent: 50, resizing: None,
             drag: None,
             doc_drag: None,
@@ -1174,6 +1195,12 @@ impl App {
             motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            update_available: None,
+            update_stage: None,
+            update_at: None,
+            update_preview: false,
+            update_dismissed: false,
+            update_restart: false,
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -1183,6 +1210,7 @@ impl App {
         app.cards = app.store.as_ref().and_then(|s| s.cards().ok()).unwrap_or_default();
         app.refresh_connections();
         app.refresh_linked();
+        app.check_updates_background(false);
         app.ensure_loaded(app.focus);
         app.refresh_prompts();
         app.reload_todos();
@@ -1321,8 +1349,11 @@ impl App {
         let dt = now.duration_since(self.look_at).as_secs_f32().min(0.25);
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
+        let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
         if working {
             self.look.drift += dt;
+        } else if live_scene {
+            self.look.drift += dt * 0.35;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1338,10 +1369,46 @@ impl App {
         } else {
             self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
         };
-        self.look.twinkle = if self.welcome { self.kiln_clock() } else { 0.0 };
+        self.look.twinkle = if self.welcome || live_scene { self.kiln_clock() } else { 0.0 };
         let (v, seed) = crate::scene::for_room(id);
         self.look.variant = self.scene_pin.unwrap_or(v);
         self.look.seed = seed;
+        if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
+            self.scene_fade = None;
+        }
+    }
+
+    /// Active landscape look and reveal strength (0..1), including any live toggle/switch fade.
+    pub fn scene_paint(&self) -> Option<(crate::scene::Look, f32)> {
+        if let Some(f) = self.scene_fade {
+            let p = (f.at.elapsed().as_secs_f32() / SCENE_FADE_S).clamp(0.0, 1.0);
+            if p < 1.0 {
+                return match (f.from_scenery, self.scenery) {
+                    (false, true) => Some((self.look, crate::pix::ease(p))),
+                    (true, false) => Some((f.from_look, 1.0 - crate::pix::ease(p))),
+                    (true, true) => {
+                        if p < 0.5 {
+                            Some((f.from_look, 1.0 - crate::pix::ease(p * 2.0)))
+                        } else {
+                            Some((self.look, crate::pix::ease((p - 0.5) * 2.0)))
+                        }
+                    }
+                    (false, false) => None,
+                };
+            }
+        }
+        self.scenery.then_some((self.look, 1.0))
+    }
+
+    fn set_scene(&mut self, scenery: bool, pin: Option<u8>) {
+        self.tick_look();
+        let (prev_scenery, prev_look) = (self.scenery, self.look);
+        self.scenery = scenery;
+        self.scene_pin = pin;
+        self.tick_look();
+        if self.motion_ok && (prev_scenery != self.scenery || prev_look.variant != self.look.variant || prev_look.seed != self.look.seed) {
+            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
+        }
     }
 
     pub fn animating(&self) -> bool {
@@ -1351,6 +1418,76 @@ impl App {
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
             // Running-process clocks tick only while the focused room shows them.
             || self.sheet_clock
+            || (self.scenery && self.motion_ok && !self.welcome && self.last_input.elapsed() < Duration::from_secs(45))
+    }
+
+    pub fn check_updates_background(&self, force: bool) {
+        if cfg!(test) && !force {
+            return;
+        }
+        let out = self.out.clone();
+        let data_dir = crate::store::data_dir();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(rel) = crate::update::check_for_update(&data_dir, force).await {
+                    let _ = out.send(Msg::UpdateAvailable(rel));
+                }
+            });
+        }
+    }
+
+    pub fn start_update(&mut self, preview: bool) {
+        self.update_preview = preview;
+        self.update_at = Some(Instant::now());
+        self.update_stage = Some(crate::update::Stage::Checking);
+        self.dirty = true;
+        if preview {
+            return;
+        }
+        let out = self.out.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                crate::update::perform_upgrade(|s| {
+                    let _ = out.send(Msg::UpdateStage(s));
+                })
+                .await;
+            });
+        }
+    }
+
+    pub fn close_update(&mut self) {
+        self.update_stage = None;
+        self.update_preview = false;
+        self.update_at = None;
+        self.update_dismissed = true;
+        self.dirty = true;
+    }
+
+    /// `(clock, progress, title, detail, hint)` for the kiln update overlay.
+    pub fn update_display(&self) -> Option<(f32, f32, &'static str, String, &'static str)> {
+        let stage = self.update_stage.as_ref()?;
+        let t = self.update_at.map_or(0.0, |a| a.elapsed().as_secs_f32());
+        if self.update_preview {
+            let (p, title, detail, hint) = if t < 0.7 {
+                ((t / 0.7) * 0.16, "forging kiln update", "checking GitHub releases (preview)…".into(), "Esc close")
+            } else if t < 2.1 {
+                let k = (t - 0.7) / 1.4;
+                (0.16 + k * 0.44, "forging kiln update", "downloading release archive v0.2.0".into(), "Esc close")
+            } else if t < 3.4 {
+                let k = (t - 2.1) / 1.3;
+                (0.60 + k * 0.38, "forging kiln update", "tempering & replacing binary".into(), "Esc close")
+            } else {
+                (1.0, "kiln reforged (preview)", "ready on v0.2.0".into(), "↵ replay · Esc close")
+            };
+            return Some((t, p, title, detail, hint));
+        }
+        let (title, detail) = stage.copy();
+        let hint = match stage {
+            crate::update::Stage::Done { already_latest: false, .. } => "↵ restart · Esc close",
+            s if s.is_finished() => "Esc close",
+            _ => "Esc close",
+        };
+        Some((t, stage.progress(), title, detail, hint))
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
@@ -1376,6 +1513,8 @@ impl App {
     pub fn art_moving(&self) -> bool {
         self.ambient()
             || self.rekindling()
+            || (self.motion_ok && self.update_stage.is_some())
+            || (self.motion_ok && self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() < SCENE_FADE_S))
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
     }
 
@@ -3639,6 +3778,10 @@ impl App {
     }
 
     pub fn save_all(&mut self) {
+        let unused: Vec<usize> = (0..self.threads.len()).rev().filter(|&i| self.is_unused_room(i)).collect();
+        for i in unused {
+            self.drop_unused_room_at(i);
+        }
         for i in 0..self.threads.len() {
             self.cancel_comparison(i);
             self.save(i);
@@ -3920,6 +4063,17 @@ impl App {
                         60,
                     );
                 }
+            }
+            Msg::UpdateAvailable(rel) => {
+                self.update_available = Some(rel);
+                self.dirty = true;
+            }
+            Msg::UpdateStage(st) => {
+                if let crate::update::Stage::Done { already_latest: false, .. } = &st {
+                    self.update_available = None;
+                }
+                self.update_stage = Some(st);
+                self.dirty = true;
             }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
@@ -4612,28 +4766,123 @@ impl App {
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
+        let i = self.focus;
         self.ensure_running(i);
         self.save(i);
         i
     }
 
+    fn is_unused_room(&self, i: usize) -> bool {
+        let Some(t) = self.threads.get(i) else { return false };
+        if !t.loaded
+            || t.meta.parent.is_some()
+            || t.meta.lane.is_some()
+            || t.meta.helper
+            || t.delegated.is_some()
+            || t.turns > 0
+            || t.busy
+            || !t.queue.is_empty()
+            || !t.procs.is_empty()
+            || !t.approvals.is_empty()
+            || t.renamed
+            || t.meta.drive.is_some()
+            || t.meta.standing.is_some()
+            || t.handoff.is_some()
+            || self.comparisons.contains_key(&t.meta.id)
+            || self.threads.iter().any(|c| c.meta.parent == Some(t.meta.id))
+        {
+            return false;
+        }
+        let live_draft = i == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty());
+        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() {
+            return false;
+        }
+        !t.blocks.iter().any(|b| !matches!(b, Block::Notice(_)))
+    }
+
+    fn drop_unused_room_at(&mut self, root: usize) {
+        let id = self.threads[root].meta.id;
+        self.cancel_comparison(root);
+        let t = self.threads.remove(root);
+        self.kernels.remove(&t.meta.id);
+        self.cancel_bash_for(t.meta.id);
+        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
+            check.abort();
+        }
+        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
+            job.abort();
+        }
+        if let Some(s) = self.store.as_mut() {
+            let _ = s.delete(id);
+        }
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
+        if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
+            self.room_menu = None;
+        }
+        if self.focus > root {
+            self.focus -= 1;
+        } else if self.focus == root {
+            self.focus = self.top().last().copied().unwrap_or(0);
+        }
+    }
+
+    fn prune_focused_unused_room(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        let root = self.root_of(self.focus);
+        if !self.is_unused_room(root) {
+            return;
+        }
+        self.drop_unused_room_at(root);
+        let gone_panel = |x: Option<ThreadId>, threads: &[Thread]| x.is_some_and(|x| !threads.iter().any(|t| t.meta.id == x));
+        if gone_panel(self.split, &self.threads) || gone_panel(self.left, &self.threads) || self.threads.len() < 2 {
+            self.close_panel();
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.attach.clear();
+        if !self.threads.is_empty() {
+            self.ensure_loaded(self.focus);
+            self.unstash(self.focus);
+        }
+    }
+
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
-            if i != self.focus {
+            let changed = i != self.focus;
+            let old_root_id = if changed {
+                self.threads
+                    .get(self.focus)
+                    .map(|_| self.threads[self.root_of(self.focus)].meta.id)
+            } else {
+                None
+            };
+            if changed {
                 self.stash();
             }
             let id = self.threads[i].meta.id;
             let root = self.root_of(i);
+            let new_root_id = self.threads[root].meta.id;
             if i != root {
                 // A lane opens in the side panel, beside its room.
-                self.left = Some(self.threads[root].meta.id);
+                self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
             } else if self.left != Some(id) && self.split != Some(id) {
                 // Another room: the panel belonged to the one we left.
                 self.close_panel();
             }
-            let changed = i != self.focus;
+            if changed {
+                if let Some(old_id) = old_root_id.filter(|&oid| oid != new_root_id) {
+                    if self.left != Some(old_id) && self.split != Some(old_id) {
+                        if let Some(old_idx) = self.idx(old_id).filter(|&idx| self.is_unused_room(idx)) {
+                            self.drop_unused_room_at(old_idx);
+                        }
+                    }
+                }
+            }
+            let i = self.idx(id).unwrap_or(0);
             self.focus = i;
             if changed {
                 self.side_scroll = None;
@@ -4777,6 +5026,7 @@ impl App {
     /// /archived to bring back; otherwise it is deleted for good.
     pub fn remove_room(&mut self, i: usize, archive: bool) {
         let root = self.root_of(i);
+        let archive = archive && !self.is_unused_room(root);
         let id = self.threads[root].meta.id;
         let title = self.threads[root].meta.title.clone();
         let keep = self.threads.get(self.focus).map(|t| t.meta.id).filter(|&f| f != id && self.threads[self.focus].meta.parent != Some(id));
@@ -6979,6 +7229,23 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if self.update_stage.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.close_update(),
+                KeyCode::Enter | KeyCode::Char('r') => {
+                    if self.update_preview {
+                        self.start_update(true);
+                    } else if matches!(self.update_stage, Some(crate::update::Stage::Done { already_latest: false, .. })) {
+                        self.update_restart = true;
+                        self.quit = true;
+                    } else if self.update_stage.as_ref().is_some_and(|s| s.is_finished()) {
+                        self.close_update();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.secret_for.is_some() {
             return self.secret_key(k);
         }
@@ -7885,6 +8152,25 @@ impl App {
                     ("skills", 1) => vec![
                         Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
                     ],
+                    ("scene", 1) => {
+                        let mut v: Vec<Item> = crate::scene::names()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                Item::new(name, crate::scene::desc(name), Act::Run(format!("scene {name}")))
+                                    .dot(crate::scene::preview_color(i as u8))
+                            })
+                            .collect();
+                        v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
+                        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
+                        v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
+                        v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
+                        v
+                    }
+                    ("update", 1) => vec![
+                        Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
+                        Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
+                        Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
+                    ],
                     _ => Vec::new(),
                 };
                 d.items = menu::filter(items, last);
@@ -8748,6 +9034,7 @@ impl App {
             Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
             Hit::NewMenu => {
+                self.prune_focused_unused_room();
                 self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
                 self.welcome_at = Instant::now(); self.refresh_connections();
             },
@@ -8946,6 +9233,7 @@ impl App {
             }
             Hit::WorktreePruneOrphaned => self.worktree_prune_orphaned(),
             Hit::WorktreeRefresh => self.refresh_worktrees(),
+            Hit::Update => self.start_update(false),
             Hit::Bottom(room) => {
                 if let Some(t) = self.threads.get_mut(room) {
                     t.scroll = 0;
@@ -9347,20 +9635,38 @@ impl App {
                 let arg = rest.as_str();
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
-                    self.scenery = !self.scenery;
+                    self.set_scene(!self.scenery, self.scene_pin);
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
+                } else if arg == "on" {
+                    self.set_scene(true, self.scene_pin);
+                    self.say("landscape on");
+                } else if arg == "off" {
+                    self.set_scene(false, self.scene_pin);
+                    self.say("landscape off");
+                } else if arg == "next" {
+                    self.tick_look();
+                    let next = crate::scene::next_variant(self.look.variant);
+                    self.set_scene(true, Some(next));
+                    self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
-                    self.scene_pin = None;
-                    self.scenery = true;
+                    self.set_scene(true, None);
                     self.say("each room gets its own landscape");
                 } else if let Some(v) = crate::scene::by_name(arg) {
-                    self.scene_pin = Some(v);
-                    self.scenery = true;
+                    self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
-                    self.say(format!("landscapes: {list}, or mix"));
+                    self.say(format!("landscapes: {list}, next, mix, on, off"));
                 }
             }
+            "update" => match rest.as_str() {
+                "" | "now" => self.start_update(false),
+                "preview" | "demo" => self.start_update(true),
+                "check" => {
+                    self.say(format!("checking releases for kiln v{}…", crate::update::CURRENT_VERSION));
+                    self.check_updates_background(true);
+                }
+                _ => self.say("usage: /update [now|check|preview]"),
+            },
             "quit" => self.quit = true,
             "help" => self.show_help(),
             _ => {
@@ -10129,6 +10435,7 @@ mod tests {
             scenery: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
+            scene_fade: None,
             split_percent: 50,
             resizing: None,
             drag: None,
@@ -10174,6 +10481,12 @@ mod tests {
             motion_ok: false,
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            update_available: None,
+            update_stage: None,
+            update_at: None,
+            update_preview: false,
+            update_dismissed: false,
+            update_restart: false,
         };
         (app, rx)
     }
@@ -11988,6 +12301,7 @@ index 111..222 100644
         assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(menu.effort.as_deref(), Some("high"));
 
+        app.threads[0].push(Block::User("keep me".into()));
         app.welcome = true;
         app.menu = None;
         app.click(Hit::ConnectCard(0), 0, 0);
@@ -12195,6 +12509,133 @@ index 111..222 100644
         let reloaded = Store::at(db_path).unwrap().load().unwrap();
         let got: Vec<(u64, u64)> = reloaded.into_iter().map(|(m, u)| (m.id, u)).collect();
         assert_eq!(got, vec![(1, old_ts), (2, mid_ts), (3, new_ts)]);
+    }
+
+    #[tokio::test]
+    async fn unused_empty_rooms_auto_remove_on_switch_close_new_and_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.store = Some(Store::at(tmp.path().join("kiln.db")).unwrap());
+        app.installed = vec![("claude".into(), true), ("agy".into(), true)];
+        app.auth.insert("claude".into(), crate::connect::Status::Subscription);
+        app.auth.insert("agy".into(), crate::connect::Status::External);
+
+        let r0 = app.new_thread(Kind::Claude, None, false, false, None);
+        app.threads[r0].push(Block::User("real chat".into()));
+        app.save(r0);
+
+        let _r1 = app.new_thread(Kind::Agy, None, false, false, None);
+        app.use_model("agy", "gemini-4-hydrogen", Some("high".into()));
+        assert_eq!(app.threads.len(), 2);
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.kind, Kind::Claude);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 1);
+
+        let r_draft = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_draft, 1);
+        app.input = "wip prompt".into();
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 2);
+
+        let r_close = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_close, 2);
+        app.remove_room(r_close, true);
+        assert_eq!(app.threads.len(), 2);
+        assert!(app.store.as_ref().unwrap().archived().unwrap().is_empty());
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.click(Hit::NewMenu, 0, 0);
+        assert_eq!(app.threads.len(), 2);
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.save_all();
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn scene_commands_autocomplete_and_animate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.motion_ok = true;
+
+        app.input = "/scene ".into();
+        let data = app.slash_data();
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
+            assert!(data.items.iter().any(|it| it.label == name), "missing /scene completion {name}");
+        }
+
+        app.slash("scene aurora");
+        assert!(app.scenery);
+        assert_eq!(app.scene_pin, crate::scene::by_name("aurora"));
+        assert!(app.art_moving());
+        assert!(app.scene_paint().is_some());
+
+        app.slash("scene next");
+        assert_eq!(app.scene_pin, crate::scene::by_name("peaks"));
+        app.slash("scene dunes");
+        assert_eq!(app.scene_pin, crate::scene::by_name("dunes"));
+        app.slash("scene sea");
+        assert_eq!(app.scene_pin, crate::scene::by_name("sea"));
+        app.slash("scene mix");
+        assert!(app.scene_pin.is_none());
+
+        app.slash("scene off");
+        assert!(!app.scenery);
+        assert!(app.art_moving());
+        assert!(app.scene_paint().is_some());
+
+        app.slash("scene on");
+        assert!(app.scenery);
+        assert!(app.art_moving());
+
+        // Ambient room animation wakes tick while active even without busy agents.
+        app.welcome = false;
+        app.tick_look();
+        assert!(app.animating());
+    }
+
+    #[test]
+    fn update_badge_preview_and_commands_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.motion_ok = true;
+
+        app.input = "/update ".into();
+        let data = app.slash_data();
+        for sub in ["now", "check", "preview"] {
+            assert!(data.items.iter().any(|it| it.label == sub), "missing /update {sub}");
+        }
+
+        app.on_msg(Msg::UpdateAvailable(crate::update::ReleaseInfo {
+            tag: "v0.2.0".into(),
+            version: "0.2.0".into(),
+            url: "https://example.com/v0.2.0".into(),
+            assets: Vec::new(),
+        }));
+        assert_eq!(app.update_available.as_ref().map(|r| r.version.as_str()), Some("0.2.0"));
+
+        app.slash("update preview");
+        assert!(app.update_preview);
+        assert!(app.art_moving());
+        let (_, _, title, _, _) = app.update_display().expect("preview display");
+        assert!(title.contains("kiln"));
+
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc));
+        assert!(app.update_stage.is_none());
+        assert!(app.update_dismissed);
+
+        app.on_msg(Msg::UpdateStage(crate::update::Stage::Done {
+            version: "0.2.0".into(),
+            already_latest: false,
+        }));
+        assert!(app.update_available.is_none());
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(app.update_restart);
+        assert!(app.quit);
     }
 }
 
