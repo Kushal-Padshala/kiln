@@ -63,15 +63,69 @@ pub fn claude_cost(model: &str, input: u64, output: u64, w5: u64, w1h: u64, read
         / 1e6
 }
 
-/// Optional user prices for models kiln has no verified price for:
-/// `prices.json` = `{"gpt-6.1-sol": {"input": 1.25, "output": 10, "cached": 0.125}}` ($/MTok).
-fn user_prices(dir: &Path) -> HashMap<String, [f64; 3]> {
+/// Published list price, $/MTok: uncached input, cached input, output, 30-minute cache write.
+/// `prompt` is one request's input size. Pass 0 for a stored day-total: that row is a
+/// sum of requests, so it stays on the short-context rate.
+///
+/// A request over the long-context line is priced entirely at the long rate.
+/// Codex logs one cache-write count and does not say 30 minutes versus 12 hours,
+/// so the write column is the shorter published rate. Grok and Gemini publish no
+/// separate write price, and a write there is billed as input.
+///
+/// Grok 4.x: docs.grok.com, long context from 200k. Gemini 4 Hydrogen: ai.google.dev, flat.
+/// GPT: developers.openai.com, long context above 272k. Standard speed. Fast and
+/// Ultrafast are a separate rate, and these logs do not record that tier.
+fn list_rates(model: &str, prompt: u64) -> Option<[f64; 4]> {
+    let m = model.to_ascii_lowercase();
+    let grok_long = prompt >= 200_000;
+    let gpt_long = prompt > 272_000;
+    let grok = |i: f64, c: f64, o: f64| Some([i, c, o, i]);
+    let gpt = |s: [f64; 4], l: [f64; 4]| Some(if gpt_long { l } else { s });
+    if m.contains("grok-4.7") || m.contains("grok-4.6") {
+        return if grok_long { grok(4.0, 1.0, 12.0) } else { grok(2.0, 0.5, 6.0) };
+    }
+    if m.contains("grok-4.5") {
+        return if grok_long { grok(4.0, 0.6, 12.0) } else { grok(2.0, 0.3, 6.0) };
+    }
+    if m.contains("grok-4.3") || m.contains("grok-4.20") {
+        return if grok_long { grok(2.5, 0.4, 5.0) } else { grok(1.25, 0.2, 2.5) };
+    }
+    if m.contains("gemini-4-hydrogen") {
+        return Some([1.50, 0.075, 7.50, 1.50]);
+    }
+    if m.contains("gpt-6.2-astra") {
+        return gpt([8.0, 0.40, 40.0, 10.0], [16.0, 0.80, 60.0, 20.0]);
+    }
+    if m.contains("gpt-6.2-sol") {
+        return gpt([2.0, 0.10, 10.0, 2.50], [4.0, 0.20, 15.0, 5.0]);
+    }
+    if m.contains("gpt-6.1-sol") {
+        return gpt([2.0, 0.10, 10.0, 2.50], [4.0, 0.20, 15.0, 5.0]);
+    }
+    if m.contains("gpt-6.1-terra") {
+        return gpt([1.0, 0.05, 5.0, 1.25], [2.0, 0.10, 7.50, 2.50]);
+    }
+    if m.contains("gpt-6-luna") {
+        return gpt([0.10, 0.01, 0.50, 0.125], [0.20, 0.02, 0.75, 0.25]);
+    }
+    if m.contains("gpt-6-astra") {
+        return gpt([10.0, 1.0, 50.0, 12.50], [20.0, 2.0, 75.0, 25.0]);
+    }
+    if m.contains("gpt-6-sol") {
+        return gpt([2.0, 0.20, 10.0, 2.50], [4.0, 0.40, 15.0, 5.0]);
+    }
+    None
+}
+
+/// Optional user prices, $/MTok. `write` is the cache-write rate; omit it to bill writes as input.
+/// `prices.json` = `{"gpt-6.1-sol": {"input": 1.25, "output": 10, "cached": 0.125}}`.
+fn user_prices(dir: &Path) -> HashMap<String, [f64; 4]> {
     let Ok(s) = std::fs::read_to_string(dir.join("prices.json")) else { return HashMap::new() };
     let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&s) else { return HashMap::new() };
     m.into_iter()
         .map(|(k, v)| {
             let f = |n: &str| v[n].as_f64().unwrap_or(0.0);
-            (k, [f("input"), f("output"), f("cached")])
+            (k, [f("input"), f("output"), f("cached"), f("write")])
         })
         .collect()
 }
@@ -157,10 +211,12 @@ pub struct Index {
     dir: PathBuf,
     db: Connection,
     off: i64,
-    prices: HashMap<String, [f64; 3]>,
+    prices: HashMap<String, [f64; 4]>,
     projects: HashMap<String, String>,
     oc_sessions: HashMap<String, String>,
     pending: HashMap<(i64, String, String, String, String), Row>,
+    /// Workspace for the Antigravity CLI transcript currently being read.
+    agy_cwd: Option<String>,
 }
 
 impl Index {
@@ -186,6 +242,7 @@ impl Index {
             projects: HashMap::new(),
             oc_sessions: HashMap::new(),
             pending: HashMap::new(),
+            agy_cwd: None,
         })
     }
 
@@ -241,6 +298,7 @@ impl Index {
 
     /// Index everything new under `home` (plus `<dir>/acp` if present). Returns how many files had new data.
     pub fn refresh_in(&mut self, home: &Path) -> usize {
+        self.reprice();
         let mut n = 0;
         for f in files_under(&home.join(".claude/projects"), &["jsonl"]) {
             n += self.file(&f, Self::claude_line, claude_wanted) as usize;
@@ -255,6 +313,22 @@ impl Index {
                     Some("json") if !is_config_json(&f) => self.json_file(&f, Self::agy_json) as usize,
                     _ => 0,
                 };
+            }
+        }
+        // The Antigravity CLI keeps one transcript per conversation. Chunks and
+        // transcript_full.jsonl are copies of it, so only transcript.jsonl counts.
+        let cli = home.join(".gemini/antigravity-cli");
+        let workspaces = agy_cli_workspaces(&cli);
+        if let Ok(rd) = std::fs::read_dir(cli.join("brain")) {
+            for e in rd.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                let f = e.path().join(".system_generated/logs/transcript.jsonl");
+                if !f.is_file() {
+                    continue;
+                }
+                self.agy_cwd = workspaces.get(&id).cloned();
+                n += self.file(&f, Self::agy_cli_line, agy_cli_wanted) as usize;
+                self.agy_cwd = None;
             }
         }
         let oc_base = home.join(".local/share/opencode");
@@ -276,6 +350,13 @@ impl Index {
                     Some("json") if !is_config_json(&f) => self.json_file(&f, Self::acp_json) as usize,
                     _ => 0,
                 };
+            }
+        }
+        // Grok keeps a rewritten usage.json per session (cumulative turn totals)
+        // beside meta.json, which names the workspace.
+        for f in files_under(&home.join(".grok/agent-host/sessions"), &["json"]) {
+            if f.file_name().and_then(|n| n.to_str()) == Some("usage.json") {
+                n += self.json_file(&f, Self::grok_usage) as usize;
             }
         }
         n
@@ -429,6 +510,10 @@ impl Index {
                     return;
                 }
                 let g = |k: &str| t[k].as_u64().unwrap_or(0);
+                // Codex bills output_tokens once. reasoning_output_tokens is a subset
+                // of that count (T3 drops a row whose total is not input + output),
+                // so adding it prices the thinking twice. Grok is the same: reasoning
+                // is already inside outputTokens.
                 let now = [g("input_tokens"), g("cached_input_tokens"), g("output_tokens"), g("cache_write_input_tokens")];
                 let prev: Vec<u64> = (0..4).map(|i| st["prev"][i].as_u64().unwrap_or(0)).collect();
                 st["prev"] = serde_json::json!(now);
@@ -442,9 +527,8 @@ impl Index {
                 let cwd = st["cwd"].as_str().unwrap_or("?").to_string();
                 let project = project_of(&cwd, &mut self.projects);
                 let origin = st["origin"].as_str().unwrap_or("codex").to_string();
-                let cost = self.prices.get(&model).map_or(0.0, |p| {
-                    ((d[0] - d[1].min(d[0])) as f64 * p[0] + d[1] as f64 * p[2] + d[2] as f64 * p[1]) / 1e6
-                });
+                // This event's growth is one request. Its input size picks the long rate.
+                let cost = self.cost_of(&model, d[0], d[2], d[1], d[3], d[0]);
                 self.add(Row { day, project, agent: "codex".into(), origin, model,
                     input: d[0], output: d[2], cread: d[1], cwrite: d[3], cost });
             }
@@ -640,6 +724,43 @@ impl Index {
         self.structured_line(s, st, "agy", "agy");
     }
 
+    /// One step from an Antigravity CLI transcript. Tokens sit on the line
+    /// itself (`input_tokens`, `output_tokens`), not under a usage object.
+    fn agy_cli_line(&mut self, s: &str, st: &mut Value) {
+        let Ok(v) = serde_json::from_str::<Value>(s) else { return };
+        let input = v["input_tokens"].as_u64().unwrap_or(0);
+        let output = v["output_tokens"].as_u64().unwrap_or(0);
+        let cread = v["cache_read_tokens"].as_u64().or(v["cached_read_tokens"].as_u64()).unwrap_or(0);
+        if input == 0 && output == 0 && cread == 0 {
+            return;
+        }
+        if st["cwd"].as_str().is_none() {
+            let cwd = self.agy_cwd.clone().or_else(|| agy_repo_hint(s, &mut self.projects));
+            if let Some(c) = cwd {
+                st["cwd"] = Value::String(c);
+            }
+        }
+        let ts = v["created_at"].as_str().and_then(|t| day_of(t, self.off))
+            .or_else(|| st["mtime"].as_i64().map(|t| (t + self.off).div_euclid(86400)))
+            .unwrap_or(0);
+        let cwd = st["cwd"].as_str().unwrap_or("?");
+        let project = project_of(cwd, &mut self.projects);
+        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
+        let cost = self.cost_of(&model, input, output, cread, 0, input);
+        self.add(Row {
+            day: ts,
+            project,
+            agent: "agy".into(),
+            origin: "agy".into(),
+            model,
+            input,
+            output,
+            cread,
+            cwrite: 0,
+            cost,
+        });
+    }
+
     fn opencode_jsonl_line(&mut self, s: &str, st: &mut Value) {
         self.structured_line(s, st, "opencode", "opencode");
     }
@@ -656,14 +777,119 @@ impl Index {
         self.structured_json(path, v, st, "acp", "acp");
     }
 
-    fn estimate_cost(&self, model: &str, uncached_in: u64, output: u64, cread: u64, cwrite: u64) -> f64 {
+    /// One Grok session. `turns` are per-turn totals that grow in place, so only
+    /// the increase since the last index is counted. `inputTokens` already
+    /// includes cache reads; `totalTokens` is input + output.
+    fn grok_usage(&mut self, path: &Path, v: &Value, st: &mut Value) {
+        let cwd = std::fs::read_to_string(path.with_file_name("meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|m| m["workspacePaths"].as_array().and_then(|a| a.first()).and_then(|p| p.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "?".into());
+        let project = project_of(&cwd, &mut self.projects);
+        let turns: Vec<&Value> = match v["turns"].as_array() {
+            Some(t) if !t.is_empty() => t.iter().collect(),
+            _ if v["session"].is_object() => vec![&v["session"]],
+            _ => return,
+        };
+        if !st["seen"].is_object() {
+            st["seen"] = serde_json::json!({});
+        }
+        for turn in turns {
+            let id = turn["turnId"].as_str().map(str::to_string)
+                .or_else(|| turn["turnNumber"].as_u64().map(|n| n.to_string()))
+                .unwrap_or_else(|| "session".into());
+            let now = [
+                turn["inputTokens"].as_u64().unwrap_or(0),
+                turn["outputTokens"].as_u64().unwrap_or(0),
+                turn["cachedReadTokens"].as_u64().unwrap_or(0),
+                turn["cacheCreationTokens"].as_u64().unwrap_or(0),
+            ];
+            let prev: Vec<u64> = (0..4).map(|i| st["seen"][&id][i].as_u64().unwrap_or(0)).collect();
+            st["seen"][&id] = serde_json::json!(now);
+            let d: Vec<u64> = (0..4).map(|i| if now[i] >= prev[i] { now[i] - prev[i] } else { now[i] }).collect();
+            if d.iter().all(|&x| x == 0) {
+                continue;
+            }
+            let ts = turn["endedAt"].as_str().or_else(|| v["updatedAt"].as_str()).unwrap_or("");
+            let day = day_of(ts, self.off)
+                .or_else(|| st["mtime"].as_i64().map(|t| (t + self.off).div_euclid(86400)))
+                .unwrap_or(0);
+            let model = turn["primaryModelId"]
+                .as_str()
+                .or_else(|| v["session"]["primaryModelId"].as_str())
+                .unwrap_or("grok")
+                .to_string();
+            // `now[0]` is this turn's prompt, so a prompt of 200k or more takes the long rate.
+            let cost = self.cost_of(&model, d[0], d[1], d[2], d[3], now[0]);
+            self.add(Row {
+                day,
+                project: project.clone(),
+                agent: "grok".into(),
+                origin: "grok".into(),
+                model,
+                input: d[0],
+                output: d[1],
+                cread: d[2],
+                cwrite: d[3],
+                cost,
+            });
+        }
+    }
+
+    /// Dollar total for one request whose `input` already includes cache reads and writes.
+    /// `prompt` is that request's input size and selects the long-context rate. Pass 0
+    /// for a stored aggregate; that keeps the short rate.
+    fn cost_of(&self, model: &str, input: u64, output: u64, cread: u64, cwrite: u64, prompt: u64) -> f64 {
+        let cread = cread.min(input);
+        let cwrite = cwrite.min(input - cread);
+        let fresh = input - cread - cwrite;
+        self.price(model, fresh, output, cread, cwrite, prompt)
+    }
+
+    /// Four buckets, same split T3 uses. A `prices.json` entry wins. Cache writes with
+    /// no rate of their own are billed as input. Reasoning is already inside `output`.
+    fn price(&self, model: &str, fresh: u64, output: u64, cread: u64, cwrite: u64, prompt: u64) -> f64 {
         if let Some(p) = self.prices.get(model) {
-            return (uncached_in as f64 * p[0] + cread as f64 * p[2] + output as f64 * p[1]) / 1e6;
+            let write = if p[3] > 0.0 { p[3] } else { p[0] };
+            return (fresh as f64 * p[0] + output as f64 * p[1] + cread as f64 * p[2] + cwrite as f64 * write) / 1e6;
         }
-        if model.contains("claude") || model.starts_with("opus") || model.starts_with("sonnet") || model.starts_with("haiku") {
-            return claude_cost(model, uncached_in, output, cwrite, 0, cread);
+        if claude_price(model).is_some() {
+            return claude_cost(model, fresh, output, cwrite, 0, cread);
         }
-        0.0
+        let Some(p) = list_rates(model, prompt) else { return 0.0 };
+        (fresh as f64 * p[0] + cread as f64 * p[1] + output as f64 * p[2] + cwrite as f64 * p[3]) / 1e6
+    }
+
+    /// Fill in a dollar total for rows indexed before a list price existed.
+    /// The row is a day-total, so this stays on the short rate.
+    fn reprice(&self) {
+        let Ok(mut q) = self.db.prepare(
+            "SELECT day,project,agent,origin,model,input,output,cread,cwrite FROM usage WHERE cost = 0 AND input + output > 0",
+        ) else {
+            return;
+        };
+        let rows: Vec<(i64, String, String, String, String, i64, i64, i64, i64)> = q
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        for (day, project, agent, origin, model, input, output, cread, cwrite) in rows {
+            let cost = self.cost_of(&model, input as u64, output as u64, cread as u64, cwrite as u64, 0);
+            if cost <= 0.0 {
+                continue;
+            }
+            let _ = self.db.execute(
+                "UPDATE usage SET cost=?1 WHERE day=?2 AND project=?3 AND agent=?4 AND origin=?5 AND model=?6 AND cost=0",
+                params![cost, day, project, agent, origin, model],
+            );
+        }
+    }
+
+    fn estimate_cost(&self, model: &str, uncached_in: u64, output: u64, cread: u64, cwrite: u64) -> f64 {
+        let prompt = uncached_in.saturating_add(cread).saturating_add(cwrite);
+        self.price(model, uncached_in, output, cread, cwrite, prompt)
     }
 
     /// Parse one line from an `agy`, `opencode`, or structured ACP JSONL log.
@@ -863,6 +1089,63 @@ fn codex_wanted(h: &[u8]) -> bool {
 
 fn agy_wanted(h: &[u8]) -> bool {
     !has(h, b"\"tool_result\"") && !has(h, b"\"functionResponse\"")
+}
+
+fn agy_cli_wanted(h: &[u8]) -> bool {
+    has(h, b"\"input_tokens\"") || has(h, b"\"output_tokens\"")
+}
+
+/// Conversation id to workspace, from the CLI's history and last-conversation map.
+fn agy_cli_workspaces(cli: &Path) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    if let Ok(bytes) = std::fs::read(cli.join("cache/last_conversations.json")) {
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) {
+            for (ws, id) in obj {
+                if let Some(id) = id.as_str().filter(|s| !s.is_empty()) {
+                    m.insert(id.to_string(), ws);
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(cli.join("history.jsonl")) {
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let (Some(id), Some(ws)) = (v["conversationId"].as_str(), v["workspace"].as_str()) else { continue };
+            if !id.is_empty() && !ws.is_empty() {
+                m.insert(id.to_string(), ws.to_string());
+            }
+        }
+    }
+    m
+}
+
+/// First absolute path in a transcript line that belongs to a git repo.
+fn agy_repo_hint(line: &str, projects: &mut HashMap<String, String>) -> Option<String> {
+    let mut rest = line;
+    while let Some(i) = rest.find("/" ) {
+        if i == 0 || !rest.as_bytes().get(i - 1).is_some_and(|b| *b == b'"' || *b == b' ') {
+            rest = &rest[i + 1..];
+            continue;
+        }
+        let tail = &rest[i..];
+        let end = tail.find(['"', '\\', ' ', '\n']).unwrap_or(tail.len());
+        let path = &tail[..end];
+        rest = &rest[i + 1..];
+        if path.len() < 2
+            || path.contains("/.gemini/")
+            || path.contains("/antigravity-cli/")
+            || path.contains("/.grok/")
+            || path.contains("/.codex/")
+            || path.contains("/.claude/")
+        {
+            continue;
+        }
+        let project = project_of(path, projects);
+        if project != path {
+            return Some(project);
+        }
+    }
+    None
 }
 
 fn acp_wanted(h: &[u8]) -> bool {
@@ -1570,6 +1853,168 @@ mod tests {
         let (rows2, _) = scan_in(&data, &home);
         let r2 = rows2.iter().find(|r| r.agent == "agy" && r.project == proj_canon).unwrap();
         assert_eq!((r2.input, r2.output), (1050, 210));
+    }
+
+    #[test]
+    fn grok_sessions_count_turns_once_and_keep_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+        let dir = home.join(".grok/agent-host/sessions/s1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), serde_json::json!({"workspacePaths": [proj]}).to_string()).unwrap();
+        let usage = serde_json::json!({
+            "updatedAt": "2026-12-07T21:00:00Z",
+            "session": {"inputTokens": 150, "outputTokens": 40, "cachedReadTokens": 100, "primaryModelId": "grok-4.7"},
+            "turns": [
+                {"turnId": "t1", "endedAt": "2026-12-07T20:00:00Z", "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 80, "cacheCreationTokens": 0, "primaryModelId": "grok-4.7"},
+                {"turnId": "t2", "endedAt": "2026-12-07T21:00:00Z", "inputTokens": 50, "outputTokens": 20, "cachedReadTokens": 20, "cacheCreationTokens": 0, "primaryModelId": "grok-4.7"}
+            ]
+        });
+        std::fs::write(dir.join("usage.json"), usage.to_string()).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let g: Vec<_> = rows.iter().filter(|r| r.agent == "grok").collect();
+        let input: u64 = g.iter().map(|r| r.input).sum();
+        let output: u64 = g.iter().map(|r| r.output).sum();
+        let cread: u64 = g.iter().map(|r| r.cread).sum();
+        assert_eq!((input, output, cread), (150, 40, 100));
+        // t1: (20*2 + 80*0.5 + 20*6) / 1e6 = 0.0002. t2: (30*2 + 20*0.5 + 20*6) / 1e6 = 0.00019.
+        let cost: f64 = g.iter().map(|r| r.cost).sum();
+        assert!((cost - 0.00039).abs() < 1e-9, "{cost}");
+        assert!(g.iter().all(|r| r.project == proj_canon && r.model == "grok-4.7"));
+        // A second scan of the same file must not add the turns again.
+        let (again, _) = scan_in(&data, &home);
+        let input2: u64 = again.iter().filter(|r| r.agent == "grok").map(|r| r.input).sum();
+        assert_eq!(input2, 150);
+        // A turn that grows in place counts only the increase.
+        let grown = serde_json::json!({
+            "updatedAt": "2026-12-07T22:00:00Z",
+            "session": {"inputTokens": 180, "outputTokens": 55, "primaryModelId": "grok-4.7"},
+            "turns": [
+                {"turnId": "t1", "endedAt": "2026-12-07T20:00:00Z", "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 80, "primaryModelId": "grok-4.7"},
+                {"turnId": "t2", "endedAt": "2026-12-07T22:00:00Z", "inputTokens": 80, "outputTokens": 35, "cachedReadTokens": 30, "primaryModelId": "grok-4.7"}
+            ]
+        });
+        std::fs::write(dir.join("usage.json"), grown.to_string()).unwrap();
+        let (rows3, _) = scan_in(&data, &home);
+        let input3: u64 = rows3.iter().filter(|r| r.agent == "grok").map(|r| r.input).sum();
+        let output3: u64 = rows3.iter().filter(|r| r.agent == "grok").map(|r| r.output).sum();
+        assert_eq!((input3, output3), (180, 55));
+    }
+
+    #[test]
+    fn agy_cli_transcript_counts_tokens_once_and_skips_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "fn main() {}").unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+        let cli = home.join(".gemini/antigravity-cli");
+        let logs = cli.join("brain/conv1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(cli.join("cache")).unwrap();
+        let src = proj_canon.clone() + "/src/lib.rs";
+        let line = format!(
+            "{{\"step_index\":1,\"created_at\":\"2026-12-07T21:00:00Z\",\"model\":\"gemini-4-hydrogen\",\"input_tokens\":1000,\"output_tokens\":40,\"cache_read_tokens\":200,\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{\"Path\":\"{src}\"}}}}]}}\n"
+        );
+        std::fs::write(logs.join("transcript.jsonl"), &line).unwrap();
+        // A duplicate copy must not be added on top.
+        std::fs::write(logs.join("transcript_full.jsonl"), line.replace("1000", "99999")).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let agy: Vec<_> = rows.iter().filter(|r| r.agent == "agy").collect();
+        let input: u64 = agy.iter().map(|r| r.input).sum();
+        let output: u64 = agy.iter().map(|r| r.output).sum();
+        let cread: u64 = agy.iter().map(|r| r.cread).sum();
+        assert_eq!((input, output, cread), (1000, 40, 200), "{agy:?}");
+        // (800*1.50 + 200*0.075 + 40*7.50) / 1e6 = 0.001515
+        let cost: f64 = agy.iter().map(|r| r.cost).sum();
+        assert!((cost - 0.001515).abs() < 1e-9, "{cost}");
+        assert!(agy.iter().all(|r| r.project == proj_canon && r.model == "gemini-4-hydrogen"));
+        let (again, _) = scan_in(&data, &home);
+        let input2: u64 = again.iter().filter(|r| r.agent == "agy").map(|r| r.input).sum();
+        assert_eq!(input2, 1000);
+    }
+
+    #[test]
+    fn codex_list_price_fills_a_row_that_was_stored_at_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data).unwrap();
+        let sessions = home.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let log = format!(
+            "{}\n{}\n",
+            serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/nowhere"}}),
+            serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":1000}}}}),
+        );
+        std::fs::write(sessions.join("s.jsonl"), log).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let row = rows.iter().find(|r| r.agent == "codex").unwrap();
+        // One request of 1,000,000 input is over 272k, so the long rate: 4.0 + 0.015.
+        assert!((row.cost - 4.015).abs() < 1e-9, "{}", row.cost);
+        let db = rusqlite::Connection::open(data.join("usage.db")).unwrap();
+        db.execute("UPDATE usage SET cost = 0", []).unwrap();
+        drop(db);
+        let (again, _) = scan_in(&data, &home);
+        let row = again.iter().find(|r| r.agent == "codex").unwrap();
+        assert_eq!((row.input, row.output), (1_000_000, 1000));
+        // The stored row is a day-total. Reprice cannot see the request, so it stays short: 2.01.
+        assert!((row.cost - 2.01).abs() < 1e-9, "{}", row.cost);
+    }
+
+    #[test]
+    fn codex_prices_each_request_and_bills_cache_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data).unwrap();
+        let sessions = home.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let ctx = serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/nowhere"}});
+        let count = |i, c, w, o| serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":i,"cached_input_tokens":c,"cache_write_input_tokens":w,"output_tokens":o}}}});
+        // Two 200k requests. Each is under 272k, so both stay on the short rate.
+        let log = format!("{}\n{}\n{}\n", ctx, count(200_000, 0, 0, 0), count(400_000, 0, 0, 0));
+        std::fs::write(sessions.join("short.jsonl"), log).unwrap();
+        // One 300k request takes the long rate: 300_000 * $4 / 1e6 = 1.2.
+        let long = format!("{}\n{}\n", ctx, count(300_000, 0, 0, 0));
+        std::fs::write(sessions.join("long.jsonl"), long).unwrap();
+        // 600 fresh at $2 plus 400 cache writes at the 30-minute rate $2.50.
+        let writes = format!("{}\n{}\n", ctx, count(1000, 0, 400, 0));
+        std::fs::write(sessions.join("write.jsonl"), writes).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let total: f64 = rows.iter().map(|r| r.cost).sum();
+        // 0.4 + 0.4 + 1.2 + 0.0022
+        assert!((total - 2.0022).abs() < 1e-9, "{total}");
+    }
+
+    #[test]
+    fn codex_reasoning_tokens_stay_inside_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data).unwrap();
+        let sessions = home.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let log = format!(
+            "{}\n{}\n",
+            serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/nowhere"}}),
+            serde_json::json!({"timestamp":"2026-12-07T21:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":500}}}}),
+        );
+        std::fs::write(sessions.join("s.jsonl"), log).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let row = rows.iter().find(|r| r.agent == "codex").unwrap();
+        // 1,000 output tokens at $10 / million. The 500 reasoning tokens are already inside that.
+        assert_eq!(row.output, 1000);
+        assert!((row.cost - 0.01).abs() < 1e-9, "{}", row.cost);
     }
 }
 

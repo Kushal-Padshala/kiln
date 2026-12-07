@@ -38,6 +38,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.rooms.clear();
     app.side_list = None;
     app.hits.clear();
+    app.todo_caret = None;
 
     app.menu_rows.clear();
     if app.welcome {
@@ -79,6 +80,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_secret(f, area, app, &pal);
         }
         draw_update_overlay(f.buffer_mut(), area, app, &pal);
+        present(f, app, area);
         if !crate::theme::truecolor() { downsample(f.buffer_mut(), area); }
         return;
     }
@@ -255,6 +257,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         buf.set_string(x, y, &chip, Style::new().fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
         buf.set_string(x + chip.width() as u16, y, hint, Style::new().fg(pal.ink).bg(pal.wall));
     }
+    present(f, app, area);
     if !crate::theme::truecolor() {
         downsample(f.buffer_mut(), area);
     }
@@ -300,6 +303,75 @@ fn draw_secret(f: &mut Frame, area: Rect, app: &mut App, pal: &Pal) {
     let keys = "enter connect · esc cancel";
     line(buf, 7, keys, sheet.fg(pal.dim));
     let _ = app;
+}
+
+/// Remember the frame's text, then mark a drag selection. The todo box caret wins over the composer.
+fn present(f: &mut Frame, app: &mut App, area: Rect) {
+    snapshot_screen(f.buffer_mut(), area, app);
+    paint_selection(f.buffer_mut(), app);
+    if app.todo_box {
+        if let Some(c) = app.todo_caret {
+            f.set_cursor_position(c);
+        }
+    }
+}
+
+fn snapshot_screen(buf: &Buffer, area: Rect, app: &mut App) {
+    let h = area.bottom() as usize;
+    let mut rows = vec![String::new(); h];
+    for y in area.y..area.bottom() {
+        let mut s = " ".repeat(area.x as usize);
+        let mut x = area.x;
+        while x < area.right() {
+            let Some(cell) = buf.cell((x, y)) else { break };
+            let sym = cell.symbol();
+            if sym.is_empty() {
+                x += 1;
+                continue;
+            }
+            let w = UnicodeWidthStr::width(sym).max(1) as u16;
+            s.push_str(sym);
+            x = x.saturating_add(w);
+        }
+        if (y as usize) < rows.len() {
+            rows[y as usize] = s;
+        }
+    }
+    app.screen = rows;
+}
+
+fn paint_selection(buf: &mut Buffer, app: &App) {
+    let (Some(a), Some(b)) = (app.sel_anchor, app.sel_at) else { return };
+    if a == b {
+        return;
+    }
+    let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+    let (x1, y1) = (a.0.max(b.0), a.1.max(b.1));
+    let right = buf.area.right().saturating_sub(1);
+    let bottom = buf.area.bottom().saturating_sub(1);
+    for y in y0..=y1.min(bottom) {
+        let (from, to) = if y0 == y1 {
+            (x0, x1)
+        } else if y == y0 {
+            (x0, right)
+        } else if y == y1 {
+            (0, x1)
+        } else {
+            (0, right)
+        };
+        let mut x = from;
+        while x <= to {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.modifier.insert(Modifier::REVERSED);
+            } else {
+                break;
+            }
+            x = x.saturating_add(1);
+            if x == 0 {
+                break;
+            }
+        }
+    }
 }
 
 /// Map 24-bit colours to the 256 palette for terminals without truecolor.
@@ -702,8 +774,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
         let rr = Rect::new(r.x, y, w, 2);
         buf.set_style(rr, st);
-        // State is a small coloured mark on the row, not a filled block.
-        let (mark, mst) = state_mark(t, step, pal, st);
+        // A running side chat or subagent turns the room's mark, even while the room itself is idle.
+        let lanes = app.lanes_busy(t.meta.id);
+        let (mark, mst) = if !(t.busy || t.starting) && lanes > 0 {
+            (SPIN[(step % 8) as usize], st.fg(pal.beacon))
+        } else {
+            state_mark(t, step, pal, st)
+        };
         let indent = if nested { 2 } else { 0 };
         buf.set_string(x + indent, y, mark, mst);
         let when = clock(now.saturating_sub(t.updated));
@@ -717,7 +794,8 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             sub.push_str(m);
         }
         let busy = app.lanes_busy(t.meta.id);
-        let mut badge = if busy > 0 { format!("{busy} running") } else { String::new() };
+        let spin = SPIN[(step % 8) as usize];
+        let mut badge = if busy > 0 { format!("{spin} {busy}") } else { String::new() };
         match &t.meta.drive {
             Some(crate::drive::Drive::Loop { runs, max, .. }) => badge = format!("↻{runs}/{max} {badge}"),
             Some(crate::drive::Drive::Goal { turns, budget, .. }) => badge = format!("◎{turns}/{budget} {badge}"),
@@ -2811,6 +2889,10 @@ fn draw_update_overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Pal) {
 fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view: bool, lane: Option<usize>) {
     let base = Style::new().fg(pal.dim).bg(pal.ground);
     buf.set_style(r, base);
+    if !app.dock_tabs.is_empty() {
+        draw_dock_tab_row(buf, r, app, pal);
+        return;
+    }
     let (icon, name) = if side_view {
         match app.view {
             View::Diff { .. } => ("Δ", "Changes".to_string()),
@@ -2841,6 +2923,61 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
     let close = Rect::new(r.right().saturating_sub(4), r.y, 3, 1);
     buf.set_string(close.x, r.y, " × ", base.fg(pal.dim));
     app.hits.push((close, Hit::DockClose));
+}
+
+fn draw_dock_tab_row(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let base = Style::new().fg(pal.dim).bg(pal.ground);
+    let tabs = app.dock_tabs.clone();
+    let mut x = r.x + 1;
+    let max_x = r.right().saturating_sub(8);
+    for (i, tab) in tabs.iter().enumerate() {
+        let room = max_x.saturating_sub(x) as usize;
+        if room < 6 {
+            break;
+        }
+        let (icon, name) = dock_tab_label(app, tab);
+        let live = app.tab_live(tab);
+        let label = fit(&name, room.saturating_sub(5).min(22));
+        let tw = label.width() as u16 + 5;
+        if x + tw > max_x {
+            break;
+        }
+        let tab_r = Rect::new(x, r.y, tw, 1);
+        let bg = if live { pal.wall } else { pal.ground };
+        let fg = if live { pal.ink } else { pal.dim };
+        buf.set_style(tab_r, Style::new().bg(bg).fg(fg));
+        buf.set_string(tab_r.x + 1, r.y, icon, Style::new().bg(bg).fg(pal.beacon));
+        let name_st = Style::new().bg(bg).fg(fg);
+        let name_st = if live { name_st.add_modifier(Modifier::BOLD) } else { name_st };
+        buf.set_string(tab_r.x + 3, r.y, &label, name_st);
+        app.hits.push((tab_r, Hit::DockTab(i)));
+        x = tab_r.right() + 1;
+    }
+    let plus = Rect::new(x, r.y, 3, 1);
+    if plus.right() < r.right() {
+        buf.set_string(plus.x, r.y, " + ", base.fg(pal.ink));
+        app.hits.push((plus, Hit::DockNew));
+    }
+    let close = Rect::new(r.right().saturating_sub(4), r.y, 3, 1);
+    buf.set_string(close.x, r.y, " × ", base.fg(pal.dim));
+    app.hits.push((close, Hit::DockClose));
+}
+
+fn dock_tab_label<'a>(app: &'a App, tab: &crate::app::DockTab) -> (&'a str, String) {
+    use crate::app::DockTab;
+    match tab {
+        DockTab::Lane(id) => {
+            let t = app.threads.iter().find(|t| t.meta.id == *id);
+            let name = t.map(|t| t.meta.title.clone()).unwrap_or_else(|| "chat".into());
+            let icon = if t.is_some_and(|t| t.busy || t.starting) { SPIN[(app.step() % 8) as usize] } else { "◇" };
+            (icon, name)
+        }
+        DockTab::Todo => ("☐", "Todos".into()),
+        DockTab::Docs => ("▤", "Docs".into()),
+        DockTab::Diff => ("Δ", "Changes".into()),
+        DockTab::Usage => ("$", "Usage".into()),
+        DockTab::Worktrees => ("⎇", "Worktrees".into()),
+    }
 }
 
 /// The Open list: where you are, then everything the panel can show, each
@@ -3471,9 +3608,11 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     let project = app.todo_project();
     let rows = app.todo_rows();
-    let View::Todo { all, sel, scroll } = &mut app.view else { return };
-    let all = *all;
-    *sel = (*sel).min(rows.len().saturating_sub(1));
+    let (all, mut sel, mut scroll) = match &app.view {
+        View::Todo { all, sel, scroll } => (*all, *sel, *scroll),
+        _ => return,
+    };
+    sel = sel.min(rows.len().saturating_sub(1));
     let hs = Style::new().bg(pal.wall).fg(pal.dim);
     buf.set_string(r.x, r.y, " ".repeat(r.width as usize), hs);
     buf.set_string(r.x + 2, r.y, "todo", hs.fg(pal.ink).add_modifier(Modifier::BOLD));
@@ -3487,13 +3626,14 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(sx, r.y, format!(" {scope} "), hs.fg(pal.beacon));
         app.hits.push((Rect::new(sx, r.y, sw, 1), Hit::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))));
     }
-    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    let box_h: u16 = if r.height >= 6 { 2 } else { 0 };
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1 - box_h);
     let dim = Style::new().fg(pal.dim);
     if rows.is_empty() {
         let lines = [
             "nothing to do here.",
             "",
-            "type below and press enter to add one; end it with @10m, @3pm",
+            "type in the box below and press enter; end it with @10m, @3pm",
             "or @tomorrow 9:00 to ring a reminder. Or ask any agent:",
             "“add check the flaky test to my todo” · “remind me at 4 to deploy”",
         ];
@@ -3502,16 +3642,20 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                 buf.set_string(body.x + 3, body.y + 1 + k as u16, fit(l, body.width as usize - 4), if k == 0 { Style::new().fg(pal.ink) } else { dim });
             }
         }
+        if let View::Todo { sel: s, scroll: sc, .. } = &mut app.view {
+            *s = sel;
+            *sc = scroll;
+        }
+        paint_todo_box(buf, r, app, pal);
         return;
     }
     let view = body.height.saturating_sub(1) as usize;
-    if *sel < *scroll {
-        *scroll = *sel;
-    } else if *sel >= *scroll + view {
-        *scroll = *sel + 1 - view;
+    if sel < scroll {
+        scroll = sel;
+    } else if sel >= scroll + view {
+        scroll = sel + 1 - view;
     }
-    *scroll = (*scroll).min(rows.len().saturating_sub(view));
-    let (sel, scroll) = (*sel, *scroll);
+    scroll = scroll.min(rows.len().saturating_sub(view));
     let now = crate::todo::now();
     let off = crate::usage::utc_offset();
     let w = body.width as usize;
@@ -3551,7 +3695,46 @@ fn draw_todo(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         let tw = (if rw > 0 { rx } else { del_x }).saturating_sub(body.x + 6) as usize;
         buf.set_string(body.x + 5, y, fit(&t.text, tw), ink);
-        app.hits.push((Rect::new(body.x + 4, y, (tw as u16).max(1), 1), Hit::TodoSel(n)));
+        app.hits.push((Rect::new(body.x + 4, y, (tw as u16).max(1), 1), Hit::TodoEdit(t.id)));
+    }
+    if let View::Todo { sel: s, scroll: sc, .. } = &mut app.view {
+        *s = sel;
+        *sc = scroll;
+    }
+    paint_todo_box(buf, r, app, pal);
+}
+
+fn paint_todo_box(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    if r.height < 6 {
+        app.todo_caret = None;
+        return;
+    }
+    let y = r.bottom() - 2;
+    let w = r.width.saturating_sub(2);
+    let box_r = Rect::new(r.x + 1, y, w, 2);
+    buf.set_style(box_r, Style::new().bg(pal.ground));
+    let label = if app.todo_edit.is_some() { "edit" } else { "add " };
+    buf.set_string(box_r.x, y, format!(" {label} "), Style::new().fg(pal.beacon).bg(pal.wall));
+    let text_x = box_r.x + 7;
+    let avail = (box_r.width as usize).saturating_sub(8);
+    let caret = unicode_width::UnicodeWidthStr::width(&app.todo_input[..floor_at(&app.todo_input, app.todo_cur)]);
+    let start = caret.saturating_sub(avail.saturating_sub(1));
+    let shown = crate::app::slice_cols(&app.todo_input, start, start + avail);
+    buf.set_string(text_x, y, &shown, Style::new().fg(pal.ink).bg(pal.ground));
+    buf.set_string(box_r.x, y + 1, " @10m, @3pm or @tomorrow 9:00 sets a reminder", Style::new().fg(pal.haze));
+    app.todo_caret = app.todo_box.then_some((text_x + (caret - start) as u16, y));
+    app.hits.push((box_r, Hit::TodoBox));
+}
+
+fn floor_at(s: &str, at: usize) -> usize {
+    if at >= s.len() {
+        s.len()
+    } else {
+        let mut i = at;
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
     }
 }
 
@@ -3864,11 +4047,13 @@ fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     };
     let now = today(*off);
     let from = [now, now - 6, now - 29, i64::MIN][range];
+    let loaded = rows;
+    let scoped_ever: u64 = loaded.iter().filter(|r| all || r.project == project).map(|r| r.input + r.output).sum();
     let mine: Vec<Row>;
     let rows: &[Row] = if all {
-        rows
+        loaded
     } else {
-        mine = rows.iter().filter(|r| r.project == project).cloned().collect();
+        mine = loaded.iter().filter(|r| r.project == project).cloned().collect();
         &mine
     };
     let w = body.width.saturating_sub(4) as usize;
@@ -3928,7 +4113,15 @@ fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     section("by model", group(rows, from, |r| r.model.clone()).1, &mut lines);
     if total.tokens == 0 {
         lines.push(Line::raw(""));
-        lines.push(Line::styled(" nothing in this period", Style::new().fg(pal.dim)));
+        let mut note = String::from(" nothing in this period");
+        if scoped_ever > 0 {
+            note.push_str(&format!(" \u{00b7} {} in this project over all time", tokens(scoped_ever)));
+        }
+        let elsewhere: u64 = loaded.iter().filter(|r| r.day >= from && !all && r.project != project).map(|r| r.input + r.output).sum();
+        if elsewhere > 0 {
+            note.push_str(&format!(" \u{00b7} {} in other projects", tokens(elsewhere)));
+        }
+        lines.push(Line::styled(note, Style::new().fg(pal.dim)));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(" API-equivalent list price; a subscription isn't billed per token.", Style::new().fg(pal.haze)));
@@ -4109,9 +4302,7 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
         let busy = t.is_some_and(|t| t.busy);
         let sub = t.is_some_and(|t| t.meta.lane.is_some());
         let side = t.is_some_and(|t| t.meta.parent.is_some());
-        let ph = if matches!(app.view, View::Todo { .. }) && live {
-            "add a todo · end with @10m, @3pm or @tomorrow 9:00 to ring a reminder".to_string()
-        } else if matches!(app.view, View::Docs { .. }) && live && app.docs.open.is_some() {
+        let ph = if matches!(app.view, View::Docs { .. }) && live && app.docs.open.is_some() {
             format!("ask {who} about this document · ←/→ pages · esc back to the list")
         } else if matches!(app.view, View::Docs { .. }) && live {
             format!("↑↓ enter to read · or ask {who}: “open the attention paper”, “summarize the spec”")
@@ -4174,7 +4365,8 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
         View::Todo { .. } => {
             left = vec![
                 ("←", "Back", key(KeyCode::Esc, none)),
-                ("+", "Add", key(KeyCode::Enter, none)),
+                ("+", "Add", Hit::TodoBox),
+                ("e", "Edit", Hit::TodoEditSel),
                 ("☐", "Tick", key(KeyCode::Char(' '), none)),
                 ("×", "Remove", key(KeyCode::Delete, none)),
                 ("⇄", "This project / all", key(KeyCode::Tab, none)),

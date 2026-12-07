@@ -60,6 +60,8 @@ pub enum Hit {
     /// The side panel's + (its Open list) and × (close it).
     DockNew,
     DockClose,
+    /// One of the open tabs in the side panel, by index into `dock_tabs`.
+    DockTab(usize),
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
     ResizePane { x: u16, width: u16 },
@@ -88,8 +90,12 @@ pub enum Hit {
     TodoToggle(i64),
     /// Delete a todo.
     TodoDel(i64),
-    /// Select a todo row.
-    TodoSel(usize),
+    /// The todo view's own text box.
+    TodoBox,
+    /// Load this todo into the text box.
+    TodoEdit(i64),
+    /// Load the selected todo into the text box.
+    TodoEditSel,
     /// Select a file or hunk target in View::Diff.
     DiffSel(usize),
     /// Switch View::Diff to a specific diff mode.
@@ -743,6 +749,17 @@ pub enum View {
     },
 }
 
+/// One tab in the right-hand pane. Several can stay open; the live one is what's on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockTab {
+    Lane(ThreadId),
+    Todo,
+    Docs,
+    Diff,
+    Usage,
+    Worktrees,
+}
+
 /// A right-click menu on a room row.
 pub struct RoomMenu {
     pub room: ThreadId,
@@ -922,6 +939,21 @@ pub struct App {
     pub side_first: usize,
     pub side_max: usize,
     pub side_scroll: Option<usize>,
+    /// Tabs left open in the right-hand pane, and which one was last chosen.
+    pub dock_tabs: Vec<DockTab>,
+    pub dock_at: usize,
+    /// The todo view's own box, separate from the room composer.
+    pub todo_input: String,
+    pub todo_cur: usize,
+    pub todo_edit: Option<i64>,
+    pub todo_box: bool,
+    /// Caret for the todo box, set while drawing.
+    pub todo_caret: Option<(u16, u16)>,
+    /// Drag-to-copy: the two ends of the selection, whether the pointer moved, and the last frame's text.
+    pub sel_anchor: Option<(u16, u16)>,
+    pub sel_at: Option<(u16, u16)>,
+    pub sel_moved: bool,
+    pub screen: Vec<String>,
     pub folders: Vec<Folder>,
     /// Archived rooms, read when the Archived list opens.
     pub archived: Vec<(u64, String, String, u64)>,
@@ -1186,6 +1218,17 @@ impl App {
             side_first: 0,
             side_max: 0,
             side_scroll: None,
+            dock_tabs: Vec::new(),
+            dock_at: 0,
+            todo_input: String::new(),
+            todo_cur: 0,
+            todo_edit: None,
+            todo_box: false,
+            todo_caret: None,
+            sel_anchor: None,
+            sel_at: None,
+            sel_moved: false,
+            screen: Vec::new(),
             folders: folders.unwrap_or_default(),
             archived: Vec::new(),
             last_input: Instant::now(),
@@ -2366,6 +2409,7 @@ impl App {
         if !matches!(self.view, View::Docs { .. }) {
             self.view = View::Docs { sel: 0, scroll: 0 };
         }
+        self.note_dock(DockTab::Docs);
         let root = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
         if root != self.docs.root {
             self.docs.open = None;
@@ -2456,8 +2500,15 @@ impl App {
 
     pub fn open_todo(&mut self) {
         self.launcher = false;
-        self.view = View::Todo { all: false, sel: 0, scroll: 0 };
+        if !matches!(self.view, View::Todo { .. }) {
+            self.view = View::Todo { all: false, sel: 0, scroll: 0 };
+            self.todo_box = true;
+            self.todo_input.clear();
+            self.todo_cur = 0;
+            self.todo_edit = None;
+        }
         self.reload_todos();
+        self.note_dock(DockTab::Todo);
     }
 
     /// Add a todo; `text @ 10m` (or `@3pm`, `@tomorrow 9:00`) also sets a reminder.
@@ -2485,6 +2536,86 @@ impl App {
                 None => "added to the todo".to_string(),
             });
             self.reload_todos();
+        }
+    }
+
+    /// `(body, due, dated)`. `dated` is set when the text named a time with `@`.
+    fn split_todo(&mut self, text: &str) -> Option<(String, Option<i64>, bool)> {
+        let off = crate::usage::utc_offset();
+        let now = crate::todo::now();
+        match text.rsplit_once(" @") {
+            Some((b, w)) => match crate::todo::parse_when(w, now, off) {
+                Some(d) => Some((b.trim().to_string(), Some(d), true)),
+                None => {
+                    self.say(format!("can't read the time {:?}; try 10m, 2h, 15:30, 3pm, tomorrow 9:00", w.trim()));
+                    None
+                }
+            },
+            None => Some((text.trim().to_string(), None, false)),
+        }
+    }
+
+    fn begin_todo_edit(&mut self, id: i64) {
+        let Some(text) = self.todos.iter().find(|t| t.id == id).map(|t| t.text.clone()) else { return };
+        self.todo_input = text;
+        self.todo_cur = self.todo_input.len();
+        self.todo_edit = Some(id);
+        self.todo_box = true;
+        let rows = self.todo_rows();
+        if let Some(n) = rows.iter().position(|&k| self.todos[k].id == id) {
+            if let View::Todo { sel, .. } = &mut self.view {
+                *sel = n;
+            }
+        }
+    }
+
+    /// Enter in the todo box: add, or save the row being edited. The room composer is left alone.
+    fn commit_todo_box(&mut self) {
+        let raw = self.todo_input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let editing = self.todo_edit;
+        let Some((body, due, dated)) = self.split_todo(&raw) else { return };
+        if body.is_empty() {
+            return;
+        }
+        let project = self.todo_project();
+        let Some(db) = &self.todo_db else { return };
+        if let Some(id) = editing {
+            let due = if dated { due } else { self.todos.iter().find(|t| t.id == id).and_then(|t| t.due) };
+            if crate::todo::edit(db, id, &body, due).is_ok() {
+                self.say("updated");
+                self.todo_input.clear();
+                self.todo_cur = 0;
+                self.todo_edit = None;
+                self.reload_todos();
+            }
+        } else if crate::todo::add(db, &project, &body, due).is_ok() {
+            self.say(if due.is_some() { "added to the todo, with a reminder".to_string() } else { "added to the todo".to_string() });
+            self.todo_input.clear();
+            self.todo_cur = 0;
+            self.reload_todos();
+        }
+    }
+
+    fn todo_insert(&mut self, s: &str) {
+        let s = s.replace(['\r', '\n'], " ");
+        if s.is_empty() {
+            return;
+        }
+        let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+        self.todo_input.insert_str(at, &s);
+        self.todo_cur = at + s.len();
+    }
+
+    fn nudge_todo(&mut self, d: isize) {
+        let rows = self.todo_rows();
+        let View::Todo { sel, .. } = &mut self.view else { return };
+        if d < 0 {
+            *sel = sel.saturating_sub(1);
+        } else {
+            *sel = (*sel + 1).min(rows.len().saturating_sub(1));
         }
     }
 
@@ -2550,6 +2681,57 @@ impl App {
         self.dirty = true;
     }
 
+    fn todo_box_key(&mut self, k: KeyEvent) -> bool {
+        if !self.todo_box || !matches!(self.view, View::Todo { .. }) {
+            return false;
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char(c) => self.todo_insert(&c.to_string()),
+            KeyCode::Backspace => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                if let Some(prev) = self.todo_input[..at].chars().next_back() {
+                    let from = at - prev.len_utf8();
+                    self.todo_input.replace_range(from..at, "");
+                    self.todo_cur = from;
+                }
+            }
+            KeyCode::Delete => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                if let Some(next) = self.todo_input[at..].chars().next() {
+                    self.todo_input.replace_range(at..at + next.len_utf8(), "");
+                    self.todo_cur = at;
+                }
+            }
+            KeyCode::Left => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                self.todo_cur = self.todo_input[..at].chars().next_back().map(|c| at - c.len_utf8()).unwrap_or(0);
+            }
+            KeyCode::Right => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                self.todo_cur = self.todo_input[at..].chars().next().map(|c| at + c.len_utf8()).unwrap_or(at);
+            }
+            KeyCode::Home => self.todo_cur = 0,
+            KeyCode::End => self.todo_cur = self.todo_input.len(),
+            KeyCode::Enter => self.commit_todo_box(),
+            KeyCode::Up => self.nudge_todo(-1),
+            KeyCode::Down => self.nudge_todo(1),
+            KeyCode::Esc => {
+                if self.todo_edit.is_some() || !self.todo_input.is_empty() {
+                    self.todo_input.clear();
+                    self.todo_cur = 0;
+                    self.todo_edit = None;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn todo_key(&mut self, k: KeyEvent) -> bool {
         if !matches!(self.view, View::Todo { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
@@ -2567,6 +2749,11 @@ impl App {
             KeyCode::Char(' ') => {
                 if let Some(id) = id {
                     self.toggle_todo(id);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(id) = id {
+                    self.begin_todo_edit(id);
                 }
             }
             KeyCode::Delete | KeyCode::Backspace => {
@@ -4869,8 +5056,9 @@ impl App {
                 self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.left != Some(id) && self.split != Some(id) {
-                // Another room: the panel belonged to the one we left.
+            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) && !self.launcher {
+                // Another room, and the panel was a chat beside the one we left.
+                // A todo, diff or other view stays where it is.
                 self.close_panel();
             }
             if changed {
@@ -4894,7 +5082,14 @@ impl App {
             }
             self.threads[i].unread = false;
             self.deferred = false;
-            self.view = View::Chat;
+            let root_now = self.root_of(i);
+            if !(i == root_now && !matches!(self.view, View::Chat)) {
+                self.view = View::Chat;
+            }
+            if i != root_now {
+                let lane = self.threads[i].meta.id;
+                self.note_dock(DockTab::Lane(lane));
+            }
         }
     }
 
@@ -4968,8 +5163,8 @@ impl App {
         }
         self.launcher = false;
         match c {
-            's' => self.open_lane(false, None),
-            'k' => self.open_lane(true, None),
+            's' => self.open_lane(false, None, None),
+            'k' => self.open_lane(true, None, None),
             'c' => self.open_diff(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
@@ -5223,6 +5418,16 @@ impl App {
 
     /// ⌘\: close whatever is in the side panel, or open its list.
     pub fn toggle_dock(&mut self) {
+        if self.dock_tabs.len() > 1 {
+            if let Some(i) = self.dock_tabs.iter().position(|t| self.tab_live(t)) {
+                self.close_dock_tab(i);
+                return;
+            }
+        }
+        if self.dock_tabs.len() == 1 && self.dock_tabs.first().is_some_and(|t| self.tab_live(t)) {
+            self.dock_tabs.clear();
+            self.dock_at = 0;
+        }
         if !matches!(self.view, View::Chat) {
             self.view = View::Chat;
         } else if self.panel().is_some() {
@@ -5230,6 +5435,60 @@ impl App {
         } else {
             self.open_dock();
         }
+        self.dock_keys = self.launcher;
+    }
+
+    pub fn tab_live(&self, tab: &DockTab) -> bool {
+        match tab {
+            DockTab::Lane(id) => matches!(self.view, View::Chat) && self.split == Some(*id),
+            DockTab::Todo => matches!(self.view, View::Todo { .. }),
+            DockTab::Docs => matches!(self.view, View::Docs { .. }),
+            DockTab::Diff => matches!(self.view, View::Diff { .. }),
+            DockTab::Usage => matches!(self.view, View::Usage { .. }),
+            DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
+        }
+    }
+
+    fn note_dock(&mut self, tab: DockTab) {
+        if let Some(i) = self.dock_tabs.iter().position(|t| *t == tab) {
+            self.dock_at = i;
+        } else {
+            self.dock_tabs.push(tab);
+            self.dock_at = self.dock_tabs.len() - 1;
+        }
+    }
+
+    fn apply_dock(&mut self, tab: DockTab) {
+        match tab {
+            DockTab::Lane(id) => {
+                if let Some(i) = self.idx(id) {
+                    self.set_focus(i);
+                }
+            }
+            DockTab::Todo => self.open_todo(),
+            DockTab::Docs => self.open_docs(),
+            DockTab::Diff => self.open_diff(),
+            DockTab::Usage => self.open_usage(),
+            DockTab::Worktrees => self.open_worktrees(),
+        }
+    }
+
+    fn close_dock_tab(&mut self, i: usize) {
+        if i >= self.dock_tabs.len() {
+            return;
+        }
+        self.dock_tabs.remove(i);
+        if self.dock_tabs.is_empty() {
+            self.dock_at = 0;
+            self.close_panel();
+            self.view = View::Chat;
+            self.dock_keys = false;
+            return;
+        }
+        let next = i.min(self.dock_tabs.len() - 1);
+        self.dock_at = next;
+        let tab = self.dock_tabs[next];
+        self.apply_dock(tab);
         self.dock_keys = self.launcher;
     }
 
@@ -5312,12 +5571,38 @@ impl App {
         true
     }
 
-    fn open_lane(&mut self, fork: bool, with: Option<Kind>) {
+    fn open_lane(&mut self, fork: bool, with: Option<Kind>, title: Option<String>) {
         if self.threads.get(self.focus).is_none() {
             return self.say("start a room first");
         }
-        if let Err(e) = self.open_lane_at(self.focus, fork, with, None, true) {
-            self.say(e);
+        match self.open_lane_at(self.focus, fork, with, None, true) {
+            Ok(j) => {
+                if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+                    self.rename_lane(j, &title);
+                }
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    fn rename_lane(&mut self, j: usize, title: &str) {
+        let title = provider::one_line(title, 48);
+        if title.is_empty() {
+            return;
+        }
+        self.threads[j].meta.title = title;
+        self.threads[j].renamed = true;
+        self.save(j);
+    }
+
+    /// First word is an agent when it names one; everything else is the tab's name.
+    fn side_args(&self, args: &[&str]) -> (Option<Kind>, String) {
+        match args.first() {
+            Some(a) => match self.parse_kind(a) {
+                Some(k) => (Some(k), args[1..].join(" ")),
+                None => (None, args.join(" ")),
+            },
+            None => (None, String::new()),
         }
     }
 
@@ -5426,6 +5711,7 @@ impl App {
             self.split = Some(id);
             self.launcher = false;
             self.threads[i].unread = true;
+            self.note_dock(DockTab::Lane(id));
         } else {
             self.threads[i].unread = true;
         }
@@ -5522,7 +5808,13 @@ impl App {
                     Some(Ok(m)) => Some(m),
                     Some(Err(e)) => return json!({"error": e}),
                 };
-                let effort = a["effort"].as_str().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+                let effort = match a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()) {
+                    Some(raw) => match self.canon_effort(&kind, model.as_deref(), raw) {
+                        Ok(e) => Some(e),
+                        Err(e) => return json!({"error": e}),
+                    },
+                    None => None,
+                };
                 let n = self.next_deleg;
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
@@ -5531,7 +5823,7 @@ impl App {
                     Some(m) => format!("{} on {m}", kind.name()),
                     None => kind.name().to_string(),
                 };
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false });
                 // Choosing orchestrator mode is the person's consent to delegation.
                 if orch || self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {who}: {}", provider::one_line(&task, 80))));
@@ -5613,6 +5905,9 @@ impl App {
                 };
                 match self.open_lane_at(i, fork, with, draft.clone(), false) {
                     Ok(j) => {
+                        if let Some(title) = a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.rename_lane(j, title);
+                        }
                         if let Some(m) = model {
                             // The lane's agent started on its default: restart it on this model.
                             let t = &mut self.threads[j];
@@ -5790,7 +6085,7 @@ impl App {
             self.wake(room);
             return;
         }
-        let (room, kind, task, model, effort) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone());
+        let (room, kind, task, model, effort, title) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone());
         let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
         let root = self.root_of(src);
         let s = &self.threads[root];
@@ -5800,7 +6095,7 @@ impl App {
         let mut t = Thread::new(
             ThreadMeta {
                 id,
-                title: format!("{} for {asker}", kind.name()),
+                title: title.filter(|s| !s.is_empty()).map(|s| provider::one_line(&s, 48)).unwrap_or_else(|| format!("{} for {asker}", kind.name())),
                 kind,
                 model: model.clone(),
                 cwd: s.meta.cwd.clone(),
@@ -6020,6 +6315,7 @@ impl App {
             confirm: false,
             nav: false,
         };
+        self.note_dock(DockTab::Diff);
         self.refresh_live(id);
     }
 
@@ -6552,6 +6848,7 @@ impl App {
 
     pub fn open_usage(&mut self) {
         self.view = View::Usage { rows: None, range: 2, all: self.focused().is_none(), scroll: 0 };
+        self.note_dock(DockTab::Usage);
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
             let (rows, off) = crate::usage::scan(&crate::store::data_dir());
@@ -6575,6 +6872,7 @@ impl App {
             busy: repo.is_some(),
             error: repo.is_none().then(|| "Not in a git repository".to_string()),
         };
+        self.note_dock(DockTab::Worktrees);
         self.refresh_worktrees();
     }
 
@@ -6977,6 +7275,9 @@ impl App {
                 m.sel = 0;
                 m.top = 0;
             }
+            Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
+                self.todo_insert(&s);
+            }
             Event::Paste(s) => {
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
                 // Dragging files into the terminal pastes their paths: they attach.
@@ -7072,7 +7373,14 @@ impl App {
                             self.dirty = true;
                             return;
                         }
-                        let Some((room, y, h, max)) = self.drag else { return };
+                        let Some((room, y, h, max)) = self.drag else {
+                            if self.sel_anchor.is_some() {
+                                self.sel_at = Some((m.column, m.row));
+                                self.sel_moved |= self.sel_at != self.sel_anchor;
+                                self.dirty = true;
+                            }
+                            return;
+                        };
                         self.bar_to(room, y, h, max, m.row);
                         return;
                     }
@@ -7094,6 +7402,10 @@ impl App {
                                 self.say("drop it on the message box to attach it");
                             }
                             self.dirty = true;
+                        }
+                        if self.sel_moved {
+                            self.copy_selection();
+                            self.sel_moved = false;
                         }
                         return;
                     }
@@ -7125,6 +7437,20 @@ impl App {
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                         if matches!(target, Some(Hit::Composer { .. })) {
                             self.dock_keys = false;
+                            self.todo_box = false;
+                        }
+                        if matches!(target, Some(Hit::TodoBox)) {
+                            self.todo_box = true;
+                        }
+                        let selecting = !matches!(target, Some(Hit::Bar { .. } | Hit::DocBar { .. } | Hit::ResizePane { .. }));
+                        if selecting {
+                            self.sel_anchor = Some((m.column, m.row));
+                            self.sel_at = Some((m.column, m.row));
+                            self.sel_moved = false;
+                        } else {
+                            self.sel_anchor = None;
+                            self.sel_at = None;
+                            self.sel_moved = false;
                         }
                         // A click inside a pane focuses it first, so the action lands there.
                         let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
@@ -7249,6 +7575,9 @@ impl App {
         if self.secret_for.is_some() {
             return self.secret_key(k);
         }
+        if self.copy_key(k) {
+            return;
+        }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
         }
@@ -7307,6 +7636,9 @@ impl App {
                 return;
             }
             if self.launcher && self.launcher_key(k) {
+                return;
+            }
+            if self.todo_box_key(k) {
                 return;
             }
             if self.todo_key(k) {
@@ -7887,14 +8219,15 @@ impl App {
         }
         let Some((agent, info)) = self.picked() else { return };
         let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
+        let levels = self.picker_efforts(&agent, &info.id);
         let Some(m) = self.menu.as_mut() else { return };
-        if info.efforts.is_empty() {
+        if levels.is_empty() {
             m.effort = None;
-        } else if !m.effort.as_ref().is_some_and(|e| info.efforts.contains(e)) {
-            m.effort = cur.filter(|e| info.efforts.contains(e))
+        } else if !m.effort.as_ref().is_some_and(|e| levels.iter().any(|x| x == e)) {
+            m.effort = cur.filter(|e| levels.iter().any(|x| x == e))
                 .or(info.default_effort.clone())
-                .or_else(|| info.efforts.iter().find(|e| *e == "medium").cloned())
-                .or_else(|| info.efforts.first().cloned());
+                .or_else(|| levels.iter().find(|e| *e == "medium").cloned())
+                .or_else(|| levels.first().cloned());
         }
     }
 
@@ -7963,7 +8296,7 @@ impl App {
             _ => agent.clone(),
         };
         let efforts = match items.get(m.sel).map(|i| &i.act) {
-            Some(Act::Model(a, id)) => self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == *id)).map(|x| x.efforts.clone()).unwrap_or_default(),
+            Some(Act::Model(a, id)) => self.picker_efforts(a, id),
             _ => Vec::new(),
         };
         let mut info = Vec::new();
@@ -8020,9 +8353,10 @@ impl App {
             let evolve_cmd = if self.auto_evolve { "evolve off" } else { "evolve on" };
             items.push(Item::new(evolve_label, "toggle automatic self-evolution after turns", Act::Run(evolve_cmd.into())));
         }
-        let acts: [(&str, &str, &str, Act); 25] = [
+        let acts: [(&str, &str, &str, Act); 26] = [
             ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
+            ("Reasoning effort…", "set or clear this room's reasoning level", "/effort", Act::Complete("/effort ".into())),
             ("Search transcripts…", "search messages across active and archived rooms", "^f", Act::Run("search".into())),
             ("Evolve harness now", "run Harness² self-evolution on this room", "/evolve now", Act::Run("evolve now".into())),
             ("Durable memory", "view project and user memory entries", "/memory", Act::Run("memory list".into())),
@@ -8059,6 +8393,22 @@ impl App {
         }
     }
 
+    /// Skies for `/scene`, each with its colour, plus the ways to cycle or hide it.
+    fn scene_choices() -> Vec<Item> {
+        let mut v: Vec<Item> = crate::scene::names()
+            .enumerate()
+            .map(|(i, name)| {
+                Item::new(name, crate::scene::desc(name), Act::Run(format!("scene {name}")))
+                    .dot(crate::scene::preview_color(i as u8))
+            })
+            .collect();
+        v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
+        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
+        v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
+        v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
+        v
+    }
+
     /// Popup items for what's typed after `/`.
     fn slash_data(&self) -> MenuData {
         let mut d = MenuData::default();
@@ -8068,6 +8418,9 @@ impl App {
         }
         let body = &s[1..];
         match body.split_once(' ') {
+            None if body == "scene" => {
+                d.items = Self::scene_choices();
+            }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
                     let act = if a.starts_with('<') { Act::Complete(format!("/{n} ")) } else { Act::Run(n.to_string()) };
@@ -8152,20 +8505,7 @@ impl App {
                     ("skills", 1) => vec![
                         Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
                     ],
-                    ("scene", 1) => {
-                        let mut v: Vec<Item> = crate::scene::names()
-                            .enumerate()
-                            .map(|(i, name)| {
-                                Item::new(name, crate::scene::desc(name), Act::Run(format!("scene {name}")))
-                                    .dot(crate::scene::preview_color(i as u8))
-                            })
-                            .collect();
-                        v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
-                        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
-                        v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
-                        v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
-                        v
-                    }
+                    ("scene", 1) => Self::scene_choices(),
                     ("update", 1) => vec![
                         Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
                         Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
@@ -8716,6 +9056,119 @@ impl App {
         self.save(i);
     }
 
+    fn levels_for(&self, kind: &Kind, model: Option<&str>) -> Option<Vec<String>> {
+        let agent = kind.name();
+        let catalog = self.catalog.get(agent).cloned().unwrap_or_default();
+        if let Some(id) = model {
+            if let Some(m) = catalog.iter().find(|m| m.id == id) {
+                if !m.efforts.is_empty() {
+                    return Some(m.efforts.clone());
+                }
+            }
+        }
+        let mut union = Vec::new();
+        for m in &catalog {
+            for e in &m.efforts {
+                if !union.iter().any(|u: &String| u.eq_ignore_ascii_case(e)) {
+                    union.push(e.clone());
+                }
+            }
+        }
+        if !union.is_empty() {
+            return Some(union);
+        }
+        match kind {
+            Kind::Claude => Some(["low", "medium", "high", "xhigh", "max"].into_iter().map(str::to_string).collect()),
+            Kind::Codex => Some(["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect()),
+            Kind::Agy | Kind::OpenCode | Kind::Acp { .. } => Some(["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect()),
+        }
+    }
+
+    /// Levels for the model picker's reasoning row. A model's own list wins;
+    /// otherwise the provider's known levels, so every agent has a selector.
+    fn picker_efforts(&self, agent: &str, model_id: &str) -> Vec<String> {
+        let Some(kind) = self.parse_kind(agent) else {
+            return ["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect();
+        };
+        let model = (!model_id.is_empty()).then_some(model_id);
+        self.levels_for(&kind, model).unwrap_or_default()
+    }
+
+    fn effort_levels(&self, i: usize) -> Option<Vec<String>> {
+        let kind = self.threads.get(i)?.meta.kind.clone();
+        let model = self.threads.get(i)?.meta.model.clone();
+        self.levels_for(&kind, model.as_deref())
+    }
+
+    fn canon_effort(&self, kind: &Kind, model: Option<&str>, raw: &str) -> Result<String, String> {
+        let Some(levels) = self.levels_for(kind, model) else {
+            return Err("this agent hasn't reported reasoning levels yet; open the model picker once (ctrl-p) so kiln can read them".into());
+        };
+        levels.into_iter().find(|l| l.eq_ignore_ascii_case(raw)).ok_or_else(|| {
+            let levels = self.levels_for(kind, model).unwrap_or_default();
+            format!("no reasoning level {raw:?} \u{00b7} {}", levels.join(", "))
+        })
+    }
+
+    fn set_effort(&mut self, i: usize, effort: Option<String>) {
+        let Some(t) = self.threads.get_mut(i) else { return };
+        if t.meta.effort == effort {
+            return;
+        }
+        let label = effort.clone().unwrap_or_else(|| "default".into());
+        let live = matches!(t.meta.kind, Kind::Codex | Kind::Agy | Kind::OpenCode | Kind::Acp { .. }) && t.tx.is_some();
+        let restart = matches!(t.meta.kind, Kind::Claude) && t.tx.is_some() && effort.is_some();
+        let busy = t.busy;
+        if live {
+            if let (Some(tx), Some(e)) = (t.tx.as_ref(), effort.as_ref()) {
+                let _ = tx.send(Cmd::SetEffort(e.clone()));
+            }
+        }
+        if restart && !busy {
+            t.tx = None;
+        }
+        t.meta.effort = effort;
+        let note = if restart && !busy {
+            format!("reasoning \u{2192} {label} (applies from your next message)")
+        } else if restart {
+            format!("reasoning \u{2192} {label} (after this turn, on restart)")
+        } else {
+            format!("reasoning \u{2192} {label}")
+        };
+        t.push(Block::Notice(note));
+        self.save(i);
+    }
+
+    fn effort_cmd(&mut self, args: &[&str]) {
+        if self.threads.get(self.focus).is_none() {
+            self.say("no room yet; /new an agent first");
+            return;
+        }
+        let i = self.focus;
+        let Some(levels) = self.effort_levels(i) else {
+            self.say("this agent hasn't reported reasoning levels yet; open the model picker once (ctrl-p) so kiln can read them");
+            return;
+        };
+        let Some(arg) = args.first().copied() else {
+            let cur = self.threads[i].meta.effort.clone().or_else(|| {
+                let id = self.threads[i].meta.model.clone();
+                let agent = self.threads[i].meta.kind.name().to_string();
+                id.and_then(|id| self.catalog.get(&agent).and_then(|list| list.iter().find(|m| m.id == id).and_then(|m| m.default_effort.clone())))
+            });
+            let shown = cur.unwrap_or_else(|| "default".into());
+            self.say(format!("reasoning {shown} \u{00b7} {}", levels.join(", ")));
+            return;
+        };
+        if arg.eq_ignore_ascii_case("default") || arg.eq_ignore_ascii_case("auto") {
+            self.set_effort(i, None);
+            return;
+        }
+        match self.canon_effort(&self.threads[i].meta.kind.clone(), self.threads[i].meta.model.as_deref(), arg) {
+            Ok(level) => self.set_effort(i, Some(level)),
+            Err(e) => self.say(e),
+        }
+    }
+
     fn recall(&mut self, d: isize) {
         if self.history.is_empty() {
             return;
@@ -8821,9 +9274,6 @@ impl App {
         }
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
-            return;
-        } else if matches!(self.view, View::Todo { .. }) {
-            self.add_todo(&text);
             return;
         }
         if self.threads.is_empty() {
@@ -9019,6 +9469,11 @@ impl App {
             Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
             Hit::DockNew => self.open_dock(),
+            Hit::DockTab(i) => {
+                if let Some(tab) = self.dock_tabs.get(i).copied() {
+                    self.apply_dock(tab);
+                }
+            }
             Hit::Fold { room, block } => {
                 if let Some(t) = self.threads.get_mut(room) {
                     if t.open_all {
@@ -9167,9 +9622,21 @@ impl App {
                     self.say("unqueued; edit it, enter sends");
                 }
             }
-            Hit::TodoSel(k) => {
-                if let View::Todo { sel, .. } = &mut self.view {
-                    *sel = k;
+            Hit::TodoBox => {
+                self.todo_box = true;
+                self.todo_cur = self.todo_cur.min(self.todo_input.len());
+            }
+            Hit::TodoEdit(id) => self.begin_todo_edit(id),
+            Hit::TodoEditSel => {
+                let id = {
+                    let rows = self.todo_rows();
+                    match &self.view {
+                        View::Todo { sel, .. } => rows.get(*sel).map(|&k| self.todos[k].id),
+                        _ => None,
+                    }
+                };
+                if let Some(id) = id {
+                    self.begin_todo_edit(id);
                 }
             }
             Hit::DiffSel(k) => {
@@ -9312,6 +9779,30 @@ impl App {
         };
         osc52(&text);
         self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
+    }
+
+    fn copy_key(&mut self, k: KeyEvent) -> bool {
+        let c = matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'));
+        if !c {
+            return false;
+        }
+        let cmd = k.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl_shift = k.modifiers.contains(KeyModifiers::CONTROL) && k.modifiers.contains(KeyModifiers::SHIFT);
+        if !(cmd || ctrl_shift) {
+            return false;
+        }
+        self.copy_selection()
+    }
+
+    fn copy_selection(&mut self) -> bool {
+        let (Some(a), Some(b)) = (self.sel_anchor, self.sel_at) else { return false };
+        let text = selection_text(&self.screen, a, b);
+        if text.is_empty() {
+            return false;
+        }
+        osc52(&text);
+        self.say(format!("copied {} chars", text.chars().count()));
+        true
     }
 
     pub fn default_kind(&self) -> Kind {
@@ -9487,6 +9978,7 @@ impl App {
                     None => self.say("no room yet; /new an agent first, or ctrl-p to pick one"),
                 }
             }
+            "effort" => self.effort_cmd(&args),
             "bili" => {
                 let on = args.first().map(|a| *a != "off").unwrap_or(true);
                 if let Some(t) = self.threads.get_mut(self.focus) {
@@ -9504,17 +9996,9 @@ impl App {
             }
             "side" | "fork" => {
                 let fork = cmd.trim_start_matches('/') == "fork" || menu::command(cmd) == Some("fork");
-                let with = match args.first() {
-                    Some(a) => match self.parse_kind(a) {
-                        Some(k) => Some(k),
-                        None => {
-                            self.say(format!("no agent called {a}"));
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                self.open_lane(fork, with);
+                let (with, title) = self.side_args(&args);
+                let title = title.trim().to_string();
+                self.open_lane(fork, with, (!title.is_empty()).then_some(title));
             }
             "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
@@ -10472,6 +10956,17 @@ mod tests {
             side_first: 0,
             side_max: 0,
             side_scroll: None,
+            dock_tabs: Vec::new(),
+            dock_at: 0,
+            todo_input: String::new(),
+            todo_cur: 0,
+            todo_edit: None,
+            todo_box: false,
+            todo_caret: None,
+            sel_anchor: None,
+            sel_at: None,
+            sel_moved: false,
+            screen: Vec::new(),
             folders: Vec::new(),
             archived: Vec::new(),
             last_input: Instant::now(),
@@ -12562,6 +13057,12 @@ index 111..222 100644
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
         app.motion_ok = true;
 
+        app.input = "/scene".into();
+        let bare = app.slash_data();
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+            let it = bare.items.iter().find(|it| it.label == name).unwrap_or_else(|| panic!("missing /scene swatch {name}"));
+            assert!(it.dot.is_some(), "{name} has no colour");
+        }
         app.input = "/scene ".into();
         let data = app.slash_data();
         for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
@@ -12637,6 +13138,143 @@ index 111..222 100644
         assert!(app.update_restart);
         assert!(app.quit);
     }
+
+    #[tokio::test]
+    async fn clicking_the_room_keeps_the_todo_open_and_edit_stays_in_its_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.todo_db = Some(crate::todo::open(tmp.path()).unwrap());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.add_todo("ship the release");
+        app.open_todo();
+        app.input = "do not send".into();
+        app.set_focus(0);
+        assert!(matches!(app.view, View::Todo { .. }));
+        assert_eq!(app.input, "do not send");
+        let id = app.todos[0].id;
+        app.begin_todo_edit(id);
+        app.todo_input = "shipped".into();
+        app.commit_todo_box();
+        assert_eq!(app.todos[0].text, "shipped");
+        assert!(app.todos[0].due.is_none());
+        assert_eq!(app.input, "do not send");
+        assert!(matches!(app.view, View::Todo { .. }));
+        app.add_todo("ping @10m");
+        let due = app.todos.iter().find(|t| t.text == "ping").and_then(|t| t.due);
+        assert!(due.is_some());
+        let id = app.todos.iter().find(|t| t.text == "ping").unwrap().id;
+        app.begin_todo_edit(id);
+        app.todo_input = "pong".into();
+        app.commit_todo_box();
+        assert_eq!(app.todos.iter().find(|t| t.id == id).unwrap().due, due);
+    }
+
+    #[tokio::test]
+    async fn effort_uses_reported_levels_and_reaches_a_live_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.catalog.insert(
+            "codex".into(),
+            vec![ModelInfo {
+                id: "gpt".into(),
+                label: "GPT".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("medium".into()),
+            }],
+        );
+        app.new_thread(Kind::Codex, Some("gpt".into()), false, false, None);
+        app.slash("effort high");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        app.slash("effort turbo");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.slash("effort low");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("low"));
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(s)) if s == "low"));
+        app.threads[0].meta.kind = Kind::Agy;
+        app.threads[0].meta.model = None;
+        app.catalog.remove("agy");
+        app.installed = vec![("agy".into(), true), ("claude".into(), true), ("codex".into(), true), ("opencode".into(), true)];
+        assert_eq!(app.picker_efforts("agy", ""), vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(app.picker_efforts("opencode", ""), vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(app.picker_efforts("claude", ""), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(app.picker_efforts("codex", "gpt"), vec!["low", "medium", "high", "xhigh"]);
+        app.slash("effort high");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        app.open_menu(MenuKind::Model);
+        let n = app.ready_agents().len();
+        for tab in 0..=n {
+            {
+                let menu = app.menu.as_mut().unwrap();
+                menu.tab = tab;
+                menu.sel = 0;
+            }
+            let menu = app.menu.as_ref().unwrap();
+            let data = app.menu_data(menu);
+            assert!(!data.efforts.is_empty(), "tab {tab} has a reasoning selector: {:?}", data.efforts);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_start_uses_the_title_the_agent_chose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.threads[0].meta.orchestrate = true;
+        let room = app.threads[0].meta.id;
+        let v = app.delegate(&serde_json::json!({
+            "op": "agent_start",
+            "room": room,
+            "agent": "codex",
+            "task": "check the picker",
+            "title": "Picker review",
+        }));
+        assert!(v.get("error").is_none(), "{v}");
+        let lane = app.threads.iter().find(|t| t.meta.parent.is_some()).expect("side chat");
+        assert_eq!(lane.meta.title, "Picker review");
+        assert!(lane.renamed);
+    }
+
+    #[tokio::test]
+    async fn side_chat_title_is_the_words_after_the_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let (kind, title) = app.side_args(&["claude", "Review", "the", "API"]);
+        assert_eq!(kind.unwrap().name(), "claude");
+        assert_eq!(title, "Review the API");
+        let (kind, title) = app.side_args(&["Review", "the", "API"]);
+        assert!(kind.is_none());
+        assert_eq!(title, "Review the API");
+        app.threads.push(Thread::new(test_meta(1, "side 1", None, None), vec![], true));
+        app.rename_lane(0, "Review the API");
+        assert_eq!(app.threads[0].meta.title, "Review the API");
+        assert!(app.threads[0].renamed);
+    }
+
+    #[tokio::test]
+    async fn opening_todo_then_diff_keeps_both_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.open_todo();
+        app.open_diff();
+        assert!(app.dock_tabs.contains(&DockTab::Todo));
+        assert!(app.dock_tabs.contains(&DockTab::Diff));
+        assert!(matches!(app.view, View::Diff { .. }));
+    }
+
+    #[test]
+    fn selection_text_keeps_wide_characters_and_joins_rows() {
+        let screen = vec!["hello \u{4e16}\u{754c}".into(), "second line".into()];
+        assert_eq!(selection_text(&screen, (0, 0), (4, 0)), "hello");
+        assert_eq!(selection_text(&screen, (6, 0), (7, 0)), "\u{4e16}");
+        let both = selection_text(&screen, (0, 0), (5, 1));
+        assert!(both.starts_with("hello"));
+        assert!(both.ends_with("second"));
+        assert!(both.contains('\n'));
+    }
 }
 
 fn resolve_login_cmd(agents: &HashMap<String, Vec<String>>, name: &str) -> Option<(String, &'static [&'static str])> {
@@ -12700,6 +13338,74 @@ fn write_json<T: serde::Serialize>(name: &str, v: &T) {
             let _ = std::fs::rename(tmp, dir.join(name));
         }
     }
+}
+
+/// Byte index at or before `at` that starts a character.
+fn floor_char(s: &str, at: usize) -> usize {
+    if at >= s.len() {
+        return s.len();
+    }
+    let mut i = at;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// `s[start..end]` in display columns. A wide character is kept whole.
+pub(crate) fn slice_cols(s: &str, start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            if col > start && col <= end {
+                out.push(ch);
+            }
+            continue;
+        }
+        if col >= end {
+            break;
+        }
+        if col + w > start {
+            out.push(ch);
+        }
+        col += w;
+    }
+    out
+}
+
+/// Text between two cells of a frame, one display row per entry. Columns are terminal columns.
+pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16)) -> String {
+    if a == b {
+        return String::new();
+    }
+    let (x0, y0) = (a.0.min(b.0) as usize, a.1.min(b.1) as usize);
+    let (x1, y1) = (a.0.max(b.0) as usize, a.1.max(b.1) as usize);
+    let mut lines = Vec::new();
+    for y in y0..=y1 {
+        let Some(row) = screen.get(y) else { continue };
+        let (from, to) = if y0 == y1 {
+            (x0, x1.saturating_add(1))
+        } else if y == y0 {
+            (x0, usize::MAX / 4)
+        } else if y == y1 {
+            (0, x1.saturating_add(1))
+        } else {
+            (0, usize::MAX / 4)
+        };
+        lines.push(slice_cols(row, from, to).trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    lines.join("\n")
 }
 
 /// Put text on the system clipboard through the terminal (OSC 52).
@@ -13016,6 +13722,8 @@ struct Deleg {
     /// The model and reasoning level the asking agent chose (None: the agent's default).
     model: Option<String>,
     effort: Option<String>,
+    /// Name for the side chat, when the asking agent passed one.
+    title: Option<String>,
     state: DState,
     thread: Option<ThreadId>,
     text: String,

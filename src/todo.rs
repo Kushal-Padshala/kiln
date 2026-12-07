@@ -75,6 +75,17 @@ pub fn delete(db: &Connection, id: i64) -> rusqlite::Result<usize> {
     db.execute("DELETE FROM todos WHERE id=?1", params![id])
 }
 
+/// Change the text and reminder. `fired` resets only when the reminder time changes.
+pub fn edit(db: &Connection, id: i64, text: &str, due: Option<i64>) -> rusqlite::Result<usize> {
+    let prev: Option<Option<i64>> = db.query_row("SELECT due FROM todos WHERE id=?1", params![id], |r| r.get(0)).ok();
+    let reset = prev.is_some_and(|old| old != due);
+    if reset {
+        db.execute("UPDATE todos SET text=?2, due=?3, fired=0 WHERE id=?1", params![id, text.trim(), due])
+    } else {
+        db.execute("UPDATE todos SET text=?2, due=?3 WHERE id=?1", params![id, text.trim(), due])
+    }
+}
+
 pub fn mark_fired(db: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
     for id in ids {
         db.execute("UPDATE todos SET fired=1 WHERE id=?1", params![id])?;
@@ -244,7 +255,8 @@ fn agent_tools() -> Value {
             "agent":{"type":"string","description":"Which agent: codex, claude, agy, opencode, cursor, copilot, grok, or another the user set up."},
             "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."},
             "model":{"type":"string","description":"Optional model for it to run on, as the user named it (e.g. 'sonnet 5.5', 'opus', 'gpt-5.5-codex', 'gemini 3 pro'). kiln matches it to that agent's models and starts it on that model; if it doesn't match, the error lists the models to pick from. Always pass it when the user asked for a particular model. Omit for the agent's default."},
-            "effort":{"type":"string","description":"Optional reasoning level for that model (e.g. low, medium, high, xhigh), when the user asked for one."}},
+            "effort":{"type":"string","description":"Optional reasoning level for that model (e.g. low, medium, high, xhigh), when the user asked for one."},
+            "title":{"type":"string","description":"Short name for the side chat. Pass one whenever you can: the name the user gave, or a few words for the task."}},
           "required":["agent","task"]}},
         {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again, or end your turn: kiln sends the reply when it's ready. Optional.",
          "inputSchema":{"type":"object","properties":{
@@ -256,6 +268,7 @@ fn agent_tools() -> Value {
             "agent":{"type":"string","description":"Which agent; leave out for the same one as you."},
             "fork":{"type":"boolean","description":"Carry this conversation over (default false: a fresh chat)."},
             "model":{"type":"string","description":"Optional model for the chat, as the user named it (e.g. 'sonnet 5.5'). Pass it whenever the user asked for one."},
+            "title":{"type":"string","description":"Name for the side chat tab. Always pass one: the name the user gave, or a few words for what the chat is for."},
             "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}},
         {"name":"card","description":"Put one decision in front of the user as a card in kiln's sidebar: a short yes/no question, up to four short facts, and what you recommend. They answer yes, no, later, or in their own words, and the answer comes back to you as a new message, so end your turn after posting. Use it instead of asking in plain text when you need their decision, especially on a scheduled check. Never use it to ask for permission to run tools: kiln asks for those itself.",
          "inputSchema":{"type":"object","properties":{
