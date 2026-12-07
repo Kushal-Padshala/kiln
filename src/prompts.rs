@@ -257,14 +257,41 @@ pub fn discover_with_skills_in(
     map.into_values().collect()
 }
 
+fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+fn is_safe_discovery_dir(dir: &Path, scope: Scope) -> bool {
+    if !matches!(scope, Scope::Project | Scope::SkillProject) {
+        return true;
+    }
+    if !is_real_dir(dir) {
+        return false;
+    }
+    if let Some(parent) = dir.parent()
+        && parent.file_name() == Some(OsStr::new(".kiln"))
+        && !is_real_dir(parent)
+    {
+        return false;
+    }
+    true
+}
+
 fn load_dir(dir: &Path, scope: Scope, out: &mut BTreeMap<String, Prompt>) {
+    if !is_safe_discovery_dir(dir, scope) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
+        .filter(|p| is_real_file(p) && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")))
         .collect();
     paths.sort();
     for path in paths {
@@ -283,18 +310,21 @@ fn load_dir(dir: &Path, scope: Scope, out: &mut BTreeMap<String, Prompt>) {
 }
 
 fn load_skill_dir(dir: &Path, scope: Scope, out: &mut BTreeMap<String, Prompt>) {
+    if !is_safe_discovery_dir(dir, scope) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| is_real_dir(p))
         .collect();
     dirs.sort();
     for skill_dir in dirs {
         let skill_path = skill_dir.join("SKILL.md");
-        if !skill_path.is_file() {
+        if !is_real_file(&skill_path) {
             continue;
         }
         let Some(slug) = skill_dir.file_name().and_then(|s| s.to_str()) else {
@@ -614,5 +644,60 @@ $ARGUMENTS
                 PathBuf::from("/home/alice/.config/kiln/skills"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_skips_symlinks_in_prompts_and_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("skill_dir")).unwrap();
+        std::fs::write(outside.join("secret.md"), "SECRET_PROMPT").unwrap();
+        std::fs::write(outside.join("skill_dir").join("SKILL.md"), "SECRET_SKILL").unwrap();
+
+        // Case 1: symlinked files and skill subdirs inside .kiln/prompts and .kiln/skills.
+        let repo = tmp.path().join("repo");
+        let prompts_dir = repo.join(".kiln").join("prompts");
+        let skills_dir = repo.join(".kiln").join("skills");
+        std::fs::create_dir_all(&prompts_dir).unwrap();
+        std::fs::create_dir_all(skills_dir.join("linked-file")).unwrap();
+        std::fs::create_dir_all(skills_dir.join("ok-skill")).unwrap();
+        std::fs::write(prompts_dir.join("ok.md"), "Safe prompt").unwrap();
+        std::fs::write(skills_dir.join("ok-skill").join("SKILL.md"), "Safe skill").unwrap();
+
+        std::os::unix::fs::symlink(outside.join("secret.md"), prompts_dir.join("evil.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("skill_dir"), skills_dir.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("skill_dir").join("SKILL.md"),
+            skills_dir.join("linked-file").join("SKILL.md"),
+        )
+        .unwrap();
+
+        let found = discover_with_skills_in(&[prompts_dir], &[], &[skills_dir], &[]);
+        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["ok", "ok-skill"]);
+
+        // Case 2: symlinked .kiln/prompts and .kiln/skills directories themselves.
+        let repo2 = tmp.path().join("repo2");
+        std::fs::create_dir_all(repo2.join(".kiln")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo2.join(".kiln").join("prompts")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo2.join(".kiln").join("skills")).unwrap();
+        let found2 = discover_with_skills_in(
+            &[repo2.join(".kiln").join("prompts")],
+            &[],
+            &[repo2.join(".kiln").join("skills")],
+            &[],
+        );
+        assert!(found2.is_empty());
+
+        // Case 3: symlinked .kiln parent directory.
+        let repo3 = tmp.path().join("repo3");
+        let outside_kiln = tmp.path().join("outside_kiln");
+        std::fs::create_dir_all(outside_kiln.join("prompts")).unwrap();
+        std::fs::write(outside_kiln.join("prompts").join("p.md"), "Escaped").unwrap();
+        std::fs::create_dir_all(&repo3).unwrap();
+        std::os::unix::fs::symlink(&outside_kiln, repo3.join(".kiln")).unwrap();
+        let found3 = discover_with_skills_in(&[repo3.join(".kiln").join("prompts")], &[], &[], &[]);
+        assert!(found3.is_empty());
     }
 }

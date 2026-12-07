@@ -95,9 +95,12 @@ fn list_from(root: &Path, home: &Path, data_dir: Option<&Path>) -> Vec<Found> {
     }
     let mut seen_dirs = HashSet::new();
     for dir in acp_roots {
-        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if seen_dirs.insert(canon.clone()) {
-            out.extend(acp_list(&root, &canon));
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_dirs.insert(canon) {
+            out.extend(acp_list(&root, &dir));
         }
     }
     out.sort_by_key(|f| -f.when);
@@ -191,7 +194,14 @@ fn codex_list(root: &Path, base: &Path) -> Vec<Found> {
 /// follow symlinks, so `is_dir()` is false for a link and a symlink loop cannot recurse.
 const WALK_MAX_DEPTH: usize = 24;
 
+fn is_real_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !is_real_dir(dir) {
+        return;
+    }
     walk_at(dir, out, 0);
 }
 
@@ -236,6 +246,9 @@ fn blocks_jsonl(path: &Path, parse: fn(&Value, &mut Vec<Block>)) -> Vec<Block> {
 }
 
 fn walk_ext(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    if !is_real_dir(dir) {
+        return;
+    }
     walk_ext_at(dir, exts, out, 0);
 }
 
@@ -1236,6 +1249,32 @@ mod tests {
 
         let found = list_in(&proj, &home);
         assert!(found.iter().any(|f| f.id == "s1"), "{found:?}");
+
+        // Symlinked starting directories are skipped by walk, walk_ext, and list_in.
+        let outside = tmp.path().join("outside_sessions");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("rollout-escape.jsonl"), "{}").unwrap();
+        std::fs::write(
+            outside.join("escape.json"),
+            serde_json::json!({"cwd": proj, "messages": [{"role": "user", "text": "escape"}]}).to_string(),
+        )
+        .unwrap();
+        let link_root = tmp.path().join("linked_root");
+        std::os::unix::fs::symlink(&outside, &link_root).unwrap();
+        let mut sym_files = Vec::new();
+        walk(&link_root, &mut sym_files);
+        assert!(sym_files.is_empty(), "walk must skip symlinked root dir: {sym_files:?}");
+        let mut sym_ext = Vec::new();
+        walk_ext(&link_root, &["json", "jsonl"], &mut sym_ext);
+        assert!(sym_ext.is_empty(), "walk_ext must skip symlinked root dir: {sym_ext:?}");
+
+        let sym_home = tmp.path().join("sym_home");
+        std::fs::create_dir_all(sym_home.join(".codex")).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_home.join(".codex/sessions")).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_home.join(".agy")).unwrap();
+        std::fs::create_dir_all(sym_home.join(".acp")).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_home.join(".acp/sessions")).unwrap();
+        assert!(list_in(&proj, &sym_home).is_empty());
     }
 
     #[test]

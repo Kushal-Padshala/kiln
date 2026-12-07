@@ -226,12 +226,19 @@ impl Pic {
 
 /// Height over width of a terminal cell, from the tty's pixel size (2 if unknown).
 fn cell_aspect() -> f32 {
+    if cfg!(test) {
+        return 2.0;
+    }
     match crossterm::terminal::window_size() {
         Ok(w) if w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0 => {
-            ((w.height as f32 / w.rows as f32) / (w.width as f32 / w.columns as f32)).clamp(1.0, 4.0)
+            aspect_from(w.width, w.height, w.columns, w.rows)
         }
         _ => 2.0,
     }
+}
+
+fn aspect_from(width: u16, height: u16, columns: u16, rows: u16) -> f32 {
+    ((height as f32 / rows as f32) / (width as f32 / columns as f32)).clamp(1.0, 4.0)
 }
 
 /// Images the terminal holds (id → the cells its placement spans).
@@ -423,5 +430,12 @@ mod tests {
         // Transparent pixels take the colour underneath.
         let t = Pic::from_rgba(1, 1, &[0, 0, 0, 0], [9, 8, 7]).unwrap();
         assert_eq!(t.rgb, vec![9, 8, 7]);
+    }
+
+    #[test]
+    fn aspect_from_computes_and_clamps_cell_ratio() {
+        assert_eq!(aspect_from(800, 480, 100, 30), 2.0);
+        assert_eq!(aspect_from(1000, 200, 100, 100), 1.0);
+        assert_eq!(aspect_from(100, 1000, 100, 100), 4.0);
     }
 }

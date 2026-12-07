@@ -15,9 +15,37 @@ pub const CAP: usize = 30_000;
 const WEB_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WEB_USER_AGENT: &str = "kiln/0.1";
 
-/// Read-only tools run without asking.
+/// Read-only tools run without asking when targeting paths inside `cwd`.
+#[allow(dead_code)]
 pub fn read_only(name: &str) -> bool {
     matches!(name, "read" | "grep" | "glob" | "ls")
+}
+
+/// Read-only tools skip approval only when all referenced paths stay inside `cwd`
+/// (and `glob` has no leading `/`, `~/`, or `..` components).
+pub fn is_read_only_call(name: &str, args: &Value, cwd: &Path) -> bool {
+    let path_arg = || {
+        args["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".")
+    };
+    match name {
+        "read" => {
+            let p = args["path"].as_str().unwrap_or(".");
+            inside(cwd, p) && !is_sensitive_path(&resolve(cwd, p))
+        }
+        "grep" | "ls" => {
+            let p = path_arg();
+            inside(cwd, p) && !is_sensitive_path(&resolve(cwd, p))
+        }
+        "glob" => {
+            let pat = args["pattern"].as_str().unwrap_or("");
+            glob_pattern_safe(pat) && inside(cwd, ".")
+        }
+        _ => false,
+    }
 }
 
 pub fn schemas() -> Vec<Value> {
@@ -74,21 +102,158 @@ pub fn preview(name: &str, a: &Value) -> String {
     }
 }
 
-/// The path stays inside `cwd` (no `..` escapes, no absolute paths elsewhere).
+/// Check that `p` contains no NUL bytes, `..` components, or symlink escapes outside `cwd`.
 pub fn inside(cwd: &Path, p: &str) -> bool {
+    let p = p.trim();
+    if p.contains('\0') || has_parent_dir(p) {
+        return false;
+    }
+    if (p == "~" || p.starts_with("~/"))
+        && std::env::var_os("HOME").filter(|h| !h.is_empty()).is_none()
+    {
+        return false;
+    }
+    let Some(canon_cwd) = resolve_path(cwd, 0) else {
+        return false;
+    };
     let full = resolve(cwd, p);
-    !full.components().any(|c| matches!(c, std::path::Component::ParentDir)) && full.starts_with(cwd)
+    let Some(canon_full) = resolve_path(&full, 0) else {
+        return false;
+    };
+    canon_full.starts_with(&canon_cwd)
+}
+
+/// Return true if `path` targets protected kiln data (`secrets.json`, `USER.md`, or `memory/`).
+pub fn is_sensitive_path(path: &Path) -> bool {
+    is_sensitive_path_in(path, &crate::store::data_dir())
+}
+
+fn is_sensitive_path_in(path: &Path, data_dir: &Path) -> bool {
+    let Some(norm_path) = resolve_path(path, 0) else {
+        return true;
+    };
+    let Some(norm_data) = resolve_path(data_dir, 0) else {
+        return false;
+    };
+    let protected = [
+        norm_data.join("secrets.json"),
+        norm_data.join("USER.md"),
+        norm_data.join("memory"),
+    ];
+    if protected
+        .iter()
+        .any(|target| norm_path == *target || norm_path.starts_with(target))
+    {
+        return true;
+    }
+    norm_path.starts_with(&norm_data)
+        && norm_path.file_name().is_some_and(|n| n == "secrets.json")
+}
+
+fn has_parent_dir(p: &str) -> bool {
+    p.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(p)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn glob_pattern_safe(pat: &str) -> bool {
+    let pat = pat.trim();
+    !pat.contains('\0')
+        && !pat.starts_with('/')
+        && pat != "~"
+        && !pat.starts_with("~/")
+        && !has_parent_dir(pat)
+        && !Path::new(pat).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+}
+
+fn resolve_path(path: &Path, depth: usize) -> Option<PathBuf> {
+    if depth > 32 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().contains(&0) {
+            return None;
+        }
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&cur).ok()?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                        };
+                        cur = resolve_path(&next, depth + 1)?;
+                    }
+                    Ok(_) => {
+                        if let Ok(c) = std::fs::canonicalize(&cur) {
+                            cur = c;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(cur)
 }
 
 fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = p.trim();
+    if p == "~" {
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h);
+        }
+    }
     if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(h) = std::env::var_os("HOME") {
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             return PathBuf::from(h).join(rest);
         }
     }
     let p = Path::new(p);
     if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
+}
+
+fn resolve_checked(cwd: &Path, p: &str, data_dir: &Path) -> Result<PathBuf, String> {
+    let p = p.trim();
+    if p.contains('\0') {
+        return Err("invalid path: contains NUL byte".into());
+    }
+    let path = resolve(cwd, p);
+    if is_sensitive_path_in(&path, data_dir) {
+        return Err(format!(
+            "access denied: {} is a protected kiln path",
+            path.display()
+        ));
+    }
+    Ok(path)
 }
 
 fn clip(s: String) -> String {
@@ -108,10 +273,14 @@ fn clip(s: String) -> String {
 
 /// Run one tool call (blocking; call from spawn_blocking). Ok = text for the model.
 pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
+    run_with_data_dir(name, a, cwd, &crate::store::data_dir())
+}
+
+fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Result<String, String> {
     let g = |k: &str| a[k].as_str().unwrap_or("");
     match name {
         "read" => {
-            let path = resolve(cwd, g("path"));
+            let path = resolve_checked(cwd, g("path"), data_dir)?;
             let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if text.iter().take(8000).any(|&b| b == 0) {
                 return Err(format!("{} looks binary ({} bytes)", path.display(), text.len()));
@@ -134,7 +303,7 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
             Ok(clip(out))
         }
         "write" => {
-            let path = resolve(cwd, g("path"));
+            let path = resolve_checked(cwd, g("path"), data_dir)?;
             if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
@@ -143,7 +312,7 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
             Ok(format!("wrote {} ({} lines)", path.display(), content.lines().count()))
         }
         "edit" => {
-            let path = resolve(cwd, g("path"));
+            let path = resolve_checked(cwd, g("path"), data_dir)?;
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let (old, new) = (g("old"), g("new"));
             if old.is_empty() {
@@ -166,7 +335,23 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
             bash(g("command"), cwd, Duration::from_secs(secs))
         }
         "grep" => {
-            let path = if g("path").is_empty() { cwd.to_path_buf() } else { resolve(cwd, g("path")) };
+            let path = if g("path").trim().is_empty() {
+                resolve_checked(cwd, ".", data_dir)?
+            } else {
+                resolve_checked(cwd, g("path"), data_dir)?
+            };
+            let norm_path = resolve_path(&path, 0);
+            let norm_data = resolve_path(data_dir, 0);
+            if norm_path.is_some() && norm_path == norm_data {
+                return Err(format!(
+                    "access denied: {} is a protected kiln directory",
+                    path.display()
+                ));
+            }
+            let ancestor_of_data = match (&norm_path, &norm_data) {
+                (Some(p), Some(d)) => d.starts_with(p) && p != d,
+                _ => false,
+            };
             let rg = crate::provider::which("rg");
             let mut c = Command::new(if rg { "rg" } else { "grep" });
             if rg {
@@ -174,12 +359,29 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
                 if a["ignore_case"].as_bool() == Some(true) {
                     c.arg("-i");
                 }
+                if ancestor_of_data {
+                    if let (Some(p), Some(d)) = (&norm_path, &norm_data) {
+                        if let Ok(rel) = d.strip_prefix(p) {
+                            let rel_s = rel.to_string_lossy();
+                            for excl in [
+                                format!("!{rel_s}/secrets.json"),
+                                format!("!{rel_s}/USER.md"),
+                                format!("!{rel_s}/memory/**"),
+                            ] {
+                                c.args(["-g", &excl]);
+                            }
+                        }
+                    }
+                }
                 if !g("glob").is_empty() {
                     c.args(["-g", g("glob")]);
                 }
                 c.arg("-e").arg(g("pattern")).arg(&path);
             } else {
                 c.args(["-rnE", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target"]);
+                if ancestor_of_data {
+                    c.args(["--exclude=secrets.json", "--exclude=USER.md", "--exclude-dir=memory"]);
+                }
                 if a["ignore_case"].as_bool() == Some(true) {
                     c.arg("-i");
                 }
@@ -204,13 +406,57 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
             Ok(clip(out))
         }
         "glob" => {
-            let pat = g("pattern");
-            let (base, pat) = match pat.strip_prefix('/') {
-                Some(_) => (PathBuf::from("/"), pat.trim_start_matches('/').to_string()),
-                None => (cwd.to_path_buf(), pat.to_string()),
+            let pat = g("pattern").trim();
+            if pat.contains('\0') {
+                return Err("invalid glob pattern: contains NUL byte".into());
+            }
+            if pat == "~" || pat.starts_with("~/") {
+                return Err("glob pattern cannot start with '~/'".into());
+            }
+            if has_parent_dir(pat) {
+                return Err("glob pattern cannot contain '..'".into());
+            }
+            let rel_pat = if pat.starts_with('/') {
+                let static_end = pat.find(['*', '?']).unwrap_or(pat.len());
+                let static_prefix = pat[..static_end].trim_end_matches('/');
+                let static_path = if static_prefix.is_empty() {
+                    Path::new("/")
+                } else {
+                    Path::new(static_prefix)
+                };
+                if is_sensitive_path_in(static_path, data_dir) {
+                    return Err(format!("access denied: {} is a protected kiln path", static_path.display()));
+                }
+                if !inside(cwd, static_path.to_str().unwrap_or("/")) {
+                    return Err("glob pattern outside project directory is not allowed".into());
+                }
+                let Some(canon_cwd) = resolve_path(cwd, 0) else {
+                    return Err("invalid project directory".into());
+                };
+                let Some(canon_static) = resolve_path(static_path, 0) else {
+                    return Err("invalid glob path".into());
+                };
+                let rel_prefix = canon_static
+                    .strip_prefix(&canon_cwd)
+                    .map_err(|_| "glob pattern outside project directory is not allowed".to_string())?;
+                let tail = pat[static_end..].trim_start_matches('/');
+                if rel_prefix.as_os_str().is_empty() {
+                    tail.to_string()
+                } else if tail.is_empty() {
+                    rel_prefix.to_string_lossy().into_owned()
+                } else {
+                    format!("{}/{}", rel_prefix.to_string_lossy(), tail)
+                }
+            } else {
+                let static_end = pat.find(['*', '?']).unwrap_or(pat.len());
+                let static_prefix = pat[..static_end].trim_end_matches('/');
+                if !static_prefix.is_empty() && is_sensitive_path_in(&cwd.join(static_prefix), data_dir) {
+                    return Err("access denied: protected kiln path".into());
+                }
+                pat.to_string()
             };
             let mut hits: Vec<(std::time::SystemTime, String)> = Vec::new();
-            walk(&base, &base, &pat, &mut hits, 0);
+            walk(cwd, cwd, &rel_pat, data_dir, &mut hits, 0);
             hits.sort_by(|a, b| b.0.cmp(&a.0));
             if hits.is_empty() {
                 return Ok("no files match".into());
@@ -223,10 +469,15 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
             Ok(out.join("\n"))
         }
         "ls" => {
-            let path = if g("path").is_empty() { cwd.to_path_buf() } else { resolve(cwd, g("path")) };
+            let path = if g("path").trim().is_empty() {
+                resolve_checked(cwd, ".", data_dir)?
+            } else {
+                resolve_checked(cwd, g("path"), data_dir)?
+            };
             let mut rows: Vec<String> = std::fs::read_dir(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .flatten()
+                .filter(|e| !is_sensitive_path_in(&e.path(), data_dir))
                 .map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
                     if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{name}/") } else { name }
@@ -241,7 +492,7 @@ pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
     }
 }
 
-fn walk(root: &Path, dir: &Path, pat: &str, hits: &mut Vec<(std::time::SystemTime, String)>, depth: usize) {
+fn walk(root: &Path, dir: &Path, pat: &str, data_dir: &Path, hits: &mut Vec<(std::time::SystemTime, String)>, depth: usize) {
     if depth > 24 || hits.len() > 5000 {
         return;
     }
@@ -252,10 +503,16 @@ fn walk(root: &Path, dir: &Path, pat: &str, hits: &mut Vec<(std::time::SystemTim
             continue;
         }
         let p = e.path();
+        if is_sensitive_path_in(&p, data_dir) {
+            continue;
+        }
         let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string();
         let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         if ft.is_dir() {
-            walk(root, &p, pat, hits, depth + 1);
+            walk(root, &p, pat, data_dir, hits, depth + 1);
         } else if glob_match(pat, &rel) || (!pat.contains('/') && glob_match(pat, &name)) {
             let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             hits.push((t, rel));
@@ -594,8 +851,97 @@ unsafe extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Allow only http:// and https:// URLs with a non-empty host.
-fn validate_url(raw: &str) -> Result<String, String> {
+const WEB_MAX_REDIRECTS: usize = 5;
+
+#[derive(Debug, Clone)]
+struct ParsedUrl {
+    url: String,
+    scheme: String,
+    host: String,
+    is_ipv6: bool,
+    port: u16,
+    tail: String,
+}
+
+impl ParsedUrl {
+    fn origin(&self) -> String {
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        let host_fmt = if self.is_ipv6 {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            format!("{}://{host_fmt}", self.scheme)
+        } else {
+            format!("{}://{host_fmt}:{}", self.scheme, self.port)
+        }
+    }
+
+    fn path(&self) -> &str {
+        self.tail.split(['?', '#']).next().unwrap_or("")
+    }
+}
+
+fn is_global_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if o[0] == 0 // 0.0.0.0/8 (unspecified / "this network")
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local() // 169.254.0.0/16 (cloud metadata)
+        || ip.is_multicast() // 224.0.0.0/4
+        || ip.is_broadcast() // 255.255.255.255
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 (CGNAT)
+        || o[0] >= 240
+    {
+        return false;
+    }
+    true
+}
+
+fn is_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ipv4(v4);
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_global_ipv4(v4);
+            }
+            let s = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+                return is_global_ipv4(v4);
+            }
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && (s[0] & 0xfe00) != 0xfc00 // fc00::/7 (unique local)
+                && (s[0] & 0xffc0) != 0xfe80 // fe80::/10 (link-local)
+        }
+    }
+}
+
+fn is_allowed_ip(ip: std::net::IpAddr, allow_local: bool) -> bool {
+    if allow_local && ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        return true;
+    }
+    is_global_ip(ip)
+}
+
+fn is_obfuscated_ipv4_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    let last = host.rsplit('.').next().unwrap_or("");
+    !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last.strip_prefix("0x").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+fn parse_url(raw: &str, allow_local: bool) -> Result<ParsedUrl, String> {
     let url = raw.trim();
     if url.is_empty() {
         return Err("url is required".into());
@@ -603,33 +949,241 @@ fn validate_url(raw: &str) -> Result<String, String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("invalid url: contains whitespace or control characters".into());
     }
-    let lower = url.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("https://") {
-        r
+    let (scheme, default_port, rest) = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        ("http".to_string(), 80u16, &url[7..])
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        ("https".to_string(), 443u16, &url[8..])
     } else {
         return Err("invalid url: only http:// and https:// schemes are allowed".into());
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty() || host_port.starts_with(':') {
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
         return Err("invalid url: missing host".into());
     }
-    Ok(url.to_string())
+    if authority.contains('@') {
+        return Err("invalid url: userinfo is not allowed".into());
+    }
+
+    let (host, is_ipv6, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return Err("invalid url: unclosed IPv6 bracket".into());
+        };
+        let inner = &after_open[..close];
+        let after = &after_open[close + 1..];
+        if inner.is_empty() || inner.contains('%') {
+            return Err("invalid url: invalid IPv6 host".into());
+        }
+        let v6: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| "invalid url: malformed IPv6 address".to_string())?;
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| "invalid url: invalid port".to_string())?;
+            if p == 0 {
+                return Err("invalid url: port 0 is not allowed".into());
+            }
+            p
+        } else {
+            return Err("invalid url: unexpected characters after IPv6 host".into());
+        };
+        if !is_allowed_ip(std::net::IpAddr::V6(v6), allow_local) {
+            return Err(format!("blocked non-global IPv6 address [{v6}]"));
+        }
+        (v6.to_string(), true, port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err("invalid url: malformed host brackets".into());
+        }
+        let mut parts = authority.split(':');
+        let raw_host = parts.next().unwrap_or("");
+        let port = match (parts.next(), parts.next()) {
+            (None, _) => default_port,
+            (Some(p_str), None) => {
+                if raw_host.is_empty() || p_str.is_empty() {
+                    return Err("invalid url: missing host or port".into());
+                }
+                let p: u16 = p_str
+                    .parse()
+                    .map_err(|_| "invalid url: invalid port".to_string())?;
+                if p == 0 {
+                    return Err("invalid url: port 0 is not allowed".into());
+                }
+                p
+            }
+            (Some(_), Some(_)) => {
+                return Err("invalid url: IPv6 addresses must be bracketed".into());
+            }
+        };
+        let clean_host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        if clean_host.is_empty() || clean_host.contains(['%', '\\']) {
+            return Err("invalid url: missing or invalid host".into());
+        }
+        if clean_host == "localhost"
+            || clean_host.ends_with(".localhost")
+            || clean_host.ends_with(".local")
+            || clean_host.ends_with(".internal")
+        {
+            return Err(format!("blocked local/internal host {clean_host}"));
+        }
+        if is_obfuscated_ipv4_host(&clean_host) {
+            return Err(format!("blocked non-standard numeric host {clean_host}"));
+        }
+        if let Ok(v4) = clean_host.parse::<std::net::Ipv4Addr>() {
+            if !is_allowed_ip(std::net::IpAddr::V4(v4), allow_local) {
+                return Err(format!("blocked non-global IPv4 address {v4}"));
+            }
+        }
+        (clean_host, false, port)
+    };
+
+    Ok(ParsedUrl {
+        url: url.to_string(),
+        scheme,
+        host,
+        is_ipv6,
+        port,
+        tail: tail.to_string(),
+    })
 }
 
-/// Fetch a URL via `curl` with strict protocol, timeout, and size bounds.
+/// Allow only http:// and https:// URLs targeting non-local, global hosts/IPs.
+fn validate_url(raw: &str) -> Result<String, String> {
+    parse_url(raw, false).map(|p| p.url)
+}
+
+fn resolve_global_ips(parsed: &ParsedUrl, allow_local: bool) -> Result<Vec<std::net::IpAddr>, String> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        if !is_allowed_ip(ip, allow_local) {
+            return Err(format!("blocked non-global address {ip}"));
+        }
+        return Ok(vec![ip]);
+    }
+    let addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {}: {e}", parsed.host))?;
+    let mut ips = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        if !is_allowed_ip(ip, allow_local) {
+            return Err(format!("blocked non-global resolved address {ip} for {}", parsed.host));
+        }
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        return Err(format!("failed to resolve {}: no addresses returned", parsed.host));
+    }
+    Ok(ips)
+}
+
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("empty redirect Location".into());
+    }
+    if (loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://"))
+        || (loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+    {
+        return Ok(loc.to_string());
+    }
+    if loc.contains("://") || loc.to_ascii_lowercase().starts_with("javascript:") || loc.to_ascii_lowercase().starts_with("data:") {
+        return Ok(loc.to_string());
+    }
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Ok(format!("{}://{rest}", base.scheme));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{}{loc}", base.origin()));
+    }
+    if loc.starts_with('?') {
+        let p = if base.path().is_empty() { "/" } else { base.path() };
+        return Ok(format!("{}{p}{loc}", base.origin()));
+    }
+    if loc.starts_with('#') {
+        let base_no_frag = base.url.split('#').next().unwrap_or(&base.url);
+        return Ok(format!("{base_no_frag}{loc}"));
+    }
+    let p = base.path();
+    let dir = match p.rfind('/') {
+        Some(idx) => &p[..=idx],
+        None => "/",
+    };
+    Ok(format!("{}{dir}{loc}", base.origin()))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = buf.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a <= b { (a, a + 4) } else { (b, b + 2) }),
+        (Some(a), None) => Some((a, a + 4)),
+        (None, Some(b)) => Some((b, b + 2)),
+        (None, None) => None,
+    }
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Option<String>, &[u8]), String> {
+    let mut rest = raw;
+    loop {
+        let Some((hdr_end, body_start)) = find_header_end(rest) else {
+            return Err("malformed HTTP response: missing header terminator".into());
+        };
+        let hdr_text = String::from_utf8_lossy(&rest[..hdr_end]);
+        let mut lines = hdr_text.lines();
+        let status_line = lines.next().unwrap_or("").trim();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+        let mut location = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("location") {
+                    location = Some(v.trim().to_string());
+                }
+            }
+        }
+        let body = &rest[body_start..];
+        if (100..200).contains(&code) && body.starts_with(b"HTTP/") {
+            rest = body;
+            continue;
+        }
+        return Ok((code, location, body));
+    }
+}
+
+/// Fetch a URL via `curl` with pinned DNS resolution, manual redirect checks, and size bounds.
 fn curl_get(url: &str) -> Result<(Vec<u8>, bool), String> {
+    curl_get_inner(url, false)
+}
+
+fn curl_get_inner(initial_url: &str, allow_local: bool) -> Result<(Vec<u8>, bool), String> {
     use std::io::Read;
     use std::process::Stdio;
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    let read_cap = WEB_MAX_BYTES + MAX_HEADER_BYTES;
     let max_filesize = (WEB_MAX_BYTES * 5).to_string();
-    let mut child = Command::new("curl")
-        .args([
-            "-fsSL",
+    let mut current_url = initial_url.to_string();
+
+    for hop in 0..=WEB_MAX_REDIRECTS {
+        let parsed = parse_url(&current_url, allow_local)?;
+        let ips = resolve_global_ips(&parsed, allow_local)?;
+
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "-i",
             "--proto",
-            "=http,https",
-            "--proto-redir",
             "=http,https",
             "--connect-timeout",
             "10",
@@ -639,49 +1193,87 @@ fn curl_get(url: &str) -> Result<(Vec<u8>, bool), String> {
             &max_filesize,
             "-A",
             WEB_USER_AGENT,
-            "--",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
-    let err_reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        b
-    });
-    let mut out = Vec::new();
-    let _ = (&mut so).take(WEB_MAX_BYTES as u64 + 1).read_to_end(&mut out);
-    drop(so);
-    let truncated = out.len() > WEB_MAX_BYTES;
-    if truncated {
-        out.truncate(WEB_MAX_BYTES);
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|e| format!("failed waiting for curl: {e}"))?;
-    let err_bytes = err_reader.join().unwrap_or_default();
-    if !truncated && !status.success() {
-        let err = String::from_utf8_lossy(&err_bytes).trim().to_string();
-        if err.is_empty() {
-            return Err(format!(
-                "curl failed (exit {})",
-                status.code().map_or_else(|| "unknown".into(), |c| c.to_string())
-            ));
+        ]);
+        if !parsed.is_ipv6 {
+            let addr_list = ips
+                .iter()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let resolve_entry = format!("{}:{}:{addr_list}", parsed.host, parsed.port);
+            cmd.args(["--resolve", &resolve_entry]);
         }
-        return Err(err);
+        cmd.args(["--", &parsed.url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| format!("failed to run curl: {e}"))?;
+        let mut so = child.stdout.take().unwrap();
+        let mut se = child.stderr.take().unwrap();
+        let err_reader = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = se.read_to_end(&mut b);
+            b
+        });
+        let mut out = Vec::new();
+        let _ = (&mut so).take(read_cap as u64 + 1).read_to_end(&mut out);
+        drop(so);
+        let hit_read_cap = out.len() > read_cap;
+        if hit_read_cap {
+            out.truncate(read_cap);
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(|e| format!("failed waiting for curl: {e}"))?;
+        let err_bytes = err_reader.join().unwrap_or_default();
+        if !hit_read_cap && !status.success() {
+            let err = String::from_utf8_lossy(&err_bytes).trim().to_string();
+            if err.is_empty() {
+                return Err(format!(
+                    "curl failed (exit {})",
+                    status.code().map_or_else(|| "unknown".into(), |c| c.to_string())
+                ));
+            }
+            return Err(err);
+        }
+
+        let (code, location, body) = parse_http_response(&out)?;
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hop >= WEB_MAX_REDIRECTS {
+                return Err(format!("too many redirects (max {WEB_MAX_REDIRECTS})"));
+            }
+            let loc = location.ok_or_else(|| format!("redirect {code} missing Location header"))?;
+            current_url = resolve_redirect_url(&parsed, &loc)?;
+            continue;
+        }
+        if code >= 400 {
+            return Err(format!("HTTP error {code}"));
+        }
+        let truncated = hit_read_cap || body.len() > WEB_MAX_BYTES;
+        let len = body.len().min(WEB_MAX_BYTES);
+        return Ok((body[..len].to_vec(), truncated));
     }
-    Ok((out, truncated))
+
+    Err(format!("too many redirects (max {WEB_MAX_REDIRECTS})"))
 }
 
 fn web_fetch(a: &Value) -> Result<String, String> {
-    let url = validate_url(a["url"].as_str().unwrap_or(""))?;
+    web_fetch_inner(a, false)
+}
+
+#[cfg(test)]
+fn web_fetch_allow_local(a: &Value) -> Result<String, String> {
+    web_fetch_inner(a, true)
+}
+
+fn web_fetch_inner(a: &Value, allow_local: bool) -> Result<String, String> {
+    let url = parse_url(a["url"].as_str().unwrap_or(""), allow_local)?.url;
     let raw = a["raw"].as_bool().unwrap_or(false);
     let max_chars = a["max_chars"].as_u64().map(|n| (n as usize).max(1));
-    let (bytes, truncated_bytes) = curl_get(&url).map_err(|e| format!("web_fetch failed: {e}"))?;
+    let (bytes, truncated_bytes) = curl_get_inner(&url, allow_local).map_err(|e| format!("web_fetch failed: {e}"))?;
     if bytes.iter().take(8000).any(|&b| b == 0) {
         return Err(format!("response looks binary ({} bytes)", bytes.len()));
     }
@@ -1235,7 +1827,8 @@ mod tests {
     #[test]
     fn web_fetch_validates_url_schemes() {
         assert_eq!(validate_url("https://example.com/path?a=1").unwrap(), "https://example.com/path?a=1");
-        assert_eq!(validate_url("  HTTP://localhost:8080/x  ").unwrap(), "HTTP://localhost:8080/x");
+        assert_eq!(validate_url("  HTTP://example.com:8080/x  ").unwrap(), "HTTP://example.com:8080/x");
+        assert!(validate_url("HTTP://localhost:8080/x").is_err());
         assert!(validate_url("").is_err());
         assert!(validate_url("   ").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
@@ -1373,17 +1966,163 @@ mod tests {
         });
 
         let url = format!("http://{addr}/page");
-        let plain = run("web_fetch", &json!({"url": url}), Path::new(".")).unwrap();
+        // Production web_fetch always blocks 127.0.0.1.
+        assert!(run("web_fetch", &json!({"url": url}), Path::new(".")).is_err());
+
+        let plain = web_fetch_allow_local(&json!({"url": url})).unwrap();
         assert_eq!(plain, "Hi\n\nAlpha Beta Gamma");
 
-        let raw = run("web_fetch", &json!({"url": url, "raw": true}), Path::new(".")).unwrap();
+        let raw = web_fetch_allow_local(&json!({"url": url, "raw": true})).unwrap();
         assert!(raw.contains("<h1>Hi</h1>"), "{raw}");
 
-        let capped = run("web_fetch", &json!({"url": url, "max_chars": 8}), Path::new(".")).unwrap();
+        let capped = web_fetch_allow_local(&json!({"url": url, "max_chars": 8})).unwrap();
         assert!(capped.starts_with("Hi\n\nAlph"), "{capped}");
         assert!(capped.contains("characters cut"), "{capped}");
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn web_fetch_ssrf_blocks_private_loopback_metadata_and_redirects() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/admin",
+            "http://127.0.0.2/",
+            "http://localhost/secret",
+            "http://localhost./secret",
+            "http://sub.localhost/x",
+            "http://printer.local/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[fe80::1]/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://example.com@127.0.0.1/",
+        ] {
+            assert!(validate_url(bad).is_err(), "expected {bad} to be rejected");
+            assert!(
+                run("web_fetch", &json!({"url": bad}), Path::new(".")).is_err(),
+                "expected web_fetch to reject {bad}"
+            );
+        }
+
+        // Redirect from an allowed local test server to cloud metadata must be rejected.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let err = web_fetch_allow_local(&json!({"url": format!("http://{addr}/redirect")})).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn inside_canonicalizes_and_blocks_symlinks_nul_and_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret").unwrap();
+
+        assert!(inside(&cwd, "sub/new_dir/file.txt"));
+        assert!(inside(&cwd, "."));
+        assert!(!inside(&cwd, "../outside/secret.txt"));
+        assert!(!inside(&cwd, "sub/../../outside/secret.txt"));
+        assert!(!inside(&cwd, "sub/../a.txt"));
+        assert!(!inside(&cwd, "a\0b.txt"));
+        assert!(!inside(&cwd, outside.to_str().unwrap()));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, cwd.join("link_out")).unwrap();
+            assert!(!inside(&cwd, "link_out/secret.txt"));
+            assert!(!inside(&cwd, "link_out/nonexistent.txt"));
+            std::os::unix::fs::symlink(outside.join("future.txt"), cwd.join("broken_out")).unwrap();
+            assert!(!inside(&cwd, "broken_out"));
+        }
+    }
+
+    #[test]
+    fn sensitive_paths_blocked_unconditionally_across_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("kiln-data");
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(data_dir.join("memory")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let secrets = data_dir.join("secrets.json");
+        let user_md = data_dir.join("USER.md");
+        let mem_file = data_dir.join("memory/proj.md");
+        std::fs::write(&secrets, "{\"linear\":\"lin_api_secret\"}").unwrap();
+        std::fs::write(&user_md, "private user profile").unwrap();
+        std::fs::write(&mem_file, "private memory").unwrap();
+        std::fs::write(cwd.join("ok.txt"), "hello").unwrap();
+
+        // Non-sensitive sibling under data_dir (e.g., worktrees) is allowed.
+        let wt = data_dir.join("worktrees/room-1");
+        assert!(!is_sensitive_path_in(&wt, &data_dir));
+        assert!(is_sensitive_path_in(&secrets, &data_dir));
+        assert!(is_sensitive_path_in(&user_md, &data_dir));
+        assert!(is_sensitive_path_in(&mem_file, &data_dir));
+
+        for target in [&secrets, &user_md, &mem_file] {
+            let s = target.to_str().unwrap();
+            assert!(run_with_data_dir("read", &json!({"path": s}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir("write", &json!({"path": s, "content": "x"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir("edit", &json!({"path": s, "old": "a", "new": "b"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir("grep", &json!({"pattern": ".", "path": s}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir("glob", &json!({"pattern": s}), &cwd, &data_dir).is_err());
+        }
+        assert!(run_with_data_dir("grep", &json!({"pattern": "lin_api", "path": data_dir.to_str().unwrap()}), &cwd, &data_dir).is_err());
+        assert!(run_with_data_dir("glob", &json!({"pattern": "../kiln-data/secrets.json"}), &cwd, &data_dir).is_err());
+        assert!(run_with_data_dir("glob", &json!({"pattern": "~/secrets.json"}), &cwd, &data_dir).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secrets, cwd.join("sneaky.json")).unwrap();
+            assert!(run_with_data_dir("read", &json!({"path": "sneaky.json"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir("grep", &json!({"pattern": "lin_api", "path": "sneaky.json"}), &cwd, &data_dir).is_err());
+        }
+    }
+
+    #[test]
+    fn is_read_only_call_gates_outside_cwd_and_unsafe_globs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        assert!(is_read_only_call("read", &json!({"path": "src/main.rs"}), &cwd));
+        assert!(is_read_only_call("read", &json!({}), &cwd));
+        assert!(is_read_only_call("grep", &json!({"pattern": "foo"}), &cwd));
+        assert!(is_read_only_call("ls", &json!({}), &cwd));
+        assert!(is_read_only_call("glob", &json!({"pattern": "src/**/*.rs"}), &cwd));
+
+        assert!(!is_read_only_call("read", &json!({"path": "/etc/passwd"}), &cwd));
+        assert!(!is_read_only_call("read", &json!({"path": "../secrets.json"}), &cwd));
+        assert!(!is_read_only_call("read", &json!({"path": "~/id_rsa"}), &cwd));
+        assert!(!is_read_only_call("grep", &json!({"pattern": "x", "path": "/etc"}), &cwd));
+        assert!(!is_read_only_call("ls", &json!({"path": "/etc"}), &cwd));
+        assert!(!is_read_only_call("glob", &json!({"pattern": "/*"}), &cwd));
+        assert!(!is_read_only_call("glob", &json!({"pattern": "../*"}), &cwd));
+        assert!(!is_read_only_call("glob", &json!({"pattern": "~/*"}), &cwd));
     }
 
     #[test]

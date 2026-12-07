@@ -1795,15 +1795,10 @@ impl App {
                 None => (self.default_kind(), self.cwd.clone()),
             };
             let key = self.harness_key(&kind, &dir);
-            let proj = self.project_for(&dir);
             let Some(store) = self.store.as_ref() else {
                 return self.say("no persistent store in this session");
             };
-            let rolled = match store.rollback_harness(&key, rev) {
-                Ok(Some(new_rev)) => Ok(Some(new_rev)),
-                Ok(None) => store.rollback_harness(&proj, rev),
-                Err(e) => Err(e),
-            };
+            let rolled = store.rollback_harness(&key, rev);
             match rolled {
                 Ok(Some(new_rev)) => {
                     if let Some(t) = self.threads.get_mut(self.focus) {
@@ -2054,25 +2049,30 @@ impl App {
         let serial = self.evolve_serial;
         let out = self.out.clone();
         let worker = tokio::spawn(async move {
-            use crate::harness::{ExecRequest, Executor, ProviderExecutor};
-            let exec = ProviderExecutor::new(kind, model, effort);
-            let req = ExecRequest {
-                stage: 5,
-                label: "auto-evolve".into(),
-                dir,
-                instruction: prompt,
-                input: serde_json::json!({
-                    "objective": objective,
-                    "outcome": outcome,
-                    "error_or_check": error_or_check,
-                    "current_bundle": bundle,
-                }),
-                tools_enabled: false,
-                timeout: Duration::from_secs(90),
-            };
-            let result = match exec.call(req).await {
-                Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
-                Err(e) => Err(format!("{e:#}")),
+            let result = match prepare_isolated_evolve_dir(&dir).await {
+                Ok((_isolated, exec_dir)) => {
+                    use crate::harness::{ExecRequest, Executor, ProviderExecutor};
+                    let exec = ProviderExecutor::new(kind, model, effort);
+                    let req = ExecRequest {
+                        stage: 5,
+                        label: "auto-evolve".into(),
+                        dir: exec_dir,
+                        instruction: prompt,
+                        input: serde_json::json!({
+                            "objective": objective,
+                            "outcome": outcome,
+                            "error_or_check": error_or_check,
+                            "current_bundle": bundle,
+                        }),
+                        tools_enabled: false,
+                        timeout: Duration::from_secs(90),
+                    };
+                    match exec.call(req).await {
+                        Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                }
+                Err(e) => Err(format!("auto-evolve isolated workspace failed: {e:#}")),
             };
             let _ = out.send(Msg::EvolveProposal {
                 room,
@@ -2120,7 +2120,15 @@ impl App {
             return;
         }
         let target_v = expected_rev + 1;
-        let bullets = vec![provider::one_line(&lesson, 140)];
+        let (kind, dir) = {
+            let t = &self.threads[i];
+            (t.meta.kind.clone(), t.meta.cwd.clone())
+        };
+        let prev_bundle = self
+            .load_harness_for(&kind, &dir)
+            .map(|(_, b, _)| b)
+            .unwrap_or_else(|_| default_harness_bundle());
+        let bullets = evolve_proposal_bullets(&prev_bundle, &bundle, &lesson);
         let mut card = crate::standing::Card {
             id: 0,
             room,
@@ -3103,7 +3111,7 @@ impl App {
         }
         let integ = crate::integrations::NAMES.contains(&name.as_str());
         let evolve = crate::todo::EVOLVE_TOOLS.contains(&name.as_str());
-        let read_only = crate::tools::read_only(&name)
+        let read_only = crate::tools::is_read_only_call(&name, &args, &self.threads[i].meta.cwd)
             || crate::integrations::read_only(&name)
             || evolve_read_only(&name, &args);
         let autopilot = standing.as_ref().is_some_and(|s| s.autopilot) && self.threads[root].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
@@ -3147,6 +3155,10 @@ impl App {
             "bash" => "run a command",
             "write" => "write a file",
             "edit" => "edit a file",
+            "read" => "read a file outside the project",
+            "grep" => "search files outside the project",
+            "glob" => "list files outside the project",
+            "ls" => "list a folder outside the project",
             "web_fetch" => "fetch a URL",
             "web_search" => "search the web",
             _ => "use a tool",
@@ -9191,6 +9203,7 @@ fn parse_k_flag(tok: &str) -> Option<usize> {
     tok.strip_prefix("k=")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|&n| n >= 1)
+        .map(|n| n.clamp(1, 16))
 }
 
 fn take_quoted_prefix(s: &str) -> Option<(String, &str)> {
@@ -9222,7 +9235,7 @@ fn parse_compare_options_and_task(
     default_mode: crate::harness::Mode,
     default_k: usize,
 ) -> Result<(usize, crate::harness::Mode, String), String> {
-    let mut k = default_k.max(1);
+    let mut k = default_k.clamp(1, 16);
     let mut mode = default_mode;
     let mut task_words = Vec::new();
     let mut seen_task = false;
@@ -9420,6 +9433,96 @@ fn parse_evolve_proposal(
         at: crate::todo::now(),
     });
     Some((next, lesson))
+}
+
+async fn prepare_isolated_evolve_dir(dir: &Path) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let temp = tempfile::tempdir()?;
+    if let Some(root) = crate::git::root(dir) {
+        let head = tokio::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .current_dir(&root)
+            .output()
+            .await;
+        if let Ok(out) = head {
+            if out.status.success() {
+                let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !commit.is_empty() {
+                    let checkout = temp.path().join("source");
+                    tokio::fs::create_dir(&checkout).await?;
+                    let init = tokio::process::Command::new("git")
+                        .args(["init", "--quiet"])
+                        .current_dir(&checkout)
+                        .output()
+                        .await;
+                    if let (Ok(o1), Some(root_str)) = (init, root.to_str()) {
+                        if o1.status.success() {
+                            let fetch = tokio::process::Command::new("git")
+                                .args(["fetch", "--quiet", "--depth=1", "--no-tags", "--", root_str, &commit])
+                                .current_dir(&checkout)
+                                .output()
+                                .await;
+                            if fetch.is_ok_and(|o| o.status.success()) {
+                                let co = tokio::process::Command::new("git")
+                                    .args(["checkout", "--detach", "--quiet", &commit])
+                                    .current_dir(&checkout)
+                                    .output()
+                                    .await;
+                                if co.is_ok_and(|o| o.status.success()) {
+                                    let work_dir = match (dir.canonicalize().ok(), root.canonicalize().ok()) {
+                                        (Some(d), Some(r)) => d
+                                            .strip_prefix(&r)
+                                            .ok()
+                                            .filter(|sub| !sub.as_os_str().is_empty() && checkout.join(sub).exists())
+                                            .map(|sub| checkout.join(sub))
+                                            .unwrap_or_else(|| checkout.clone()),
+                                        _ => checkout.clone(),
+                                    };
+                                    return Ok((temp, work_dir));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let path = temp.path().to_path_buf();
+    Ok((temp, path))
+}
+
+fn evolve_proposal_bullets(
+    prev: &crate::store::HarnessBundle,
+    next: &crate::store::HarnessBundle,
+    lesson: &str,
+) -> Vec<String> {
+    let mut bullets = Vec::new();
+    let lesson_line = provider::one_line(lesson, 140);
+    if !lesson_line.is_empty() {
+        bullets.push(lesson_line);
+    }
+    let fields = [
+        ("instructions", prev.instructions.as_str(), next.instructions.as_str()),
+        ("tool_guidance", prev.tool_guidance.as_str(), next.tool_guidance.as_str()),
+        ("guardrails", prev.guardrails.as_str(), next.guardrails.as_str()),
+        ("subagent_policy", prev.subagent_policy.as_str(), next.subagent_policy.as_str()),
+        ("meta_prompt", prev.meta_prompt.as_str(), next.meta_prompt.as_str()),
+    ];
+    for (name, old, new) in fields {
+        let old_t = old.trim();
+        let new_t = new.trim();
+        if old_t == new_t {
+            continue;
+        }
+        let summary = if old_t.is_empty() {
+            format!("{name}: + {}", provider::one_line(new_t, 90))
+        } else if new_t.is_empty() {
+            format!("{name}: - {}", provider::one_line(old_t, 90))
+        } else {
+            format!("{name}: {} -> {}", provider::one_line(old_t, 40), provider::one_line(new_t, 60))
+        };
+        bullets.push(summary);
+    }
+    bullets
 }
 
 fn evolve_read_only(name: &str, args: &serde_json::Value) -> bool {
@@ -11016,6 +11119,68 @@ index 111..222 100644
         assert_eq!(kiln_tool_label("mcp__kiln__skill_manage".into(), "read".into()).0, "skill");
     }
 
+    #[tokio::test]
+    async fn tool_call_requires_approval_for_outside_cwd_read_and_glob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("inside.txt"), "safe content").unwrap();
+        std::fs::write(&outside, "outside content").unwrap();
+
+        let store = Store::at(tmp.path().join("kiln.db")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), repo.clone(), tx, Some(store));
+        let mut meta = test_meta(1, "Tool Room", None, None);
+        meta.cwd = repo.clone();
+        app.threads.push(Thread::new(meta, Vec::new(), true));
+        app.welcome = false;
+        app.focus = 0;
+
+        // Inside-cwd read and relative glob run immediately without approval.
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "read", "room": 1, "path": "inside.txt"}),
+            rtx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(rrx.await.unwrap()["text"].as_str().unwrap().contains("safe content"));
+
+        let (gtx, grx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "glob", "room": 1, "pattern": "*.txt"}),
+            gtx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(grx.await.unwrap()["text"].as_str().unwrap().contains("inside.txt"));
+
+        // Outside-cwd read asks for approval.
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "read", "room": 1, "path": outside.to_str().unwrap()}),
+            otx,
+        ));
+        assert_eq!(app.threads[0].approvals.len(), 1);
+        let req = app.threads[0].approvals.pop_front().unwrap();
+        assert!(req.title.contains("outside the project"), "{}", req.title);
+        app.tool_answer(req.token["kiln_tool"].as_u64().unwrap(), &serde_json::json!(false));
+        assert!(orx.await.unwrap().get("error").is_some());
+
+        // Unsafe glob patterns with leading `/`, `..`, or `~/` ask for approval.
+        for pat in ["/*", "../*", "~/*"] {
+            let (ptx, prx) = tokio::sync::oneshot::channel();
+            app.on_msg(Msg::Delegate(
+                serde_json::json!({"op": "glob", "room": 1, "pattern": pat}),
+                ptx,
+            ));
+            assert_eq!(app.threads[0].approvals.len(), 1, "glob {pat} should require approval");
+            let req = app.threads[0].approvals.pop_front().unwrap();
+            assert!(req.title.contains("outside the project"), "{}", req.title);
+            app.tool_answer(req.token["kiln_tool"].as_u64().unwrap(), &serde_json::json!(false));
+            assert!(prx.await.unwrap().get("error").is_some());
+        }
+    }
+
     #[test]
     fn parse_compare_args_handles_flags_and_verify_cmds() {
         use crate::harness::Mode;
@@ -11099,6 +11264,13 @@ index 111..222 100644
         assert!(app.auto_evolve);
         app.slash("evolve off");
         assert!(!app.auto_evolve);
+        assert_eq!(parse_k_flag("k=0"), None);
+        assert_eq!(parse_k_flag("k=1"), Some(1));
+        assert_eq!(parse_k_flag("k=16"), Some(16));
+        assert_eq!(parse_k_flag("k=99"), Some(16));
+
+        app.slash("evolve k=99");
+        assert_eq!(app.evolve_k, 16);
         app.slash("evolve k=3");
         assert_eq!(app.evolve_k, 3);
         app.slash("evolve parallel");
@@ -11125,6 +11297,25 @@ index 111..222 100644
         let (loaded, rev) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
         assert_eq!(rev, 3);
         assert_eq!(loaded.instructions, "V1 instructions");
+
+        // /evolve rollback must not fall through to the plain project key.
+        let plain_proj = app.project_for(tmp.path());
+        let plain_v1 = crate::store::HarnessBundle { instructions: "Plain v1".into(), ..Default::default() };
+        let plain_v2 = crate::store::HarnessBundle { instructions: "Plain v2".into(), ..Default::default() };
+        let store = app.store.as_ref().unwrap();
+        assert_eq!(store.adopt_harness(&plain_proj, 0, &plain_v1, "plain1", "compare").unwrap(), Some(1));
+        assert_eq!(store.adopt_harness(&plain_proj, 1, &plain_v2, "plain2", "compare").unwrap(), Some(2));
+        // Revision 99 does not exist on key; revision 2 exists on plain_proj, and revision 4 only if created.
+        // Test with revision 4 on plain_proj while key is at revision 3.
+        assert_eq!(store.adopt_harness(&plain_proj, 2, &plain_v1, "plain3", "compare").unwrap(), Some(3));
+        assert_eq!(store.adopt_harness(&plain_proj, 3, &plain_v2, "plain4", "compare").unwrap(), Some(4));
+        app.slash("evolve rollback 4");
+        let flash = app.flash.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+        assert!(flash.contains("not found"), "expected not found flash, got: {flash:?}");
+        let (_, key_rev_after) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(key_rev_after, 3, "room key revision must stay unchanged");
+        let (_, plain_rev_after) = app.store.as_ref().unwrap().load_harness(&plain_proj).unwrap().unwrap();
+        assert_eq!(plain_rev_after, 4, "plain project key must not be rolled back by room rollback");
 
         // /memory add|list|show|rm
         app.slash("memory add db sqlite wal");
@@ -11194,6 +11385,26 @@ index 111..222 100644
         });
         assert_eq!(app.cards.len(), 1);
         assert_eq!(app.cards[0].question, "Adopt evolved harness v1?");
+        let bullets = &app.cards[0].bullets;
+        assert!(bullets.iter().any(|b| b.contains("Check exit code")), "{bullets:?}");
+        assert!(bullets.iter().any(|b| b.contains("guardrails:") && b.contains("Always inspect stderr")), "{bullets:?}");
+        assert!(!bullets.iter().any(|b| b.contains("instructions:")), "{bullets:?}");
+
+        // Component update diff summary includes old -> new for each changed component.
+        let mut prev_diff = base.clone();
+        prev_diff.instructions = "Old instruction".into();
+        let mut next_diff = prev_diff.clone();
+        next_diff.instructions = "New instruction".into();
+        next_diff.tool_guidance = "Use rg first".into();
+        next_diff.subagent_policy = "Cap workers at 2".into();
+        next_diff.meta_prompt = "Keep patches tiny".into();
+        let diff_bullets = evolve_proposal_bullets(&prev_diff, &next_diff, "Tighten guidance");
+        assert!(diff_bullets[0].contains("Tighten guidance"), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("instructions: Old instruction -> New instruction")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("tool_guidance: + Use rg first")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("subagent_policy: + Cap workers at 2")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("meta_prompt: + Keep patches tiny")), "{diff_bullets:?}");
+        assert!(!diff_bullets.iter().any(|b| b.contains("guardrails:")), "{diff_bullets:?}");
         let cid = app.cards[0].id;
         app.answer_card(cid, "yes");
         assert!(app.cards.is_empty());
@@ -11227,6 +11438,38 @@ index 111..222 100644
         app.evolve_jobs.insert(1, (99, h3));
         app.maybe_auto_evolve(0, Some("cargo test failed".into()));
         assert_eq!(app.evolve_jobs.get(&1).map(|(s, _)| *s), Some(99));
+    }
+
+    #[tokio::test]
+    async fn prepare_isolated_evolve_dir_isolates_live_workspace() {
+        let non_git = tempfile::tempdir().unwrap();
+        let (_g1, iso_plain) = prepare_isolated_evolve_dir(non_git.path()).await.unwrap();
+        assert_ne!(iso_plain, non_git.path());
+        assert!(!iso_plain.starts_with(non_git.path()));
+
+        let repo = tempfile::tempdir().unwrap();
+        let git_ok = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(git_ok(&["init", "-q"]));
+        std::fs::write(repo.path().join("committed.txt"), "clean\n").unwrap();
+        assert!(git_ok(&["add", "committed.txt"]));
+        assert!(git_ok(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]));
+        std::fs::write(repo.path().join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let (_g2, iso_git) = prepare_isolated_evolve_dir(repo.path()).await.unwrap();
+        assert_ne!(iso_git, repo.path());
+        assert!(!iso_git.starts_with(repo.path()));
+        assert_eq!(std::fs::read_to_string(iso_git.join("committed.txt")).unwrap(), "clean\n");
+        assert!(!iso_git.join("dirty.txt").exists());
+        std::fs::write(iso_git.join("committed.txt"), "mutated\n").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.path().join("committed.txt")).unwrap(), "clean\n");
     }
 }
 

@@ -72,6 +72,22 @@ pub struct LessonEntry {
     pub at: i64,
 }
 
+/// Maximum UTF-8 byte length kept for any single harness text field on adoption.
+pub const MAX_COMPONENT_BYTES: usize = 16_384;
+/// Maximum number of reflected lessons retained inside a harness bundle (newest kept).
+pub const MAX_LESSONS: usize = 32;
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
 /// Multi-component harness for one project. JSON in `recipes.instructions`, snapshotted in `harness_history`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -83,6 +99,31 @@ pub struct HarnessBundle {
     pub skills_index: String,
     pub meta_prompt: String,
     pub lessons: Vec<LessonEntry>,
+}
+
+impl HarnessBundle {
+    /// Enforce per-field byte caps and retain at most the newest `MAX_LESSONS` entries.
+    pub fn enforce_caps(&mut self) {
+        for field in [
+            &mut self.instructions,
+            &mut self.tool_guidance,
+            &mut self.guardrails,
+            &mut self.subagent_policy,
+            &mut self.skills_index,
+            &mut self.meta_prompt,
+        ] {
+            truncate_utf8_bytes(field, MAX_COMPONENT_BYTES);
+        }
+        if self.lessons.len() > MAX_LESSONS {
+            let drop_count = self.lessons.len() - MAX_LESSONS;
+            self.lessons.drain(..drop_count);
+        }
+        for entry in &mut self.lessons {
+            truncate_utf8_bytes(&mut entry.task, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut entry.verdict, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut entry.lesson, MAX_COMPONENT_BYTES);
+        }
+    }
 }
 
 const HARNESS_HISTORY_SQL: &str = "CREATE TABLE IF NOT EXISTS harness_history(
@@ -258,18 +299,22 @@ impl Store {
         lesson: &str,
         source: &str,
     ) -> anyhow::Result<Option<i64>> {
-        let json = serde_json::to_string(bundle)?;
+        let mut capped = bundle.clone();
+        capped.enforce_caps();
+        let mut capped_lesson = lesson.to_string();
+        truncate_utf8_bytes(&mut capped_lesson, MAX_COMPONENT_BYTES);
+        let json = serde_json::to_string(&capped)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         let tx = self.db.unchecked_transaction()?;
         let changed = if expected_rev == 0 {
             tx.execute(
                 "INSERT OR IGNORE INTO recipes(project,instructions,lesson,revision) VALUES (?1,?2,?3,1)",
-                params![project, json, lesson],
+                params![project, json, capped_lesson],
             )?
         } else {
             tx.execute(
                 "UPDATE recipes SET instructions=?2,lesson=?3,revision=revision+1 WHERE project=?1 AND revision=?4",
-                params![project, json, lesson, expected_rev],
+                params![project, json, capped_lesson, expected_rev],
             )?
         };
         if changed != 1 {
@@ -278,27 +323,36 @@ impl Store {
         let new_rev: i64 = tx.query_row("SELECT revision FROM recipes WHERE project=?1", [project], |r| r.get(0))?;
         tx.execute(
             "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![project, new_rev, json, lesson, source, now],
+            params![project, new_rev, json, capped_lesson, source, now],
         )?;
         tx.commit()?;
         Ok(Some(new_rev))
     }
 
     /// Newest snapshots first: `(revision, bundle, lesson, source, at)`.
+    /// Corrupt JSON rows are skipped so one damaged snapshot does not break history queries.
     pub fn harness_history(&self, project: &str, limit: usize) -> anyhow::Result<Vec<(i64, HarnessBundle, String, String, i64)>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.db.prepare(
-            "SELECT revision,bundle,lesson,source,at FROM harness_history WHERE project=?1 ORDER BY revision DESC LIMIT ?2",
+            "SELECT revision,bundle,lesson,source,at FROM harness_history WHERE project=?1 ORDER BY revision DESC",
         )?;
-        let rows = stmt.query_map(params![project, limit], |r| {
+        let rows = stmt.query_map(params![project], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (revision, raw, lesson, source, at) = row?;
-            let bundle: HarnessBundle = serde_json::from_str(&raw)
-                .with_context(|| format!("harness history {project}@{revision} is corrupt"))?;
+            let Ok((revision, raw, lesson, source, at)) = row else {
+                continue;
+            };
+            let Ok(bundle) = serde_json::from_str::<HarnessBundle>(&raw) else {
+                continue;
+            };
             out.push((revision, bundle, lesson, source, at));
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -931,6 +985,97 @@ mod tests {
         assert_eq!(history[0].2, "rollback to 1");
         assert_eq!(history[0].3, "rollback");
         assert_eq!(store.rollback_harness("missing", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn adopt_harness_enforces_component_and_lesson_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("capped.db")).unwrap();
+
+        // Include multi-byte UTF-8 characters crossing the byte limit boundary.
+        let giant_utf8 = "é".repeat(MAX_COMPONENT_BYTES);
+        let lessons: Vec<LessonEntry> = (1..=45)
+            .map(|i| LessonEntry {
+                revision: i,
+                task: format!("task {i}"),
+                verdict: "ADOPT".into(),
+                lesson: format!("lesson {i}: {}", "x".repeat(MAX_COMPONENT_BYTES + 200)),
+                score: Some(1.0),
+                at: i,
+            })
+            .collect();
+        let big = HarnessBundle {
+            instructions: giant_utf8.clone(),
+            tool_guidance: giant_utf8.clone(),
+            guardrails: giant_utf8.clone(),
+            subagent_policy: giant_utf8.clone(),
+            skills_index: giant_utf8.clone(),
+            meta_prompt: giant_utf8,
+            lessons,
+        };
+
+        assert_eq!(store.adopt_harness("p", 0, &big, &"y".repeat(MAX_COMPONENT_BYTES + 500), "evolve").unwrap(), Some(1));
+        let (loaded, rev) = store.load_harness("p").unwrap().unwrap();
+        assert_eq!(rev, 1);
+        for field in [
+            &loaded.instructions,
+            &loaded.tool_guidance,
+            &loaded.guardrails,
+            &loaded.subagent_policy,
+            &loaded.skills_index,
+            &loaded.meta_prompt,
+        ] {
+            assert!(field.len() <= MAX_COMPONENT_BYTES);
+            assert!(field.len() >= MAX_COMPONENT_BYTES - 2);
+        }
+        assert_eq!(loaded.lessons.len(), MAX_LESSONS);
+        // Oldest 13 dropped; newest 32 (14..=45) retained in order.
+        assert_eq!(loaded.lessons.first().unwrap().revision, 14);
+        assert_eq!(loaded.lessons.last().unwrap().revision, 45);
+        assert_eq!(loaded.lessons.last().unwrap().lesson.len(), MAX_COMPONENT_BYTES);
+
+        let (_, stored_lesson, _) = store.recipe("p").unwrap().unwrap();
+        assert_eq!(stored_lesson.len(), MAX_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn harness_history_skips_corrupt_json_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("corrupt_history.db")).unwrap();
+
+        let v1 = sample_bundle("rev one");
+        let v4 = sample_bundle("rev four");
+        assert_eq!(store.adopt_harness("p", 0, &v1, "l1", "compare").unwrap(), Some(1));
+
+        // Inject corrupt JSON and wrong-schema JSON rows directly into harness_history.
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.execute(
+            "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params!["p", 2, "{not valid json", "l2", "evolve", 100],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params!["p", 3, r#"{"instructions": 12345}"#, "l3", "evolve", 101],
+        ).unwrap();
+        conn.execute(
+            "UPDATE recipes SET revision=3 WHERE project=?1",
+            params!["p"],
+        ).unwrap();
+        assert_eq!(store.adopt_harness("p", 3, &v4, "l4", "compare").unwrap(), Some(4));
+
+        let history = store.harness_history("p", 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].0, 4);
+        assert_eq!(history[0].1, v4);
+        assert_eq!(history[1].0, 1);
+        assert_eq!(history[1].1, v1);
+
+        // Limit still returns up to `limit` valid rows even when corrupt rows appear between them.
+        let limited = store.harness_history("p", 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].0, 4);
+        assert_eq!(limited[1].0, 1);
+        assert!(store.harness_history("p", 0).unwrap().is_empty());
     }
 
     #[test]

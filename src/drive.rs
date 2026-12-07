@@ -226,7 +226,7 @@ pub fn system_with_harness(
     // global memory, skills and instruction files stay out of kiln-harnessed rooms.
     let mut project = String::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
-        if let Ok(t) = std::fs::read_to_string(cwd.join(name)) {
+        if let Some(t) = read_project_instruction(cwd, name) {
             let t: String = t.chars().take(12_000).collect();
             project.push_str(&format!("\n\n# Project instructions ({name})\nThese come from the project and take priority over the defaults above.\n{}", t.trim()));
         }
@@ -306,6 +306,27 @@ In case you're asked: you are running in kiln as {model}. No need to mention thi
     prompt
 }
 
+/// Read a project instruction file (`AGENTS.md` / `CLAUDE.md`) only if it is a regular
+/// file whose canonical path stays inside canonical `cwd`.
+fn read_project_instruction(cwd: &std::path::Path, name: &str) -> Option<String> {
+    let path = cwd.join(name);
+    let sym_meta = std::fs::symlink_metadata(&path).ok()?;
+    let ft = sym_meta.file_type();
+    if !ft.is_symlink() && !ft.is_file() {
+        return None;
+    }
+    let canon_cwd = cwd.canonicalize().ok()?;
+    let canon_path = path.canonicalize().ok()?;
+    if !canon_path.starts_with(&canon_cwd) {
+        return None;
+    }
+    let target_meta = std::fs::metadata(&canon_path).ok()?;
+    if !target_meta.file_type().is_file() {
+        return None;
+    }
+    std::fs::read_to_string(&canon_path).ok()
+}
+
 /// Prompt used after a turn or failed check to drive concise self-evolution reflection.
 #[allow(dead_code)]
 pub fn reflection_prompt(objective: &str, outcome: &str, error_or_check: Option<&str>) -> String {
@@ -378,22 +399,77 @@ fn span(s: i64) -> String {
 
 /// Run a goal's check in `dir`; `(passed, last lines of output)`. Ten minutes at most.
 pub async fn run_check(dir: std::path::PathBuf, cmd: String) -> (bool, String) {
-    let child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
+    run_check_with_timeout(dir, cmd, std::time::Duration::from_secs(600)).await
+}
+
+async fn run_check_with_timeout(
+    dir: std::path::PathBuf,
+    cmd: String,
+    timeout: std::time::Duration,
+) -> (bool, String) {
+    let mut command =
+        crate::harness::build_sandboxed_command("sh", &["-c", &cmd], &dir, true, &[], false);
+    command
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(600), child).await {
-        Ok(Ok(o)) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&o.stderr));
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, format!("could not run it: {e}")),
+    };
+    let mut pg_guard = crate::harness::ProcessGroupGuard::new(child.id());
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let wait_fut = async {
+        use tokio::io::AsyncReadExt;
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                err.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        tokio::try_join!(read_out, read_err, child.wait())
+    };
+
+    match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(Ok((stdout, stderr, status))) => {
+            pg_guard.disarm();
+            let mut s = String::from_utf8_lossy(&stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&stderr));
             let lines: Vec<&str> = s.lines().collect();
-            (o.status.success(), lines[lines.len().saturating_sub(30)..].join("\n"))
+            (status.success(), lines[lines.len().saturating_sub(30)..].join("\n"))
         }
-        Ok(Err(e)) => (false, format!("could not run it: {e}")),
-        Err(_) => (false, "timed out after 10 minutes".into()),
+        Ok(Err(e)) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (false, format!("could not run it: {e}"))
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let msg = if timeout == std::time::Duration::from_secs(600) {
+                "timed out after 10 minutes".to_string()
+            } else {
+                format!("timed out after {}s", timeout.as_secs())
+            };
+            (false, msg)
+        }
     }
 }
 
@@ -489,5 +565,114 @@ mod tests {
 
         let blank_err = reflection_prompt("add test", "all passed", Some("  \n "));
         assert!(!blank_err.contains("## Error / failing check"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_with_harness_rejects_escaping_symlink_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside-secret.txt");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(&outside, "TOP_SECRET_TOKEN").unwrap();
+        std::fs::write(repo.join("docs").join("internal.md"), "Internal repo guidance.").unwrap();
+
+        std::os::unix::fs::symlink(&outside, repo.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(repo.join("docs").join("internal.md"), repo.join("CLAUDE.md")).unwrap();
+
+        let rendered = system_with_harness(&repo, "claude", true, None);
+        assert!(!rendered.contains("TOP_SECRET_TOKEN"));
+        assert!(!rendered.contains("# Project instructions (AGENTS.md)"));
+        assert!(rendered.contains("# Project instructions (CLAUDE.md)"));
+        assert!(rendered.contains("Internal repo guidance."));
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_dead(pid: i32) {
+        for _ in 0..40 {
+            if !crate::harness::pid_alive(pid) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("background child {pid} should be dead");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_check_timeout_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let cmd = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let started = std::time::Instant::now();
+        let (ok, out) = run_check_with_timeout(
+            dir.path().to_path_buf(),
+            cmd,
+            std::time::Duration::from_millis(400),
+        )
+        .await;
+        assert!(!ok);
+        assert!(out.contains("timed out"), "{out}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert_pid_dead(pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_check_drop_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("drop_grandchild.pid");
+        let ready_file = dir.path().join("ready");
+        let cmd = format!(
+            "sleep 30 & echo $! > {}; touch {}; wait",
+            pid_file.display(),
+            ready_file.display()
+        );
+        let handle = tokio::spawn(run_check_with_timeout(
+            dir.path().to_path_buf(),
+            cmd,
+            std::time::Duration::from_secs(30),
+        ));
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ready_file.exists(), "child never signaled ready");
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        handle.abort();
+        let _ = handle.await;
+        assert_pid_dead(pid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn run_check_sandbox_restricts_writes_to_workspace_and_tmp() {
+        if !crate::harness::sandbox_exec_available() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let escaped = outside.path().join("escaped.txt");
+        let inside = ws.path().join("inside.txt");
+        let tmp_marker = format!("/tmp/kiln_run_check_sb_{}.txt", std::process::id());
+        let cmd = format!(
+            "echo ok > '{}' && echo ok > '{}' && ! touch '{}'",
+            inside.display(),
+            tmp_marker,
+            escaped.display(),
+        );
+        let (ok, out) = run_check_with_timeout(
+            ws.path().to_path_buf(),
+            cmd,
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        let _ = std::fs::remove_file(&tmp_marker);
+        assert!(ok, "sandboxed run_check failed: {out}");
+        assert!(inside.exists());
+        assert!(!escaped.exists());
     }
 }

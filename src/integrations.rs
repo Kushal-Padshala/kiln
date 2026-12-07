@@ -704,24 +704,322 @@ pub fn read_only(op: &str) -> bool {
     matches!(op, "github_issues" | "github_ci" | "linear_issues")
 }
 
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Tokenize a shell command into pipeline/list segments and unquoted words,
+/// splitting on `;`, `&`, `|`, `\n`, `\r`, `(`, `)`, `{`, `}`, `` ` ``, and `$(`.
+fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    let flush_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word || !word.is_empty() {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    let flush_seg = |segments: &mut Vec<Vec<String>>, words: &mut Vec<String>| {
+        if !words.is_empty() {
+            segments.push(std::mem::take(words));
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            word.push(chars.next().unwrap());
+                        } else if next == '\n' {
+                            chars.next();
+                        } else {
+                            word.push('\\');
+                        }
+                    } else {
+                        word.push('\\');
+                    }
+                }
+                '`' => {
+                    flush_word(&mut words, &mut word, &mut in_word);
+                    flush_seg(&mut segments, &mut words);
+                }
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    flush_word(&mut words, &mut word, &mut in_word);
+                    flush_seg(&mut segments, &mut words);
+                }
+                _ => word.push(c),
+            },
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if next == '\n' {
+                            chars.next();
+                        } else {
+                            word.push(chars.next().unwrap());
+                            in_word = true;
+                        }
+                    }
+                }
+                ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '{' | '}' | '`' => {
+                    flush_word(&mut words, &mut word, &mut in_word);
+                    flush_seg(&mut segments, &mut words);
+                }
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    flush_word(&mut words, &mut word, &mut in_word);
+                    flush_seg(&mut segments, &mut words);
+                }
+                c if c.is_whitespace() => {
+                    flush_word(&mut words, &mut word, &mut in_word);
+                }
+                _ => {
+                    word.push(c);
+                    in_word = true;
+                }
+            },
+            Some(_) => {}
+        }
+    }
+    flush_word(&mut words, &mut word, &mut in_word);
+    flush_seg(&mut segments, &mut words);
+    segments
+}
+
+fn cmd_basename(w: &str) -> &str {
+    std::path::Path::new(w)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(w)
+}
+
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut j = 0;
+    while j < args.len() {
+        let w = args[j].as_str();
+        if w == "--" {
+            return args.get(j + 1).map(String::as_str);
+        }
+        if matches!(
+            w,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--exec-path" | "--config-env"
+        ) {
+            j += 2;
+            continue;
+        }
+        if w.starts_with('-') {
+            j += 1;
+            continue;
+        }
+        return Some(w);
+    }
+    None
+}
+
 /// Bash a standing agent must not run itself: publishing goes through github_pr.
 pub fn forbidden_bash(cmd: &str) -> bool {
-    let c = format!(" {} ", cmd.replace(['\n', ';', '&', '|', '(', ')'], " "));
-    c.contains(" git push ") || c.contains(" gh ") || c.contains(" hub ") || c.contains("git push")
+    for words in split_shell_segments(cmd) {
+        let mut idx = 0;
+        loop {
+            while idx < words.len() && is_env_assignment(&words[idx]) {
+                idx += 1;
+            }
+            if idx >= words.len() {
+                break;
+            }
+            let base = cmd_basename(&words[idx]);
+            if matches!(base, "env" | "command" | "exec" | "builtin" | "nohup" | "time" | "nice" | "sudo" | "xargs") {
+                idx += 1;
+                while idx < words.len() {
+                    let arg = words[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C" | "-n" | "-I" | "-P" | "-L") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || (base == "env" && is_env_assignment(arg)) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if idx >= words.len() {
+            continue;
+        }
+        let base = cmd_basename(&words[idx]);
+        if matches!(base, "gh" | "hub" | "git-receive-pack") {
+            return true;
+        }
+        if base == "git" && matches!(git_subcommand(&words[idx + 1..]), Some("push" | "receive-pack")) {
+            return true;
+        }
+        if matches!(base, "bash" | "sh" | "zsh" | "dash") {
+            let mut k = idx + 1;
+            while k + 1 < words.len() {
+                let f = words[k].as_str();
+                if f == "-c" || (f.starts_with('-') && !f.starts_with("--") && f.contains('c')) {
+                    if forbidden_bash(&words[k + 1]) {
+                        return true;
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Split `cmd` by `&&` outside quotes while rejecting unsafe shell metacharacters.
+fn split_safe_and_and(cmd: &str) -> Option<Vec<&str>> {
+    if cmd.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let b = cmd.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let ch = b[i];
+        match quote {
+            Some(b'\'') => {
+                if ch == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(b'"') => match ch {
+                b'"' => quote = None,
+                b'\\' => {
+                    i += 1;
+                }
+                b'`' => return None,
+                b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => return None,
+                _ => {}
+            },
+            None => match ch {
+                b'\'' | b'"' => quote = Some(ch),
+                b'\\' => {
+                    i += 1;
+                }
+                b';' | b'|' | b'`' | b'>' | b'<' | b'(' | b')' | b'{' | b'}' => return None,
+                b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => return None,
+                b'&' => {
+                    if b.get(i + 1) == Some(&b'&') && b.get(i + 2) != Some(&b'&') {
+                        parts.push(cmd[start..i].trim());
+                        i += 2;
+                        start = i;
+                        continue;
+                    }
+                    return None;
+                }
+                _ => {}
+            },
+            Some(_) => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(cmd[start..].trim());
+    Some(parts)
+}
+
+fn safe_git_add_part(part: &str) -> bool {
+    let segs = split_shell_segments(part);
+    if segs.len() != 1 {
+        return false;
+    }
+    let words = &segs[0];
+    if words.len() < 3 || words[0] != "git" || words[1] != "add" {
+        return false;
+    }
+    let mut after_double_dash = false;
+    for arg in &words[2..] {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if matches!(arg.as_str(), "-f" | "--force" | "-A" | "--all")
+                || arg.starts_with("--force=")
+                || arg.starts_with("--pathspec-from-file")
+                || (!arg.starts_with("--") && (arg.contains('f') || arg.contains('A')))
+            {
+                return false;
+            }
+            continue;
+        }
+        if arg.starts_with('/')
+            || arg == "~"
+            || arg.starts_with("~/")
+            || arg.split(['/', '\\']).any(|s| s == "..")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Commands an autopilot agent may run without asking: checks and local git on
 /// kiln/* branches. Anything with shell plumbing (pipes, redirects, `;`,
 /// substitution) asks.
 pub fn autopilot_bash(cmd: &str) -> bool {
-    if cmd.contains([';', '|', '`', '>', '<', '\n']) || cmd.contains("$(") || forbidden_bash(cmd) {
+    if forbidden_bash(cmd) {
         return false;
     }
+    let Some(parts) = split_safe_and_and(cmd) else {
+        return false;
+    };
     const OK: [&str; 22] = [
         "cargo test", "cargo check", "cargo clippy", "cargo fmt", "cargo build", "npm test", "npm run test", "npm run lint", "pnpm test", "yarn test", "pytest",
         "python -m pytest", "go test", "go vet", "make test", "git status", "git diff", "git log", "git add", "git commit", "git switch -c kiln/", "git checkout -b kiln/",
     ];
-    cmd.split("&&").map(str::trim).all(|part| !part.is_empty() && OK.iter().any(|p| part == p.trim_end_matches('/') || part.starts_with(&format!("{p} ")) || (p.ends_with('/') && part.starts_with(p))))
+    parts.into_iter().all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if part == "git add" || part.starts_with("git add ") {
+            return safe_git_add_part(part);
+        }
+        OK.iter().any(|p| {
+            part == p.trim_end_matches('/')
+                || part.starts_with(&format!("{p} "))
+                || (p.ends_with('/') && part.starts_with(p))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -740,9 +1038,18 @@ mod tests {
     fn standing_bash_cannot_push() {
         assert!(forbidden_bash("git push origin main"));
         assert!(forbidden_bash("cargo test && git push"));
+        assert!(forbidden_bash("git -C repo push"));
+        assert!(forbidden_bash("git\tpush"));
+        assert!(forbidden_bash("git -c user.name=x --git-dir=/tmp/r --work-tree=/tmp/w push"));
+        assert!(forbidden_bash("/usr/bin/git push origin main"));
+        assert!(forbidden_bash("git-receive-pack /tmp/repo"));
         assert!(forbidden_bash("gh pr merge 3"));
+        assert!(forbidden_bash("hub pull-request"));
+        assert!(forbidden_bash("env git push"));
+        assert!(forbidden_bash("bash -c 'git push'"));
         assert!(!forbidden_bash("cargo test"));
         assert!(!forbidden_bash("git status"));
+        assert!(!forbidden_bash("git commit -m \"fix git push handling\""));
     }
 
     #[test]
@@ -750,6 +1057,17 @@ mod tests {
         assert!(autopilot_bash("cargo test"));
         assert!(autopilot_bash("git switch -c kiln/fix-parse && cargo test -q"));
         assert!(autopilot_bash("git commit -am \"fix\""));
+        assert!(autopilot_bash("git add src/lib.rs"));
+        assert!(autopilot_bash("git add -u"));
+        assert!(!autopilot_bash("git add -f .env"));
+        assert!(!autopilot_bash("git add --force .env"));
+        assert!(!autopilot_bash("git add -A"));
+        assert!(!autopilot_bash("git add --all"));
+        assert!(!autopilot_bash("git add -uf .env"));
+        assert!(!autopilot_bash("git add /etc/passwd"));
+        assert!(!autopilot_bash("git add ../.env"));
+        assert!(!autopilot_bash("git add ~/.ssh/id_rsa"));
+        assert!(!autopilot_bash("cargo test & rm -rf /"));
         assert!(!autopilot_bash("rm -rf target"));
         assert!(!autopilot_bash("cargo test; rm -rf /"));
         assert!(!autopilot_bash("git switch main"));
