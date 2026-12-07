@@ -16,6 +16,7 @@ enum Purpose {
     Session,
     Prompt,
     SetConfig(String),
+    SetThought(String),
     SetModel,
 }
 
@@ -61,6 +62,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut loading = false;
     let mut can_image = false;
     let mut resuming = false;
+    let mut want_model = spec.model.clone();
+    let mut want_effort = spec.effort.clone();
+    let mut thought_id: Option<String> = None;
+    let mut has_config_options = false;
     // Permission requests still waiting on the user; answered `cancelled` on interrupt.
     let mut asks: Vec<Value> = Vec::new();
     let mut auth_methods: Vec<String> = Vec::new();
@@ -111,9 +116,26 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
                         }
                     }
-                    Cmd::SetEffort(_) | Cmd::StopProc(_) | Cmd::StopLane(_) => {}
+                    Cmd::StopProc(_) | Cmd::StopLane(_) => {}
+                    Cmd::SetEffort(e) => {
+                        want_effort = Some(e.clone());
+                        if let (Some(s), false) = (&session, loading) {
+                            if let Some(cid) = thought_id.as_deref().or((!has_config_options).then_some("thought_level")) {
+                                let req = send_req(
+                                    &mut pending,
+                                    "session/set_config_option",
+                                    json!({"sessionId":s,"configId":cid,"value":e}),
+                                    Purpose::SetThought(e),
+                                );
+                                p.send(&req).await?;
+                            } else {
+                                emit.send(AgentEvent::Notice(format!("{client} does not report thinking levels")));
+                            }
+                        }
+                    }
                     Cmd::SetModel(m) => {
-                        if let Some(s) = &session {
+                        want_model = Some(m.clone());
+                        if let (Some(s), false) = (&session, loading) {
                             let req = send_req(&mut pending, "session/set_config_option",
                                 json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m));
                             p.send(&req).await?;
@@ -186,17 +208,15 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             if let Some(e) = err {
                                 // Not signed in through this channel yet: authenticate with the
                                 // subscription login (never an API key) and try once more.
-                                let method = auth_methods.iter().find(|m| m.contains("oauth") || m.contains("login"))
-                                    .or_else(|| auth_methods.iter().find(|m| !m.contains("key"))).cloned();
-                                match method {
-                                    Some(m) if !tried_auth => {
+                                match auth_method(spec.discover, tried_auth, &auth_methods) {
+                                    Some(m) => {
                                         tried_auth = true;
                                         emit.send(AgentEvent::Notice(format!("signing in to {client} via {m}…")));
                                         let req = send_req(&mut pending, "authenticate", json!({"methodId":m}), Purpose::Auth);
                                         p.send(&req).await?;
                                         continue;
                                     }
-                                    _ => return Err(anyhow!("session failed: {e}; run `{program}` once in a terminal to sign in")),
+                                    None => return Err(anyhow!("session failed: {e}; run `{program}` once in a terminal to sign in")),
                                 }
                             }
                             if let Some(s) = v["result"]["sessionId"].as_str() {
@@ -204,14 +224,32 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             }
                             let s = session.clone().unwrap_or_default();
                             emit.send(AgentEvent::Ready { session: s.clone(), resumable });
+                            has_config_options = v["result"]["configOptions"].is_array();
+                            let (tid, _, current_thought) = thought_config(&v["result"]);
+                            if tid.is_some() {
+                                thought_id = tid;
+                            }
                             let models = models(&v["result"]);
                             if !models.is_empty() {
                                 emit.send(AgentEvent::Models(models));
                             }
-                            if let Some(m) = &spec.model {
+                            if let Some(m) = want_model.clone() {
                                 let req = send_req(&mut pending, "session/set_config_option",
-                                    json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m.clone()));
+                                    json!({"sessionId":s,"configId":"model","value":m}), Purpose::SetConfig(m));
                                 p.send(&req).await?;
+                            }
+                            if let Some(e) = want_effort.clone() {
+                                if current_thought.as_deref() != Some(e.as_str()) {
+                                    if let Some(cid) = thought_id.as_deref().or((!has_config_options).then_some("thought_level")) {
+                                        let req = send_req(
+                                            &mut pending,
+                                            "session/set_config_option",
+                                            json!({"sessionId":s,"configId":cid,"value":e}),
+                                            Purpose::SetThought(e),
+                                        );
+                                        p.send(&req).await?;
+                                    }
+                                }
                             }
                             for (text, images) in queued.drain(..) {
                                 let m = send_req(&mut pending, "session/prompt",
@@ -237,7 +275,27 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             });
                         }
                         Purpose::SetConfig(m) => match err {
-                            None => emit.send(AgentEvent::Notice(format!("model → {m}"))),
+                            None => {
+                                emit.send(AgentEvent::Notice(format!("model → {m}")));
+                                if v["result"]["configOptions"].is_array() {
+                                    has_config_options = true;
+                                    let (tid, _, current_thought) = thought_config(&v["result"]);
+                                    if tid.is_some() {
+                                        thought_id = tid;
+                                    }
+                                    if let (Some(s), Some(e), Some(cid)) = (&session, &want_effort, &thought_id) {
+                                        if current_thought.as_deref() != Some(e.as_str()) {
+                                            let req = send_req(
+                                                &mut pending,
+                                                "session/set_config_option",
+                                                json!({"sessionId":s,"configId":cid,"value":e}),
+                                                Purpose::SetThought(e.clone()),
+                                            );
+                                            p.send(&req).await?;
+                                        }
+                                    }
+                                }
+                            }
                             Some(_) => {
                                 // Older agents expose the unstable set_model instead.
                                 if let Some(s) = &session {
@@ -246,6 +304,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     p.send(&req).await?;
                                 }
                             }
+                        },
+                        Purpose::SetThought(e) => match err {
+                            None => emit.send(AgentEvent::Notice(format!("reasoning → {e}"))),
+                            Some(e_msg) => emit.send(AgentEvent::Error(format!("reasoning level refused: {e_msg}"))),
                         },
                         Purpose::SetModel => match err {
                             None => emit.send(AgentEvent::Notice("model changed".into())),
@@ -411,9 +473,45 @@ fn prompt(text: &str, images: &[String], can_image: bool) -> Value {
     Value::Array(parts)
 }
 
+fn auth_method(discover: bool, tried_auth: bool, auth_methods: &[String]) -> Option<String> {
+    if discover || tried_auth {
+        return None;
+    }
+    auth_methods
+        .iter()
+        .find(|m| m.contains("oauth") || m.contains("login"))
+        .or_else(|| auth_methods.iter().find(|m| !m.contains("key")))
+        .cloned()
+}
+
+fn thought_config(r: &Value) -> (Option<String>, Vec<String>, Option<String>) {
+    let Some(opt) = r["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["category"] == "thought_level" || o["id"] == "thought_level")
+    else {
+        return (None, Vec::new(), None);
+    };
+    let id = opt["id"].as_str().unwrap_or("thought_level").to_string();
+    let efforts: Vec<String> = opt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| o["options"].as_array().cloned().unwrap_or_else(|| vec![o.clone()]))
+        .filter_map(|o| o["value"].as_str().map(String::from))
+        .collect();
+    let default_effort = opt["currentValue"]
+        .as_str()
+        .filter(|d| efforts.iter().any(|e| e == d))
+        .map(String::from);
+    (Some(id), efforts, default_effort)
+}
+
 /// Model ids from a session/new result: the `model` config option if present,
 /// otherwise the older `models.availableModels`.
 fn models(r: &Value) -> Vec<ModelInfo> {
+    let (_, efforts, default_effort) = thought_config(r);
     let from_config = r["configOptions"].as_array().into_iter().flatten()
         .find(|o| o["id"] == "model" || o["category"] == "model")
         .and_then(|o| o["options"].as_array())
@@ -430,7 +528,7 @@ fn models(r: &Value) -> Vec<ModelInfo> {
                 })
                 .collect::<Vec<_>>()
         });
-    match from_config {
+    let mut out = match from_config {
         Some(v) if !v.is_empty() => v,
         _ => r["models"]["availableModels"].as_array().into_iter().flatten()
             .filter_map(|m| {
@@ -439,7 +537,14 @@ fn models(r: &Value) -> Vec<ModelInfo> {
                 i.desc = m["description"].as_str().unwrap_or("").into();
                 Some(i)
             }).collect(),
+    };
+    if !efforts.is_empty() {
+        for m in &mut out {
+            m.efforts = efforts.clone();
+            m.default_effort = default_effort.clone();
+        }
     }
+    out
 }
 
 /// Filter configured MCP servers against the agent's `agentCapabilities.mcpCapabilities`
@@ -540,5 +645,77 @@ mod own_tool_tests {
         );
         assert_eq!(names(&mcp), vec!["kiln", "local"]);
         assert_eq!(notices.len(), 2);
+    }
+
+    #[test]
+    fn extracts_thought_levels_from_acp_config_options() {
+        let agy_session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "options": [{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"},
+                        {"value": "high", "name": "High"},
+                        {"value": "xhigh", "name": "Extra"}
+                    ]
+                }
+            ]
+        });
+        let parsed = super::models(&agy_session);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "gemini-4-hydrogen");
+        assert_eq!(parsed[0].label, "Gemini 4 Hydrogen");
+        assert_eq!(parsed[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(parsed[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(super::thought_config(&agy_session).0.as_deref(), Some("thought_level"));
+
+        let opencode_session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "options": [{"value": "m1", "name": "M1"}]
+                },
+                {
+                    "id": "effort",
+                    "category": "thought_level",
+                    "currentValue": "default",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"},
+                        {"value": "default", "name": "Default"}
+                    ]
+                }
+            ]
+        });
+        let op = super::models(&opencode_session);
+        assert_eq!(op[0].efforts, vec!["low", "high", "default"]);
+        assert_eq!(op[0].default_effort.as_deref(), Some("default"));
+        assert_eq!(super::thought_config(&opencode_session).0.as_deref(), Some("effort"));
+
+        let no_thought = json!({
+            "configOptions": [
+                {"id": "model", "category": "model", "options": [{"value": "m1", "name": "M1"}]}
+            ]
+        });
+        let plain = super::models(&no_thought);
+        assert!(plain[0].efforts.is_empty());
+        assert_eq!(plain[0].default_effort, None);
+    }
+
+    #[test]
+    fn model_discovery_never_triggers_interactive_acp_auth() {
+        let methods = vec!["cursor_login".to_string(), "api_key".to_string()];
+        assert_eq!(super::auth_method(true, false, &methods), None);
+        assert_eq!(super::auth_method(false, true, &methods), None);
+        assert_eq!(super::auth_method(false, false, &methods).as_deref(), Some("cursor_login"));
     }
 }

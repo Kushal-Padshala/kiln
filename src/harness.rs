@@ -230,7 +230,7 @@ impl Executor for ProviderExecutor {
             Kind::Claude => call_claude(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Codex => call_codex(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Agy | Kind::OpenCode | Kind::Acp { .. } => {
-                call_acp(&self.kind, &req, self.model.as_deref()).await
+                call_acp(&self.kind, &req, self.model.as_deref(), self.effort.as_deref()).await
             }
         }
     }
@@ -1199,7 +1199,7 @@ async fn send_acp_json(stdin: &mut tokio::process::ChildStdin, val: Value) -> Re
     Ok(())
 }
 
-async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result<ExecOutput> {
+async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>, effort: Option<&str>) -> Result<ExecOutput> {
     let (program, args): (&str, Vec<&str>) = match kind {
         Kind::Agy => ("agy", vec!["acp"]),
         Kind::OpenCode => ("opencode", vec!["acp"]),
@@ -1302,6 +1302,30 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                             }),
                         )
                         .await?;
+                    }
+                    if let Some(e) = effort {
+                        if let Some(opt) = v["result"]["configOptions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|o| o["category"] == "thought_level" || o["id"] == "thought_level")
+                        {
+                            if opt["currentValue"].as_str() != Some(e) {
+                                let cid = opt["id"].as_str().unwrap_or("thought_level");
+                                let cfg_id = next_id;
+                                next_id += 1;
+                                send_acp_json(
+                                    &mut stdin,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": cfg_id,
+                                        "method": "session/set_config_option",
+                                        "params": { "sessionId": s, "configId": cid, "value": e }
+                                    }),
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     let pid = next_id;
                     next_id += 1;

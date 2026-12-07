@@ -2507,7 +2507,7 @@ fn draw_hero(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let _ = cx;
     let go = if ready { "enter ⏎" } else { "set up ⏎" };
     buf.set_string(x + w - go.width() as u16 - 2, y + 3, go, base.fg(if ready { pal.ink } else { pal.signal }));
-    app.hits.push((card, Hit::Connect(cur)));
+    app.hits.push((card, Hit::ConnectCard(cur)));
     y += card_h + 1;
     // Who works with you: every agent as a chip; ↑↓ or click to choose.
     let mut cx = x + 1;
