@@ -3623,6 +3623,10 @@ impl App {
     }
 
     pub fn save_all(&mut self) {
+        let unused: Vec<usize> = (0..self.threads.len()).rev().filter(|&i| self.is_unused_room(i)).collect();
+        for i in unused {
+            self.drop_unused_room_at(i);
+        }
         for i in 0..self.threads.len() {
             self.cancel_comparison(i);
             self.save(i);
@@ -4593,28 +4597,123 @@ impl App {
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
+        let i = self.focus;
         self.ensure_running(i);
         self.save(i);
         i
     }
 
+    fn is_unused_room(&self, i: usize) -> bool {
+        let Some(t) = self.threads.get(i) else { return false };
+        if !t.loaded
+            || t.meta.parent.is_some()
+            || t.meta.lane.is_some()
+            || t.meta.helper
+            || t.delegated.is_some()
+            || t.turns > 0
+            || t.busy
+            || !t.queue.is_empty()
+            || !t.procs.is_empty()
+            || !t.approvals.is_empty()
+            || t.renamed
+            || t.meta.drive.is_some()
+            || t.meta.standing.is_some()
+            || t.handoff.is_some()
+            || self.comparisons.contains_key(&t.meta.id)
+            || self.threads.iter().any(|c| c.meta.parent == Some(t.meta.id))
+        {
+            return false;
+        }
+        let live_draft = i == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty());
+        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() {
+            return false;
+        }
+        !t.blocks.iter().any(|b| !matches!(b, Block::Notice(_)))
+    }
+
+    fn drop_unused_room_at(&mut self, root: usize) {
+        let id = self.threads[root].meta.id;
+        self.cancel_comparison(root);
+        let t = self.threads.remove(root);
+        self.kernels.remove(&t.meta.id);
+        self.cancel_bash_for(t.meta.id);
+        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
+            check.abort();
+        }
+        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
+            job.abort();
+        }
+        if let Some(s) = self.store.as_mut() {
+            let _ = s.delete(id);
+        }
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
+        if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
+            self.room_menu = None;
+        }
+        if self.focus > root {
+            self.focus -= 1;
+        } else if self.focus == root {
+            self.focus = self.top().last().copied().unwrap_or(0);
+        }
+    }
+
+    fn prune_focused_unused_room(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        let root = self.root_of(self.focus);
+        if !self.is_unused_room(root) {
+            return;
+        }
+        self.drop_unused_room_at(root);
+        let gone_panel = |x: Option<ThreadId>, threads: &[Thread]| x.is_some_and(|x| !threads.iter().any(|t| t.meta.id == x));
+        if gone_panel(self.split, &self.threads) || gone_panel(self.left, &self.threads) || self.threads.len() < 2 {
+            self.close_panel();
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.attach.clear();
+        if !self.threads.is_empty() {
+            self.ensure_loaded(self.focus);
+            self.unstash(self.focus);
+        }
+    }
+
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
-            if i != self.focus {
+            let changed = i != self.focus;
+            let old_root_id = if changed {
+                self.threads
+                    .get(self.focus)
+                    .map(|_| self.threads[self.root_of(self.focus)].meta.id)
+            } else {
+                None
+            };
+            if changed {
                 self.stash();
             }
             let id = self.threads[i].meta.id;
             let root = self.root_of(i);
+            let new_root_id = self.threads[root].meta.id;
             if i != root {
                 // A lane opens in the side panel, beside its room.
-                self.left = Some(self.threads[root].meta.id);
+                self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
             } else if self.left != Some(id) && self.split != Some(id) {
                 // Another room: the panel belonged to the one we left.
                 self.close_panel();
             }
-            let changed = i != self.focus;
+            if changed {
+                if let Some(old_id) = old_root_id.filter(|&oid| oid != new_root_id) {
+                    if self.left != Some(old_id) && self.split != Some(old_id) {
+                        if let Some(old_idx) = self.idx(old_id).filter(|&idx| self.is_unused_room(idx)) {
+                            self.drop_unused_room_at(old_idx);
+                        }
+                    }
+                }
+            }
+            let i = self.idx(id).unwrap_or(0);
             self.focus = i;
             if changed {
                 self.unstash(i);
@@ -4757,6 +4856,7 @@ impl App {
     /// /archived to bring back; otherwise it is deleted for good.
     pub fn remove_room(&mut self, i: usize, archive: bool) {
         let root = self.root_of(i);
+        let archive = archive && !self.is_unused_room(root);
         let id = self.threads[root].meta.id;
         let title = self.threads[root].meta.title.clone();
         let keep = self.threads.get(self.focus).map(|t| t.meta.id).filter(|&f| f != id && self.threads[self.focus].meta.parent != Some(id));
@@ -8394,6 +8494,7 @@ impl App {
             Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
             Hit::NewMenu => {
+                self.prune_focused_unused_room();
                 self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
                 self.welcome_at = Instant::now(); self.refresh_connections();
             },
@@ -11610,6 +11711,7 @@ index 111..222 100644
         assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(menu.effort.as_deref(), Some("high"));
 
+        app.threads[0].push(Block::User("keep me".into()));
         app.welcome = true;
         app.menu = None;
         app.click(Hit::ConnectCard(0), 0, 0);
@@ -11647,6 +11749,51 @@ index 111..222 100644
         let reloaded = Store::at(db_path).unwrap().load().unwrap();
         let got: Vec<(u64, u64)> = reloaded.into_iter().map(|(m, u)| (m.id, u)).collect();
         assert_eq!(got, vec![(1, old_ts), (2, mid_ts), (3, new_ts)]);
+    }
+
+    #[tokio::test]
+    async fn unused_empty_rooms_auto_remove_on_switch_close_new_and_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.store = Some(Store::at(tmp.path().join("kiln.db")).unwrap());
+        app.installed = vec![("claude".into(), true), ("agy".into(), true)];
+        app.auth.insert("claude".into(), crate::connect::Status::Subscription);
+        app.auth.insert("agy".into(), crate::connect::Status::External);
+
+        let r0 = app.new_thread(Kind::Claude, None, false, false, None);
+        app.threads[r0].push(Block::User("real chat".into()));
+        app.save(r0);
+
+        let _r1 = app.new_thread(Kind::Agy, None, false, false, None);
+        app.use_model("agy", "gemini-4-hydrogen", Some("high".into()));
+        assert_eq!(app.threads.len(), 2);
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.kind, Kind::Claude);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 1);
+
+        let r_draft = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_draft, 1);
+        app.input = "wip prompt".into();
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 2);
+
+        let r_close = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_close, 2);
+        app.remove_room(r_close, true);
+        assert_eq!(app.threads.len(), 2);
+        assert!(app.store.as_ref().unwrap().archived().unwrap().is_empty());
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.click(Hit::NewMenu, 0, 0);
+        assert_eq!(app.threads.len(), 2);
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.save_all();
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 2);
     }
 }
 
