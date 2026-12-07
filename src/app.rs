@@ -30,6 +30,10 @@ pub const REKINDLE_S: f32 = 1.9;
 pub enum Hit {
     /// A document in the Docs list, by index.
     Doc(usize),
+    /// The reader's scroll track: (top, height, max scroll).
+    DocBar { y: u16, h: u16, max: usize },
+    /// The reader's title: open the file in its own app.
+    DocExternal,
     ConnectPage(usize),
     Connect(usize),
     ConnectBack,
@@ -764,6 +768,15 @@ pub struct Docs {
     live: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// A document being dragged out of the Docs list.
+pub struct DocDrag {
+    pub path: PathBuf,
+    pub from: (u16, u16),
+    pub at: (u16, u16),
+    /// Moved far enough to be a drag, not a click.
+    pub moved: bool,
+}
+
 pub struct OpenDoc {
     pub path: PathBuf,
     pub rel: String,
@@ -980,6 +993,10 @@ pub struct App {
     resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
+    /// A document picked up from the Docs list (dropped on the composer, it attaches).
+    pub doc_drag: Option<DocDrag>,
+    /// The reader's scroll thumb being dragged: (track top, height, max scroll).
+    doc_bar: Option<(u16, u16, usize)>,
     /// Last glide step, so easing runs on real time, not tick count.
     glide_at: Option<Instant>,
     /// Last model list each agent reported, kept on disk so the picker opens instantly.
@@ -1100,6 +1117,8 @@ impl App {
             look_at: Instant::now(),
             split_percent: 50, resizing: None,
             drag: None,
+            doc_drag: None,
+            doc_bar: None,
             glide_at: None,
             discovering: Default::default(),
             hover_since: Instant::now(),
@@ -4443,11 +4462,13 @@ impl App {
         // "hello" is a poor name: while the title is a short greeting and the room
         // is young, a longer message renames it.
         let users = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
+        // What the person typed: the attached-file list is for the agent only.
+        let said = text.split(ATTACHED).next().unwrap_or(&text).to_string();
         let weak = t.meta.title.split_whitespace().count() < 4 && users < 3 && !t.renamed;
         if notice.is_none() && t.meta.title.starts_with("new ")
-            || notice.is_none() && (weak && text.split_whitespace().count() > t.meta.title.split_whitespace().count() && !text.trim_start().starts_with('/'))
+            || notice.is_none() && (weak && said.split_whitespace().count() > t.meta.title.split_whitespace().count() && !said.trim_start().starts_with('/'))
         {
-            t.meta.title = provider::one_line(&text, 40);
+            t.meta.title = provider::one_line(&said, 40);
         }
         t.failed = false;
         t.interrupting = false;
@@ -4461,7 +4482,8 @@ impl App {
         t.trail.add(bucket, 20.0);
         match &notice {
             Some(n) => t.push(Block::Notice(n.clone())),
-            None => t.push(Block::User(text.clone())),
+            // The file list is for the agent; the room shows the files as chips.
+            None => t.push(Block::User(said)),
         }
         for p in &images {
             t.push(Block::Image(p.clone()));
@@ -6638,13 +6660,8 @@ impl App {
             }
             Event::Paste(s) => {
                 let s = s.replace("\r\n", "\n").replace('\r', "\n");
-                // Dragging files into the terminal pastes their paths; images become attachments.
-                let paths = image_paths(&s);
-                if !paths.is_empty() {
-                    let n = paths.len();
-                    self.attach.extend(paths);
-                    self.say(format!("{n} image{} attached; backspace on an empty line removes", if n > 1 { "s" } else { "" }));
-                } else {
+                // Dragging files into the terminal pastes their paths: they attach.
+                if !self.drop_files(&s) {
                     self.input.insert_str(self.cursor, &s);
                     self.cursor += s.len();
                 }
@@ -6716,6 +6733,17 @@ impl App {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(d) = self.doc_drag.as_mut() {
+                            d.at = (m.column, m.row);
+                            d.moved |= d.from.0.abs_diff(m.column) + d.from.1.abs_diff(m.row) * 2 >= 3;
+                            self.dirty = true;
+                            return;
+                        }
+                        if let Some((y, h, max)) = self.doc_bar {
+                            self.doc_bar_to(y, h, max, m.row);
+                            self.dirty = true;
+                            return;
+                        }
                         if let Some((x,width)) = self.resizing {
                             self.split_percent = ((m.column.saturating_sub(x) as u32 * 100 / width.max(1) as u32) as u16).clamp(30,70);
                             self.dirty = true;
@@ -6728,6 +6756,22 @@ impl App {
                     MouseEventKind::Up(MouseButton::Left) => {
                         self.drag = None;
                         self.resizing = None;
+                        self.doc_bar = None;
+                        if let Some(d) = self.doc_drag.take() {
+                            let over = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
+                            if !d.moved {
+                                // A click: read it.
+                                self.open_doc(d.path, None);
+                            } else if let Some(Hit::Composer { room, .. }) = over {
+                                if let Some(r) = room.filter(|&r| r != self.focus) {
+                                    self.set_focus(r);
+                                }
+                                self.attach_files(vec![d.path.to_string_lossy().into_owned()]);
+                            } else {
+                                self.say("drop it on the message box to attach it");
+                            }
+                            self.dirty = true;
+                        }
                         return;
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
@@ -6759,6 +6803,17 @@ impl App {
                                 self.set_focus(i);
                             }
                         }
+                        // A document in the list: picked up; a click (no drag) opens it on release.
+                        if let Some(Hit::Doc(k)) = target {
+                            if let View::Docs { sel, .. } = &mut self.view {
+                                *sel = k;
+                            }
+                            if let Some(e) = self.docs.entries.as_ref().and_then(|l| l.get(k)) {
+                                self.doc_drag = Some(DocDrag { path: e.path.clone(), from: (m.column, m.row), at: (m.column, m.row), moved: false });
+                            }
+                            self.dirty = true;
+                            return;
+                        }
                         match target {
                             Some(h) => self.click(h, m.column, m.row),
                             None if pane.is_none() => return,
@@ -6772,6 +6827,52 @@ impl App {
             _ => return,
         }
         self.dirty = true;
+    }
+
+    /// The reader's scroll track: top is the start of the document.
+    fn doc_bar_to(&mut self, y: u16, h: u16, max: usize, row: u16) {
+        let f = (row.saturating_sub(y) as f32 / h.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
+        if let Some(o) = self.docs.open.as_mut() {
+            o.scroll = (f * max as f32).round() as usize;
+        }
+    }
+
+    /// Files dropped on kiln (the terminal pastes their paths). True when the paste
+    /// was all existing paths: files attach, a document also opens in the reader, a
+    /// folder goes in as its path. Anything else is ordinary pasted text.
+    fn drop_files(&mut self, s: &str) -> bool {
+        let Some(paths) = dropped_paths(s) else { return false };
+        let (dirs, files): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| Path::new(p).is_dir());
+        for d in dirs {
+            let q = if d.contains(' ') { format!("\"{d}\" ") } else { format!("{d} ") };
+            self.input.insert_str(self.cursor, &q);
+            self.cursor += q.len();
+        }
+        if !files.is_empty() {
+            self.attach_files(files);
+        }
+        true
+    }
+
+    /// Attach files to the next message. The first document among them opens in the
+    /// Docs reader too, so you can look at what you are asking about.
+    pub fn attach_files(&mut self, files: Vec<String>) {
+        let files: Vec<String> = files.into_iter().filter(|f| !self.attach.contains(f)).collect();
+        if files.is_empty() {
+            return;
+        }
+        let doc = files.iter().find(|f| !is_image(f) && crate::doc::kind_of(Path::new(f)).is_some()).cloned();
+        let n = files.len();
+        self.attach.extend(files);
+        let what = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+        match doc {
+            Some(d) => {
+                let name = d.rsplit('/').next().unwrap_or(&d).to_string();
+                self.open_doc(PathBuf::from(d), None);
+                self.say(format!("{what} attached; {name} is open beside the chat · × or backspace removes"));
+            }
+            None => self.say(format!("{what} attached; × or backspace removes")),
+        }
     }
 
     /// Scrollbar: top of the track is the oldest line, bottom the newest.
@@ -8006,7 +8107,13 @@ impl App {
             }
             return;
         }
-        let text = if text.is_empty() { "What is in this image?".to_string() } else { text };
+        let text = if !text.is_empty() {
+            text
+        } else if self.attach.iter().all(|p| is_image(p)) {
+            "What is in this image?".to_string()
+        } else {
+            "Have a look at the attached.".to_string()
+        };
         self.input.clear();
         self.cursor = 0;
         self.hist = None;
@@ -8041,7 +8148,23 @@ impl App {
     }
 
     fn deliver_prompt(&mut self, i: usize, text: String) {
-        let images = std::mem::take(&mut self.attach);
+        let (images, files): (Vec<String>, Vec<String>) = std::mem::take(&mut self.attach).into_iter().partition(|p| is_image(p));
+        // Images go to the agent as images; other files as paths it can read, documents
+        // through kiln's doc_read (PDF, epub, Office), the rest with its own tools.
+        let text = if files.is_empty() {
+            text
+        } else {
+            let list: Vec<String> = files
+                .iter()
+                .map(|f| match crate::doc::kind_of(Path::new(f)) {
+                    Some(k) if !matches!(k, crate::doc::Kind::Text | crate::doc::Kind::Markdown) => format!("- {f} ({}, read it with kiln's doc_read tool)", k.name()),
+                    _ => format!("- {f}"),
+                })
+                .collect();
+            format!("{text}{ATTACHED}{}:\n{}", if files.len() > 1 { "s" } else { "" }, list.join("\n"))
+        };
+        // The room shows each file as a chip, like an image.
+        let images: Vec<String> = images.into_iter().chain(files).collect();
         if let Some((_, h)) = self.checks.remove(&self.threads[i].meta.id) {
             h.abort();
         }
@@ -8290,6 +8413,24 @@ impl App {
                 }
             }
             Hit::TodoDel(id) => self.delete_todo(id),
+            Hit::DocBar { y, h, max } => {
+                self.doc_bar = Some((y, h, max));
+                self.doc_bar_to(y, h, max, row);
+            }
+            Hit::DocExternal => {
+                if let Some(o) = &self.docs.open {
+                    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                    let ok = std::process::Command::new(opener)
+                        .arg(&o.path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok();
+                    let name = o.rel.rsplit('/').next().unwrap_or(&o.rel).to_string();
+                    self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
+                }
+            }
             Hit::Range(k) => {
                 if let View::Usage { range, scroll, .. } = &mut self.view {
                     *range = k;
@@ -8874,15 +9015,79 @@ pub fn image_paths(s: &str) -> Vec<String> {
         }
     }
     flush(&mut cur, &mut out);
-    let ok = |p: &String| {
-        let l = p.to_lowercase();
-        [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| l.ends_with(e)) && std::path::Path::new(p).is_file()
-    };
+    let ok = |p: &String| is_image(p) && std::path::Path::new(p).is_file();
     if !out.is_empty() && out.iter().all(ok) {
         out
     } else {
         Vec::new()
     }
+}
+
+/// Where the list of attached files starts in a prompt.
+const ATTACHED: &str = "\n\nAttached file";
+
+/// A picture the agents take as an image attachment.
+pub fn is_image(p: &str) -> bool {
+    let l = p.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| l.ends_with(e))
+}
+
+/// What a terminal pastes when files are dropped on it: one or more paths, quoted
+/// or backslash-escaped, maybe `file://` URLs. Some when every one exists, so
+/// ordinary pasted text (even text that mentions a path) stays text.
+pub fn dropped_paths(s: &str) -> Option<Vec<String>> {
+    let s = s.trim();
+    if s.is_empty() || s.contains('\n') && !s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with(['/', '~', '\'', '"']) || l.trim().starts_with("file://")) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            let p = cur.strip_prefix("file://").map(percent_decode_path).unwrap_or_else(|| cur.clone());
+            let p = match p.strip_prefix("~/") {
+                Some(rest) => dirs::home_dir().map(|h| h.join(rest).to_string_lossy().into_owned()).unwrap_or(p),
+                None => p,
+            };
+            out.push(p);
+            cur.clear();
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', None) => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ('\'' | '"', None) => quote = Some(c),
+            (q, Some(open)) if q == open => quote = None,
+            (c, None) if c.is_whitespace() => flush(&mut cur, &mut out),
+            (c, _) => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    (!out.is_empty() && out.iter().all(|p| Path::new(p).is_absolute() && Path::new(p).exists())).then_some(out)
+}
+
+fn percent_decode_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Extra ACP agents from ~/.config/kiln/agents.json (or the old tama path):
@@ -9399,6 +9604,8 @@ mod tests {
             split_percent: 50,
             resizing: None,
             drag: None,
+            doc_drag: None,
+            doc_bar: None,
             glide_at: None,
             discovering: Default::default(),
             hover_since: Instant::now(),
@@ -9457,6 +9664,14 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         let fs = f.to_string_lossy().to_string();
         assert_eq!(image_paths(&fs.replace(' ', "\\ ")), vec![fs.clone()]);
+        // Any dropped file or folder counts as a drop; prose and relative words don't.
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(dropped_paths(&format!("{} {dir}", fs.replace(' ', "\\ "))), Some(vec![fs.clone(), dir.clone()]));
+        assert_eq!(dropped_paths(&format!("file://{}", fs.replace(' ', "%20"))), Some(vec![fs.clone()]));
+        assert_eq!(dropped_paths(&format!("'{fs}'\n'{dir}'")), Some(vec![fs.clone(), dir.clone()]));
+        assert_eq!(dropped_paths("see the notes"), None);
+        assert_eq!(dropped_paths(&format!("look at {fs}")), None);
+        assert_eq!(dropped_paths("/no/such/file.pdf"), None);
         assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
         assert!(image_paths("hello world").is_empty());
         assert!(image_paths(&format!("{fs} and text")).is_empty());

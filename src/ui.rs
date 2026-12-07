@@ -232,6 +232,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
     }
+    if let Some(d) = app.doc_drag.as_ref().filter(|d| d.moved) {
+        // The document follows the pointer; the message box lights up as the target.
+        let name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let over = app.hits.iter().rev().find(|(r, _)| r.contains(ratatui::layout::Position::new(d.at.0, d.at.1))).map(|p| p.1.clone());
+        let on_target = matches!(over, Some(Hit::Composer { .. }));
+        for (r, h) in &app.hits {
+            if matches!(h, Hit::Composer { .. }) {
+                f.buffer_mut().set_style(*r, Style::new().bg(mix(pal.wall, pal.beacon, if on_target { 0.35 } else { 0.15 })));
+            }
+        }
+        let chip = format!(" {} {} ", attach_icon(&name), fit(&name, 28));
+        let hint = if on_target { " release to attach " } else { " drop on the message box " };
+        let w = (chip.width() + hint.width()) as u16;
+        let x = d.at.0.saturating_add(1).min(area.right().saturating_sub(w));
+        let y = d.at.1.saturating_add(1).min(area.bottom().saturating_sub(1));
+        let buf = f.buffer_mut();
+        buf.set_string(x, y, &chip, Style::new().fg(pal.on_light).bg(pal.beacon).add_modifier(Modifier::BOLD));
+        buf.set_string(x + chip.width() as u16, y, hint, Style::new().fg(pal.ink).bg(pal.wall));
+    }
     if !crate::theme::truecolor() {
         downsample(f.buffer_mut(), area);
     }
@@ -2166,7 +2185,7 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
                 let name = path.rsplit('/').next().unwrap_or(path);
                 let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_else(|_| "missing".into());
                 vec![Line::from(vec![
-                    Span::styled(" ▣ ", Style::new().fg(pal.on_light).bg(hue)),
+                    Span::styled(format!(" {} ", attach_icon(name)), Style::new().fg(pal.on_light).bg(hue)),
                     Span::styled(format!(" {} ", fit(name, w.saturating_sub(14))), Style::new().fg(pal.ink)),
                     Span::styled(size, Style::new().fg(pal.dim)),
                 ])]
@@ -2237,7 +2256,7 @@ fn render_block(b: &Block, width: u16, pal: &Pal, hue: Color, spine: bool) -> Ve
             let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_else(|_| "missing".into());
             vec![Line::from(vec![
                 Span::raw("  "),
-                Span::styled(" ▣ ", Style::new().fg(pal.on_light).bg(hue)),
+                Span::styled(format!(" {} ", attach_icon(name)), Style::new().fg(pal.on_light).bg(hue)),
                 Span::styled(format!(" {} ", fit(name, w.saturating_sub(16))), Style::new().fg(pal.ink)),
                 Span::styled(size, Style::new().fg(pal.dim)),
             ])]
@@ -3193,7 +3212,10 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         let title = if o.title.is_empty() { o.rel.clone() } else { o.title.clone() };
         let rw = right.width() + 2;
-        buf.set_string(r.x + 3, r.y, fit(&title, w.saturating_sub(rw + 5)), hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+        // The title opens the file in its own app (Preview, Word, a browser…).
+        let shown = format!("{} ↗", fit(&title, w.saturating_sub(rw + 7)));
+        buf.set_string(r.x + 3, r.y, &shown, hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+        app.hits.push((Rect::new(r.x + 3, r.y, shown.width() as u16, 1), Hit::DocExternal));
         if rw < w {
             buf.set_string(r.right() - rw as u16, r.y, &right, hs);
         }
@@ -3228,13 +3250,14 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         for (n, line) in lines.iter().skip(o.scroll).take(view).enumerate() {
             buf.set_line(body.x + 2, body.y + n as u16, line, width);
         }
-        // A thin scroll thumb on the right edge.
+        // A thin scroll thumb on the right edge; the track is draggable.
         if lines.len() > view && view > 2 {
             let h = ((view * view) / lines.len()).max(1);
             let top = (o.scroll * (view - h)) / max.max(1);
             for y in 0..h {
                 buf.set_string(body.right() - 1, body.y + (top + y) as u16, "▐", Style::new().fg(pal.haze).bg(pal.ground));
             }
+            app.hits.push((Rect::new(body.right() - 2, body.y, 2, body.height), Hit::DocBar { y: body.y, h: body.height, max }));
         }
         return;
     }
@@ -3892,7 +3915,7 @@ fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) -> Vec<(
     let mut hits = Vec::new();
     for (k, p) in attach.iter().enumerate() {
         let name = p.rsplit('/').next().unwrap_or(p);
-        let chip = format!(" ▣ {} ", fit(name, 24));
+        let chip = format!(" {} {} ", attach_icon(name), fit(name, 24));
         let w = chip.width() as u16;
         if x + w + 4 >= r.right() {
             break;
@@ -3904,6 +3927,15 @@ fn draw_attach(buf: &mut Buffer, r: Rect, attach: &[String], pal: &Pal) -> Vec<(
     }
     buf.set_string(x + 1, r.y, "× or backspace removes", Style::new().fg(pal.dim));
     hits
+}
+
+/// The chip icon for an attached file: a picture, a document of its kind, or a file.
+fn attach_icon(name: &str) -> &'static str {
+    if crate::app::is_image(name) {
+        "▣"
+    } else {
+        crate::doc::kind_of(std::path::Path::new(name)).map_or("◇", |k| k.icon())
+    }
 }
 
 fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool, two: bool, pal: &Pal) -> Vec<(Rect, Hit)> {

@@ -119,9 +119,13 @@ Everything on screen answers the mouse: hint-bar keys, the model and cost
 chips in the header, approval buttons, the first-run agent buttons, a click in
 the composer to place the cursor, and a click on any code block to copy it.
 
-Drag an image file onto the window (or `/image <path>`) to attach it; it is
-sent with the next message to claude, codex or any ACP agent that accepts
-images.
+Drag files onto the window to attach them to the next message; several at
+once work too, from anywhere on disk. Images go to the agent as images
+(`/image <path>` also works). Documents (PDF, epub, docx, pptx, xlsx…) open in
+the Docs reader beside the chat, and the agent is told to read them with
+`doc_read`. Any other file goes along as its path. A dropped folder goes into
+the message as its path. Each attachment shows as a chip: × or backspace on
+an empty line removes it.
 
 ## Full access
 
@@ -237,7 +241,14 @@ GIF, WebP, BMP). In kitty and Ghostty they are real pixels, sharp enough to
 read a diagram's labels (kitty graphics protocol with Unicode placeholders, so
 they scroll and clip like text). Everywhere else, tmux and ssh included, they
 are half-block pixel art. `KILN_GRAPHICS=kitty` or `KILN_GRAPHICS=blocks`
-overrides the choice. Agents get a `[figure p3-2]` marker in their place. ↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
+overrides the choice. Agents get a `[figure p3-2]` marker in their place.
+
+The panel works with the mouse too. Drag a document out of the list onto the
+message box to attach it (a click still opens it). Drag the reader's scroll
+thumb, or click the track, to jump through a long paper. Click the title (↗)
+to open the file in its own app.
+
+↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
 The room stays beside it, so you can ask about what you're reading.
 
 Agents read the same documents through kiln's MCP server, no slash command
