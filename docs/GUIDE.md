@@ -233,9 +233,11 @@ view of the tree, ignores honoured). Enter or a click reads one in the panel
 as Markdown: headings, lists, tables and code come through, and so do the
 pictures. PDF figures, diagrams and logos are cut from the rendered page, and
 images embedded in epub, docx, pptx, HTML and Markdown are decoded (PNG, JPEG,
-GIF, WebP, BMP). All are drawn in half-block pixels, so they show in any
-terminal, tmux and ssh included. Agents get a `[figure p3-2]` marker in their
-place. ↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
+GIF, WebP, BMP). In kitty and Ghostty they are real pixels, sharp enough to
+read a diagram's labels (kitty graphics protocol with Unicode placeholders, so
+they scroll and clip like text). Everywhere else, tmux and ssh included, they
+are half-block pixel art. `KILN_GRAPHICS=kitty` or `KILN_GRAPHICS=blocks`
+overrides the choice. Agents get a `[figure p3-2]` marker in their place. ↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
 The room stays beside it, so you can ask about what you're reading.
 
 Agents read the same documents through kiln's MCP server, no slash command

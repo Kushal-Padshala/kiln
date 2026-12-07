@@ -1,13 +1,46 @@
-//! Pictures in documents (figures, logos, photos) drawn as half-block pixel art:
-//! each cell carries two square pixels, the top in its foreground and the bottom in
-//! its background. Works in every terminal, tmux and ssh included.
+//! Pictures in documents (figures, logos, photos).
+//!
+//! Where the terminal speaks the kitty graphics protocol (kitty, Ghostty) a picture
+//! is sent once at full resolution and drawn with Unicode placeholders: cells of
+//! U+10EEEE whose foreground colour names the image and whose diacritics name the
+//! row and column. They are ordinary text to ratatui, so they diff, scroll and clip
+//! like everything else, and the terminal paints the real pixels in them.
+//!
+//! Everywhere else (tmux, ssh to a plain terminal, `KILN_GRAPHICS=blocks`) pictures
+//! are half-block pixel art: two square pixels a cell, top in the foreground and
+//! bottom in the background.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-/// Largest side kept in memory. The reader is at most a few hundred columns wide,
-/// and a picture is never drawn wider than that, so more pixels would only cost RAM.
-const MAX_SIDE: u32 = 480;
+/// Largest side kept. As half-blocks the reader is at most a few hundred pixels
+/// wide, so more would only cost RAM; real pixels (kitty) want enough to stay sharp.
+pub fn max_side() -> u32 {
+    if kitty() { 1400 } else { 480 }
+}
+
+/// The terminal shows real pixels through kitty's Unicode placeholders: kitty and
+/// Ghostty, not inside tmux. `KILN_GRAPHICS=kitty` or `=blocks` decides instead.
+pub fn kitty() -> bool {
+    static K: OnceLock<bool> = OnceLock::new();
+    *K.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        match env("KILN_GRAPHICS").as_str() {
+            "kitty" => return true,
+            "blocks" | "off" => return false,
+            _ => {}
+        }
+        if !env("TMUX").is_empty() || !crate::theme::truecolor() {
+            return false;
+        }
+        let term = env("TERM");
+        term.contains("kitty") || term.contains("ghostty") || env("TERM_PROGRAM") == "ghostty" || !env("KITTY_WINDOW_ID").is_empty()
+    })
+}
 /// Tallest a picture is drawn, in rows, so a tall scan doesn't fill pages of scroll.
 const MAX_ROWS: usize = 36;
 
@@ -20,6 +53,18 @@ pub struct Pic {
     /// Width it wants on screen, as a share of the reading column (PDF figures keep
     /// their size on the page; other pictures go by their pixel width).
     pub share: Option<f32>,
+    /// Its kitty image id (also the placeholder cells' foreground colour).
+    pub id: u32,
+    /// PNG for the terminal, when pictures are shown as real pixels.
+    pub png: Option<Arc<Vec<u8>>>,
+}
+
+/// Image ids for this process: 24 bits (they travel as a colour), never 0, and
+/// spread by pid so two kilns in one terminal don't overwrite each other's pictures.
+fn next_id() -> u32 {
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let n = NEXT.get_or_init(|| AtomicU32::new(1 + (std::process::id() % 0xFFFF) * 0x100));
+    (n.fetch_add(1, Ordering::Relaxed) & 0xFF_FFFF).max(1)
 }
 
 impl Pic {
@@ -35,14 +80,15 @@ impl Pic {
                 rgb.push(((p[c] as u32 * a + under[c] as u32 * (255 - a)) / 255) as u8);
             }
         }
-        Some(Pic { w, h, rgb, share: None }.shrink(MAX_SIDE))
+        Some(Pic { w, h, rgb, share: None, id: next_id(), png: None }.shrink(max_side()))
     }
 
     /// A PNG, JPEG, GIF, WebP or BMP file's bytes. Transparent parts show `under`.
     pub fn decode(bytes: &[u8], under: [u8; 3]) -> Option<Pic> {
         let img = image::load_from_memory(bytes).ok()?;
         // Shrink before converting, so a 6000-pixel photo never becomes a 100 MB buffer.
-        let img = if img.width().max(img.height()) > MAX_SIDE { img.thumbnail(MAX_SIDE, MAX_SIDE) } else { img };
+        let side = max_side();
+        let img = if img.width().max(img.height()) > side { img.thumbnail(side, side) } else { img };
         let rgba = img.to_rgba8();
         Pic::from_rgba(rgba.width(), rgba.height(), rgba.as_raw(), under)
     }
@@ -55,7 +101,21 @@ impl Pic {
         }
         let k = side as f32 / big as f32;
         let (w, h) = (((self.w as f32 * k).round() as u32).max(1), ((self.h as f32 * k).round() as u32).max(1));
-        Pic { w, h, rgb: self.resample(w, h), share: self.share }
+        Pic { w, h, rgb: self.resample(w, h), share: self.share, id: self.id, png: None }
+    }
+
+    /// Ready for this terminal: with real pixels, encoded once as PNG (off the UI
+    /// thread) and the raw pixels dropped, since only the terminal draws them.
+    pub fn for_terminal(mut self) -> Pic {
+        if kitty() && self.png.is_none() {
+            let mut png = Vec::new();
+            let ok = image::RgbImage::from_raw(self.w, self.h, std::mem::take(&mut self.rgb))
+                .map(|img| img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_ok());
+            if ok == Some(true) {
+                self.png = Some(Arc::new(png));
+            }
+        }
+        self
     }
 
     /// Area-averaged resample to `w`×`h`: every source pixel counts, so thin lines
@@ -110,8 +170,36 @@ impl Pic {
         cols
     }
 
-    /// The picture as lines of half-blocks, centred in `width` columns.
+    /// The picture as lines, centred in `width` columns: placeholders for real
+    /// pixels where the terminal can, half-blocks otherwise.
     pub fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        match &self.png {
+            Some(png) => self.placeholders(png, width),
+            None => self.blocks(width),
+        }
+    }
+
+    fn placeholders(&self, png: &[u8], width: usize) -> Vec<Line<'static>> {
+        let cols = self.cols(width).min(DIACRITICS.len());
+        // Cells aren't square: size the rows from the terminal's real cell shape.
+        let rows = ((cols as f32 * self.h as f32 / self.w as f32 / cell_aspect()).round() as usize).clamp(1, DIACRITICS.len());
+        show(self.id, png, cols, rows);
+        let fg = Color::Rgb((self.id >> 16) as u8, (self.id >> 8) as u8, self.id as u8);
+        let pad = " ".repeat(width.saturating_sub(cols) / 2);
+        (0..rows)
+            .map(|r| {
+                let mut s = String::with_capacity(cols * 10);
+                for c in 0..cols {
+                    s.push('\u{10EEEE}');
+                    s.push(DIACRITICS[r]);
+                    s.push(DIACRITICS[c]);
+                }
+                Line::from(vec![Span::raw(pad.clone()), Span::styled(s, Style::new().fg(fg))])
+            })
+            .collect()
+    }
+
+    fn blocks(&self, width: usize) -> Vec<Line<'static>> {
         let cols = self.cols(width);
         let rows = ((cols as f32 * self.h as f32 / self.w as f32 / 2.0).round() as usize).max(1);
         let px = self.resample(cols as u32, rows as u32 * 2);
@@ -135,6 +223,109 @@ impl Pic {
             .collect()
     }
 }
+
+/// Height over width of a terminal cell, from the tty's pixel size (2 if unknown).
+fn cell_aspect() -> f32 {
+    match crossterm::terminal::window_size() {
+        Ok(w) if w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0 => {
+            ((w.height as f32 / w.rows as f32) / (w.width as f32 / w.columns as f32)).clamp(1.0, 4.0)
+        }
+        _ => 2.0,
+    }
+}
+
+/// Images the terminal holds (id → the cells its placement spans).
+static SHOWN: Mutex<Option<HashMap<u32, (usize, usize)>>> = Mutex::new(None);
+/// Graphics commands to send ahead of the next frame.
+static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// One kitty graphics command, in chunks of 4096 base64 bytes as the protocol asks.
+fn command(out: &mut Vec<u8>, keys: &str, payload: &[u8]) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    if b64.is_empty() {
+        out.extend_from_slice(format!("\x1b_G{keys}\x1b\\").as_bytes());
+        return;
+    }
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        let more = (i + 1 < chunks.len()) as u8;
+        let head = if i == 0 { format!("{keys},m={more}") } else { format!("m={more}") };
+        out.extend_from_slice(b"\x1b_G");
+        out.extend_from_slice(head.as_bytes());
+        out.push(b';');
+        out.extend_from_slice(c);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// Make sure the terminal has image `id` with a virtual placement `cols`×`rows`.
+/// The first time it is transmitted; after that only a resize is sent. q=2: no
+/// replies, which would otherwise arrive on stdin as keystrokes.
+fn show(id: u32, png: &[u8], cols: usize, rows: usize) {
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = shown.get_or_insert_with(HashMap::new);
+    let mut out = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    match shown.get(&id) {
+        Some(&s) if s == (cols, rows) => return,
+        Some(_) => command(&mut out, &format!("a=p,U=1,i={id},p=1,c={cols},r={rows},q=2"), &[]),
+        None => command(&mut out, &format!("a=T,U=1,f=100,i={id},p=1,c={cols},r={rows},q=2"), png),
+    }
+    shown.insert(id, (cols, rows));
+}
+
+/// The terminal may let go of these pictures (a document was closed).
+pub fn forget(ids: impl IntoIterator<Item = u32>) {
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shown) = shown.as_mut() else { return };
+    let mut out = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for id in ids {
+        if shown.remove(&id).is_some() {
+            command(&mut out, &format!("a=d,d=I,i={id},q=2"), &[]);
+        }
+    }
+}
+
+/// Every picture kiln sent, freed (at exit).
+pub fn forget_all() -> Vec<u8> {
+    let ids: Vec<u32> = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.keys().copied().collect()).unwrap_or_default();
+    forget(ids);
+    take_pending()
+}
+
+/// Commands queued for the terminal since the last frame.
+pub fn take_pending() -> Vec<u8> {
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// kitty's row/column diacritics (gen/rowcolumn-diacritics.txt): index n encodes n.
+const DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}', '\u{0346}', '\u{034A}', '\u{034B}', '\u{034C}',
+    '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}', '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}', '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}',
+    '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}', '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}',
+    '\u{05A8}', '\u{05A9}', '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}', '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}',
+    '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}', '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}', '\u{06D7}', '\u{06D8}',
+    '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}', '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}',
+    '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}', '\u{0735}', '\u{0736}', '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}', '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}', '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}',
+    '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}', '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}', '\u{082D}', '\u{0951}', '\u{0953}', '\u{0954}',
+    '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}', '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}', '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}',
+    '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}', '\u{1B6B}', '\u{1B6D}', '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}',
+    '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}', '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}',
+    '\u{1DC5}', '\u{1DC6}', '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}', '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}',
+    '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}', '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}', '\u{1DE0}', '\u{1DE1}',
+    '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}', '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}',
+    '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}', '\u{20E9}', '\u{20F0}', '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}',
+    '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}', '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}', '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}',
+    '\u{2DEF}', '\u{2DF0}', '\u{2DF1}', '\u{2DF2}', '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}', '\u{A6F0}', '\u{A6F1}', '\u{A8E0}', '\u{A8E1}',
+    '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}', '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}', '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}',
+    '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}', '\u{AAB3}', '\u{AAB7}', '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}',
+    '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}', '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}',
+    '\u{1D188}', '\u{1D189}', '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}', '\u{1D244}',
+];
 
 /// Where a Markdown line is just a picture, the key it is looked up by: leaf's
 /// `*[figure p3-2]*` markers for PDFs, or `![alt](src)` for everything else.
@@ -180,6 +371,36 @@ mod tests {
         assert_eq!(key_of("![a](x.png \"title\")"), Some("x.png"));
         assert_eq!(key_of("see ![a](x.png) here"), None);
         assert_eq!(sources("a ![x](one.png) b ![y](two.jpg \"t\") ![x](one.png)"), vec!["one.png", "two.jpg"]);
+    }
+
+    #[test]
+    fn real_pixels_go_out_once_and_cells_name_image_row_and_column() {
+        let mut p = Pic::from_rgba(2, 2, &[255; 16], [0, 0, 0]).unwrap();
+        p.share = Some(0.5);
+        p.png = Some(Arc::new(vec![1, 2, 3]));
+        let id = p.id;
+        let lines = p.lines(40);
+        // 20 columns (half the width); rows from the cell shape (2:1 without a tty).
+        assert_eq!(lines.len(), 10);
+        let cells = &lines[3].spans[1];
+        assert_eq!(cells.style.fg, Some(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8)));
+        let first: Vec<char> = cells.content.chars().take(6).collect();
+        assert_eq!(first, vec!['\u{10EEEE}', DIACRITICS[3], DIACRITICS[0], '\u{10EEEE}', DIACRITICS[3], DIACRITICS[1]]);
+        // ratatui lays each placeholder out as one cell.
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 1));
+        buf.set_line(0, 0, &lines[3], 40);
+        assert_eq!(buf[(10, 0)].symbol().chars().next(), Some('\u{10EEEE}'));
+        assert_eq!(buf[(29, 0)].symbol().chars().next(), Some('\u{10EEEE}'));
+        assert_eq!(buf[(30, 0)].symbol(), " ");
+        let sent = String::from_utf8_lossy(&take_pending()).into_owned();
+        assert!(sent.contains(&format!("\x1b_Ga=T,U=1,f=100,i={id},p=1,c=20,r=10,q=2,m=0;AQID\x1b\\")), "{sent}");
+        // Drawn again at the same size: nothing new to send. Smaller: only a re-placement.
+        p.lines(40);
+        assert!(!String::from_utf8_lossy(&take_pending()).contains(&format!("i={id},")));
+        p.lines(20);
+        assert!(String::from_utf8_lossy(&take_pending()).contains(&format!("a=p,U=1,i={id},p=1,c=16")));
+        forget([id]);
+        assert!(String::from_utf8_lossy(&take_pending()).contains(&format!("a=d,d=I,i={id}")));
     }
 
     #[test]

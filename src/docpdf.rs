@@ -1284,7 +1284,8 @@ impl Pdf {
         // One render of the page, big enough that the largest figure gets ~2 pixels a
         // point (sharp at any reading width), and capped so a poster stays cheap.
         let widest = figures.iter().map(|(_, r)| r.width()).fold(1.0f32, f32::max);
-        let scale = (480.0 / widest).clamp(0.5, 2.0).min(4000.0 / pw.max(ph));
+        let side = crate::pic::max_side() as f32;
+        let scale = (side / widest).clamp(0.5, side / 240.0).min(6000.0 / pw.max(ph));
         let config = PdfRenderConfig::new().scale_page_by_factor(scale).render_form_data(true).set_clear_color(PdfColor::WHITE);
         let bitmap = page.render_with_config(&config)?;
         let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);

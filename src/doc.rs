@@ -198,6 +198,7 @@ pub fn load(path: PathBuf, under: [u8; 3], send: impl Fn(Load) -> bool + Send + 
             }
             for i in 0..doc.len() {
                 let (md, figs) = doc.page_with_figures(i, under);
+                let figs = figs.into_iter().map(|(k, p)| (k, p.for_terminal())).collect();
                 if !send(Load::Page(i, md, figs)) {
                     return;
                 }

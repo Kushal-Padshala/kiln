@@ -211,6 +211,11 @@ async fn run() -> anyhow::Result<()> {
                 let t0 = Instant::now();
                 let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate);
                 terminal.draw(|f| ui::draw(f, &mut app))?;
+                // Pictures the frame shows go to the terminal ahead of it.
+                let pics = pic::take_pending();
+                if !pics.is_empty() {
+                    terminal.backend_mut().writer_mut().buf.splice(0..0, pics);
+                }
                 let _ = crossterm::queue!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate);
                 let t1 = Instant::now();
                 let n = terminal.backend_mut().writer_mut().push()?;
@@ -331,6 +336,13 @@ async fn run() -> anyhow::Result<()> {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    {
+        use std::io::Write;
+        let freed = pic::forget_all();
+        if !freed.is_empty() {
+            let _ = stdout().write_all(&freed);
+        }
+    }
     ratatui::restore();
     result
 }

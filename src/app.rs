@@ -786,6 +786,13 @@ pub struct OpenDoc {
     pub installing: bool,
 }
 
+impl Drop for OpenDoc {
+    /// Closing a document lets the terminal free the pictures it was holding.
+    fn drop(&mut self) {
+        crate::pic::forget(self.figs.values().map(|p| p.id));
+    }
+}
+
 pub struct Comparison {
     pub stage: usize,
     serial: u64,
