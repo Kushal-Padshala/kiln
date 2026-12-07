@@ -598,10 +598,11 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     // Cards: decisions agents brought you, above everything else.
     y = draw_cards(buf, Rect::new(x, y, inner as u16, r.bottom().saturating_sub(y + 8)), app, pal, side);
 
+    let now = crate::app::unix_now();
     // Rooms by shelf.
     let tops = app.top();
     let mut order: Vec<(usize, usize)> = tops.iter().map(|&i| (shelf(app, i), i)).collect();
-    order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].since)));
+    order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].updated), std::cmp::Reverse(app.threads[i].since)));
     let foot_h = 3u16;
     let avail = r.bottom().saturating_sub(y + foot_h);
     let names = ["Needs you", "In progress", "Ready to review", "Standing agents", "Conversations"];
@@ -659,7 +660,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         // State is a small coloured mark on the row, not a filled block.
         let (mark, mst) = state_mark(t, step, pal, st);
         buf.set_string(r.x + 1, y, mark, mst);
-        let when = clock(t.since.elapsed().as_secs());
+        let when = clock(now.saturating_sub(t.updated));
         let tw = inner.saturating_sub(when.width() + 4);
         let title_st = if here || t.unread { st.add_modifier(Modifier::BOLD) } else { st };
         buf.set_string(x + 3, y, fit(&t.meta.title, tw), title_st);
@@ -4635,6 +4636,58 @@ index 111..222 100644
             .collect::<Vec<_>>()
             .join("\n");
         assert!(pane_text.contains("evolve"), "{pane_text}");
+    }
+
+    #[tokio::test]
+    async fn draw_side_orders_by_updated_timestamp_and_renders_elapsed_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kiln.db");
+        let now = crate::app::unix_now();
+        let mk = |id: u64, title: &str| crate::app::ThreadMeta {
+            id,
+            title: title.into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+        };
+        {
+            let mut s = crate::store::Store::at(db.clone()).unwrap();
+            s.save_at(&mk(1, "Older room"), &[], None, now.saturating_sub(2 * 86_400 + 60)).unwrap();
+            s.save_at(&mk(2, "Latest room"), &[], None, now.saturating_sub(125)).unwrap();
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, Some(crate::store::Store::at(db).unwrap()));
+        let area = Rect::new(0, 0, 32, 20);
+        let mut buf = Buffer::empty(area);
+        draw_side(&mut buf, area, &mut app, &Pal::night());
+        let rendered: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let latest_pos = rendered.find("Latest room").expect("Latest room rendered");
+        let older_pos = rendered.find("Older room").expect("Older room rendered");
+        assert!(latest_pos < older_pos, "Latest room should appear above Older room:\n{rendered}");
+        assert!(rendered.contains("2m"), "expected 2m clock:\n{rendered}");
+        assert!(rendered.contains("2d"), "expected 2d clock:\n{rendered}");
     }
 }
 
