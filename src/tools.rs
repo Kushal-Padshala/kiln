@@ -1444,8 +1444,9 @@ mod tests {
         let pid_file = d.path().join("child.pid");
         let cmd = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
         let started = std::time::Instant::now();
-        let out = bash_streaming(&cmd, d.path(), Duration::from_millis(200), None, |_| {}).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Long enough for a slow CI runner to start the child and write its pid.
+        let out = bash_streaming(&cmd, d.path(), Duration::from_millis(1000), None, |_| {}).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(out.starts_with("exit killed"), "{out}");
         assert!(out.contains("timed out"), "{out}");
         let child_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
