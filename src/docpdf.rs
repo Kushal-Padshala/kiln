@@ -83,8 +83,9 @@ pub struct Layout {
     pub measure: f32,
 }
 
-/// Images smaller than this (in PDF points) are icons, bullets or rules, not content.
-const MIN_IMAGE_SIZE: f32 = 40.0;
+/// Images smaller than this (in PDF points) are bullets, dots or rules, not content.
+/// (kiln: leaf used 40, which dropped the small logos on title pages and letterheads.)
+const MIN_IMAGE_SIZE: f32 = 14.0;
 /// Pages read to learn the layout, spread evenly through the document.
 const SAMPLE_PAGES: usize = 24;
 /// Shapes in a vector drawing; thinner paths are rules, underlines and borders.
@@ -1121,6 +1122,13 @@ fn shapes(objects: PdfPageObjectsIterator, height: f32, images: &mut Vec<Region>
 /// block, its runs split where a wide gap sets cells apart; images and drawings become
 /// figure markers. Characters come in content order, so columns stay whole.
 fn read_page(document: &PdfDocument, i: usize) -> Result<Vec<Block>, PdfiumError> {
+    read_page_figures(document, i).map(|(blocks, _)| blocks)
+}
+
+/// A figure on a page: its marker id and where it sits (top-down points).
+type Figure = (String, Region);
+
+fn read_page_figures(document: &PdfDocument, i: usize) -> Result<(Vec<Block>, Vec<Figure>), PdfiumError> {
     let page = document.pages().get(i as PdfPageIndex)?;
     let (width, height) = (page.width().value.max(1.0), page.height().value.max(1.0));
     let text = page.text()?;
@@ -1204,20 +1212,20 @@ fn read_page(document: &PdfDocument, i: usize) -> Result<Vec<Block>, PdfiumError
             placed.push((top, Block::Text(lines)));
         }
     }
-    let mut figures: Vec<(f32, String)> = Vec::new();
+    let mut figures: Vec<Figure> = Vec::new();
     for (n, r) in images.iter().enumerate() {
         if r.width() >= MIN_IMAGE_SIZE && r.height() >= MIN_IMAGE_SIZE && !regions.iter().any(|g| g.overlaps(*r)) {
-            figures.push((r.y0, format!("p{}-{}", i + 1, n + 1)));
+            figures.push((format!("p{}-{}", i + 1, n + 1), *r));
         }
     }
     for (n, region) in regions.iter().enumerate() {
-        figures.push((region.y0, format!("p{}-drawing-{}", i + 1, n + 1)));
+        figures.push((format!("p{}-drawing-{}", i + 1, n + 1), *region));
     }
-    for (top, id) in figures {
-        let at = placed.iter().position(|(t, _)| *t >= top).unwrap_or(placed.len());
-        placed.insert(at, (top, Block::Image(id)));
+    for (id, region) in &figures {
+        let at = placed.iter().position(|(t, _)| *t >= region.y0).unwrap_or(placed.len());
+        placed.insert(at, (region.y0, Block::Image(id.clone())));
     }
-    Ok(placed.into_iter().map(|(_, b)| b).collect())
+    Ok((placed.into_iter().map(|(_, b)| b).collect(), figures))
 }
 
 /// One malformed page must not lose the whole document: note it and keep going.
@@ -1253,6 +1261,58 @@ impl Pdf {
     /// Page `i` (0-based) as Markdown.
     pub fn page(&self, i: usize) -> String {
         uncenter(&render(&[safe_read_page(&self.document, i)], &self.layout))
+    }
+
+    /// kiln: page `i` as Markdown with its figures rendered, for the reader. Each
+    /// `*[figure id]*` marker comes with the pixels of that part of the page.
+    pub fn page_with_figures(&self, i: usize) -> (String, Vec<(String, crate::pic::Pic)>) {
+        let (blocks, figures) = match read_page_figures(&self.document, i) {
+            Ok(v) => v,
+            Err(_) => return (self.page(i), Vec::new()),
+        };
+        let md = uncenter(&render(&[blocks], &self.layout));
+        let pics = self.render_figures(i, &figures).unwrap_or_default();
+        (md, pics)
+    }
+
+    fn render_figures(&self, i: usize, figures: &[Figure]) -> Result<Vec<(String, crate::pic::Pic)>, PdfiumError> {
+        if figures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page = self.document.pages().get(i as PdfPageIndex)?;
+        let (pw, ph) = (page.width().value.max(1.0), page.height().value.max(1.0));
+        // One render of the page, big enough that the largest figure gets ~2 pixels a
+        // point (sharp at any reading width), and capped so a poster stays cheap.
+        let widest = figures.iter().map(|(_, r)| r.width()).fold(1.0f32, f32::max);
+        let scale = (480.0 / widest).clamp(0.5, 2.0).min(4000.0 / pw.max(ph));
+        let config = PdfRenderConfig::new().scale_page_by_factor(scale).render_form_data(true).set_clear_color(PdfColor::WHITE);
+        let bitmap = page.render_with_config(&config)?;
+        let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
+        let rgba = bitmap.as_rgba_bytes();
+        let mut out = Vec::new();
+        for (id, r) in figures {
+            // A little margin so strokes on the edge aren't cut.
+            let x0 = ((r.x0 - 2.0).max(0.0) * scale) as u32;
+            let y0 = ((r.y0 - 2.0).max(0.0) * scale) as u32;
+            let x1 = (((r.x1 + 2.0).min(pw)) * scale).ceil() as u32;
+            let y1 = (((r.y1 + 2.0).min(ph)) * scale).ceil() as u32;
+            let (x1, y1) = (x1.min(bw), y1.min(bh));
+            if x1 <= x0 + 1 || y1 <= y0 + 1 {
+                continue;
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            let mut crop = Vec::with_capacity((w * h * 4) as usize);
+            for y in y0..y1 {
+                let a = ((y * bw + x0) * 4) as usize;
+                crop.extend_from_slice(&rgba[a..a + (w * 4) as usize]);
+            }
+            if let Some(mut pic) = crate::pic::Pic::from_rgba(w, h, &crop, [255, 255, 255]) {
+                // Its width on the page against a full line of body text.
+                pic.share = Some(((r.x1 - r.x0 + 4.0) / pw / self.layout.measure.clamp(0.3, 1.0)).min(1.0));
+                out.push((id.clone(), pic));
+            }
+        }
+        Ok(out)
     }
 }
 

@@ -13,6 +13,7 @@ mod pdfium;
 mod drive;
 mod integrations;
 mod entrance;
+mod pic;
 mod pix;
 mod scene;
 mod event;

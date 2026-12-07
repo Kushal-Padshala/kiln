@@ -123,7 +123,8 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
 /// Progress from a background load.
 pub enum Load {
     Meta { title: String, pages: usize },
-    Page(usize, String),
+    /// Page n's Markdown, and the pictures it shows (by marker id or image source).
+    Page(usize, String, Vec<(String, crate::pic::Pic)>),
     Failed(String),
     /// A PDF, and PDFium isn't installed: the person decides whether to fetch it.
     NeedsEngine,
@@ -154,6 +155,14 @@ impl Opened {
             Opened::Pages(p) => p.pages.get(i).cloned().unwrap_or_default(),
         }
     }
+    /// Page `i` for the reader: Markdown plus its pictures. Transparent pictures sit
+    /// on `under` (the reader's background); PDF figures keep their white paper.
+    pub fn page_with_figures(&self, i: usize, under: [u8; 3]) -> (String, Vec<(String, crate::pic::Pic)>) {
+        match self {
+            Opened::Pdf(p) => p.page_with_figures(i),
+            Opened::Pages(p) => (self.page(i), p.figures(i, under)),
+        }
+    }
     fn title(&self) -> Option<String> {
         match self {
             Opened::Pdf(p) => p.title.clone(),
@@ -172,7 +181,8 @@ pub fn open(path: &Path) -> Result<(String, Opened), String> {
             let b = std::fs::read(path).map_err(|e| format!("can't read {} ({e})", path.display()))?;
             let text = String::from_utf8_lossy(&b).into_owned();
             let body = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) { plain_md(&text) } else { text };
-            Opened::Pages(crate::docfmt::Pages { title: None, pages: vec![body] })
+            let source = crate::docfmt::Source::Dir(path.parent().map(Path::to_path_buf).unwrap_or_default());
+            Opened::Pages(crate::docfmt::Pages { title: None, pages: vec![body], source })
         }
     };
     let title = opened.title().unwrap_or_else(|| stem(path));
@@ -180,14 +190,15 @@ pub fn open(path: &Path) -> Result<(String, Opened), String> {
 }
 
 /// Reads `path` in the background, page by page; `send` returns false to stop.
-pub fn load(path: PathBuf, send: impl Fn(Load) -> bool + Send + 'static) {
+pub fn load(path: PathBuf, under: [u8; 3], send: impl Fn(Load) -> bool + Send + 'static) {
     std::thread::spawn(move || match open(&path) {
         Ok((title, doc)) => {
             if !send(Load::Meta { title, pages: doc.len() }) {
                 return;
             }
             for i in 0..doc.len() {
-                if !send(Load::Page(i, doc.page(i))) {
+                let (md, figs) = doc.page_with_figures(i, under);
+                if !send(Load::Page(i, md, figs)) {
                     return;
                 }
             }

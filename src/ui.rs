@@ -3164,7 +3164,7 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                     lines.push(Line::styled(format!("{}{label}{}", "╌".repeat(side), "╌".repeat(side)), Style::new().fg(pal.haze)));
                     lines.push(Line::default());
                 }
-                lines.extend(md::render(page, width as usize, pal));
+                doc_page_lines(page, &o.figs, width as usize, pal, &mut lines);
                 lines.push(Line::default());
             }
             o.cache = Some((width, o.pages.len(), lines, starts));
@@ -3294,6 +3294,42 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             buf.set_string(body.right() - size.width() as u16 - 2, y, &size, base.fg(pal.haze));
         }
         app.hits.push((Rect::new(body.x, y, body.width, 1), Hit::Doc(n)));
+    }
+}
+
+/// A page of a document: its Markdown, with each line that is only a picture (a
+/// PDF figure marker or `![alt](src)`) drawn as the picture itself when kiln has it.
+fn doc_page_lines(page: &str, figs: &std::collections::HashMap<String, crate::pic::Pic>, width: usize, pal: &Pal, out: &mut Vec<Line<'static>>) {
+    if figs.is_empty() {
+        out.extend(md::render(page, width, pal));
+        return;
+    }
+    let mut chunk = String::new();
+    let mut fence = false;
+    for line in page.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+        }
+        let pic = if fence { None } else { crate::pic::key_of(line).and_then(|k| figs.get(k)) };
+        match pic {
+            Some(pic) => {
+                if !chunk.trim().is_empty() {
+                    out.extend(md::render(&chunk, width, pal));
+                    out.push(Line::default());
+                }
+                chunk.clear();
+                out.extend(pic.lines(width));
+                out.push(Line::default());
+            }
+            None => {
+                chunk.push_str(line);
+                chunk.push('\n');
+            }
+        }
+    }
+    if !chunk.trim().is_empty() {
+        out.extend(md::render(&chunk, width, pal));
     }
 }
 

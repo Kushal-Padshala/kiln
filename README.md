@@ -25,7 +25,7 @@
 
 - **Your logins, not ours.** kiln drives each agent's own CLI and reuses its sign-in and plan. No API keys, no proxy.
 - **Rooms, side by side.** One conversation per room. Fork it, open a side chat on another agent, or hand off work (*"have codex review this on gpt-5.5"*).
-- **A side panel that does things.** Live diffs, todos and reminders, usage across every agent, and **docs and papers**: PDFs, epub, docx, pptx, xlsx and Markdown, read right beside the chat.
+- **A side panel that does things.** Live diffs, todos and reminders, usage across every agent, and **docs and papers**: PDFs, epub, docx, pptx, xlsx and Markdown, figures and logos included, read right beside the chat.
 - **Agents get kiln's tools.** Todos, reminders, hand-offs and document reading (`doc_read`) arrive over a built-in MCP server. Just ask. No slash commands needed.
 - **Loops, goals, standing jobs.** `/goal all tests pass check: cargo test` keeps going until it's true.
 - **Smooth and alive.** Pixel-art skies, a kiln that lights when you arrive, and a renderer that only redraws when something changes. Sub-millisecond keypresses, even with agents streaming.

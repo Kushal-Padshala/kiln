@@ -9,6 +9,110 @@ use std::path::Path;
 pub struct Pages {
     pub title: Option<String>,
     pub pages: Vec<String>,
+    /// Where `![alt](src)` pictures in the pages are read from.
+    pub source: Source,
+}
+
+/// What image paths in a document's Markdown are relative to.
+pub enum Source {
+    None,
+    /// Paths inside a zip (EPUB, docx, pptx), already made absolute in the archive.
+    Zip(std::path::PathBuf),
+    /// Paths relative to a folder (HTML and Markdown files).
+    Dir(std::path::PathBuf),
+}
+
+impl Pages {
+    /// The pictures page `i` shows, decoded. Remote and vector images are skipped:
+    /// kiln reads only what is on disk, and draws pixels.
+    pub fn figures(&self, i: usize, under: [u8; 3]) -> Vec<(String, crate::pic::Pic)> {
+        let Some(md) = self.pages.get(i) else { return Vec::new() };
+        let srcs = crate::pic::sources(md);
+        if srcs.is_empty() {
+            return Vec::new();
+        }
+        let mut zip = match &self.source {
+            Source::Zip(p) => archive(p).ok(),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for src in srcs {
+            let lower = src.to_ascii_lowercase();
+            if lower.ends_with(".svg") || lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//") {
+                continue;
+            }
+            let bytes = if let Some(data) = lower.starts_with("data:image/").then(|| src.split_once(";base64,").map(|(_, d)| d)).flatten() {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()
+            } else {
+                match (&self.source, zip.as_mut()) {
+                    (Source::Zip(_), Some(z)) => z.by_name(&percent_decode(&src)).ok().and_then(|mut e| {
+                        let mut b = Vec::new();
+                        e.read_to_end(&mut b).ok().map(|_| b)
+                    }),
+                    (Source::Dir(dir), _) => {
+                        let rel = percent_decode(src.trim_start_matches("file://"));
+                        let p = if Path::new(&rel).is_absolute() { std::path::PathBuf::from(rel) } else { dir.join(rel) };
+                        // Pictures only: never read something big by accident.
+                        std::fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() < 40 << 20).and_then(|_| std::fs::read(&p).ok())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(pic) = bytes.and_then(|b| crate::pic::Pic::decode(&b, under)) {
+                out.push((src, pic));
+            }
+        }
+        out
+    }
+}
+
+/// `rel` resolved against the folder `dir` inside an archive ("a/b/" + "../c" = "a/c").
+fn join_in_zip(dir: &str, rel: &str) -> String {
+    if let Some(abs) = rel.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// Image sources in `md` rewritten from relative to `dir` to absolute in the archive.
+fn rebase_images(md: &str, dir: &str) -> String {
+    let mut out = md.to_string();
+    for src in crate::pic::sources(md) {
+        let lower = src.to_ascii_lowercase();
+        if lower.contains("://") || lower.starts_with("data:") {
+            continue;
+        }
+        let abs = join_in_zip(dir, &src);
+        out = out.replace(&format!("]({src})"), &format!("]({abs})")).replace(&format!("]({src} \""), &format!("]({abs} \""));
+    }
+    out
+}
+
+/// A part's relationships (`_rels/x.xml.rels`): id → target, resolved in the archive.
+fn rels(z: &mut zip::ZipArchive<std::fs::File>, part: &str) -> std::collections::HashMap<String, String> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let Some(xml) = entry(z, &format!("{dir}/_rels/{file}.rels")) else { return Default::default() };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else { return Default::default() };
+    named(doc.root(), "Relationship")
+        .filter(|r| attr(*r, "TargetMode") != Some("External"))
+        .filter_map(|r| Some((attr(r, "Id")?.to_string(), join_in_zip(dir, attr(r, "Target")?))))
+        .collect()
+}
+
+/// Pictures embedded in `n` (Word and PowerPoint `a:blip`s), as Markdown images.
+fn blips(n: roxmltree::Node, rels: &std::collections::HashMap<String, String>) -> Vec<String> {
+    named(n, "blip").filter_map(|b| attr(b, "embed")).filter_map(|id| rels.get(id)).map(|t| format!("![image]({t})")).collect()
 }
 
 pub fn open(path: &Path) -> Result<Pages, String> {
@@ -18,7 +122,8 @@ pub fn open(path: &Path) -> Result<Pages, String> {
         "html" | "htm" | "xhtml" => {
             let html = std::fs::read(path).map_err(|e| format!("can't read {} ({e})", path.display()))?;
             let html = String::from_utf8_lossy(&html);
-            Ok(Pages { title: html_title(&html), pages: vec![html_md(&html)] })
+            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+            Ok(Pages { title: html_title(&html), pages: vec![html_md(&html)], source: Source::Dir(dir) })
         }
         "docx" => docx(path),
         "pptx" => pptx(path),
@@ -84,7 +189,8 @@ fn epub(path: &Path) -> Result<Pages, String> {
     for href in spine {
         let href = percent_decode(&href);
         if let Some(html) = entry(&mut z, &href) {
-            let md = html_md(&html);
+            let dir = href.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let md = rebase_images(&html_md(&html), dir);
             if !md.trim().is_empty() {
                 pages.push(md);
             }
@@ -93,7 +199,7 @@ fn epub(path: &Path) -> Result<Pages, String> {
     if pages.is_empty() {
         return Err("the EPUB has no readable chapters".into());
     }
-    Ok(Pages { title, pages })
+    Ok(Pages { title, pages, source: Source::Zip(path.to_path_buf()) })
 }
 
 fn percent_decode(s: &str) -> String {
@@ -178,11 +284,14 @@ fn docx(path: &Path) -> Result<Pages, String> {
     let title = entry(&mut z, "docProps/core.xml").and_then(|c| dc_title(&c));
     let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
     let body = named(doc.root(), "body").next().ok_or("the document has no body")?;
+    let links = rels(&mut z, "word/document.xml");
     let mut blocks: Vec<String> = Vec::new();
     for n in body.children().filter(|c| c.is_element()) {
         match n.tag_name().name() {
             "p" => {
                 let md = docx_para(n);
+                // Pictures in the paragraph go after its text, each on its own.
+                let pics = blips(n, &links);
                 if !md.is_empty() {
                     // List items in a row stay one list.
                     if md.starts_with("- ") && blocks.last().is_some_and(|b| b.starts_with("- ")) {
@@ -193,6 +302,7 @@ fn docx(path: &Path) -> Result<Pages, String> {
                         blocks.push(md);
                     }
                 }
+                blocks.extend(pics);
             }
             "tbl" => {
                 let rows: Vec<Vec<String>> = n
@@ -207,7 +317,7 @@ fn docx(path: &Path) -> Result<Pages, String> {
             _ => {}
         }
     }
-    Ok(Pages { title, pages: vec![blocks.join("\n\n")] })
+    Ok(Pages { title, pages: vec![blocks.join("\n\n")], source: Source::Zip(path.to_path_buf()) })
 }
 
 fn pptx(path: &Path) -> Result<Pages, String> {
@@ -233,12 +343,15 @@ fn pptx(path: &Path) -> Result<Pages, String> {
         for p in paras.iter().skip(1) {
             md.push_str(&format!("\n- {p}"));
         }
+        for pic in blips(doc.root(), &rels(&mut z, &name)) {
+            md.push_str(&format!("\n\n{pic}"));
+        }
         pages.push(md);
     }
     if pages.is_empty() {
         return Err("the presentation has no slides".into());
     }
-    Ok(Pages { title, pages })
+    Ok(Pages { title, pages, source: Source::Zip(path.to_path_buf()) })
 }
 
 const MAX_ROWS: usize = 300;
@@ -266,7 +379,7 @@ fn sheets(path: &Path) -> Result<Pages, String> {
     if pages.is_empty() {
         return Err("the workbook has no sheets".into());
     }
-    Ok(Pages { title: None, pages })
+    Ok(Pages { title: None, pages, source: Source::None })
 }
 
 #[cfg(test)]
@@ -314,6 +427,31 @@ mod tests {
         zip_with(&d.join("c.pptx"), &[("ppt/slides/slide2.xml", s), ("ppt/slides/slide10.xml", s)]);
         let c = open(&d.join("c.pptx")).unwrap();
         assert_eq!(c.pages, vec!["## 2. Roadmap\n- Q1: reader".to_string(), "## 10. Roadmap\n- Q1: reader".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pictures_in_word_files_come_through() {
+        let d = std::env::temp_dir().join(format!("kiln-docfmt-pic-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 80, 20, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let w = r#"<w:document xmlns:w="w" xmlns:a="a" xmlns:r="r"><w:body>
+            <w:p><w:r><w:t>Logo:</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId7"/></w:drawing></w:r></w:p></w:body></w:document>"#;
+        let rels = r#"<Relationships><Relationship Id="rId7" Target="media/logo.png"/></Relationships>"#;
+        let path = d.join("p.docx");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in [("word/document.xml", w.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes()), ("word/media/logo.png", &png[..])] {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+        let p = open(&path).unwrap();
+        assert_eq!(p.pages[0], "Logo:\n\n![image](word/media/logo.png)");
+        let figs = p.figures(0, [0, 0, 0]);
+        assert_eq!(figs.len(), 1);
+        assert_eq!((figs[0].0.as_str(), figs[0].1.w, figs[0].1.h), ("word/media/logo.png", 8, 4));
+        assert_eq!(join_in_zip("OEBPS/text", "../images/a.png"), "OEBPS/images/a.png");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

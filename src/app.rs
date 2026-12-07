@@ -779,6 +779,8 @@ pub struct OpenDoc {
     pub at_page: Option<usize>,
     /// Laid-out lines for (width, pages laid out): the lines and where each page starts.
     pub cache: Option<(u16, usize, Vec<Line<'static>>, Vec<usize>)>,
+    /// Pictures the pages show, by figure id or image source.
+    pub figs: std::collections::HashMap<String, crate::pic::Pic>,
     /// A PDF, and PDFium isn't installed: the panel asks before fetching it.
     pub needs_engine: bool,
     pub installing: bool,
@@ -2192,11 +2194,15 @@ impl App {
         let serial = self.docs.serial;
         self.docs.live.store(serial, std::sync::atomic::Ordering::Relaxed);
         let rel = path.strip_prefix(&self.docs.root).map(|r| r.display().to_string()).unwrap_or_else(|_| path.display().to_string());
-        self.docs.open = Some(OpenDoc { path: path.clone(), rel, title: String::new(), total: None, pages: Vec::new(), err: None, scroll: 0, at_page: page.map(|p| p.saturating_sub(1)), cache: None, needs_engine: false, installing: false });
+        self.docs.open = Some(OpenDoc { path: path.clone(), rel, title: String::new(), total: None, pages: Vec::new(), err: None, scroll: 0, at_page: page.map(|p| p.saturating_sub(1)), cache: None, figs: Default::default(), needs_engine: false, installing: false });
         let out = self.out.clone();
         let live = self.docs.live.clone();
         // A newer document stops this one's loader at its next page.
-        crate::doc::load(path, move |l| live.load(std::sync::atomic::Ordering::Relaxed) == serial && out.send(Msg::Doc(serial, l)).is_ok());
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0, 0, 0],
+        };
+        crate::doc::load(path, under, move |l| live.load(std::sync::atomic::Ordering::Relaxed) == serial && out.send(Msg::Doc(serial, l)).is_ok());
     }
 
     fn docs_key(&mut self, k: KeyEvent) -> bool {
@@ -3635,9 +3641,10 @@ impl App {
                                 o.title = title;
                                 o.total = Some(pages);
                             }
-                            crate::doc::Load::Page(n, md) => {
+                            crate::doc::Load::Page(n, md, figs) => {
                                 if n == o.pages.len() {
                                     o.pages.push(md);
+                                    o.figs.extend(figs);
                                 }
                             }
                             crate::doc::Load::Failed(e) => {

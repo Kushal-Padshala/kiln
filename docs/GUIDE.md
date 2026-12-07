@@ -230,8 +230,12 @@ next launch.
 The side panel's **Docs & papers** (⌘\ then `d`) lists every PDF, paper,
 epub, docx, pptx, xlsx, html, Markdown and text file in the project (git's
 view of the tree, ignores honoured). Enter or a click reads one in the panel
-as Markdown: headings, lists, tables and code come through, figures show as
-markers. ↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
+as Markdown: headings, lists, tables and code come through, and so do the
+pictures. PDF figures, diagrams and logos are cut from the rendered page, and
+images embedded in epub, docx, pptx, HTML and Markdown are decoded (PNG, JPEG,
+GIF, WebP, BMP). All are drawn in half-block pixels, so they show in any
+terminal, tmux and ssh included. Agents get a `[figure p3-2]` marker in their
+place. ↑↓ and the wheel scroll, ←/→ jump a page, esc goes back to the list.
 The room stays beside it, so you can ask about what you're reading.
 
 Agents read the same documents through kiln's MCP server, no slash command
