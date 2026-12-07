@@ -33,12 +33,10 @@
 ## Install
 
 ```sh
-brew install ratnam1510/tap/kiln      # Homebrew (macOS, Linux)
-npm i -g kiln-ade                     # npm: installs the `kiln` command
-curl -fsSL https://github.com/ratnam1510/kiln/releases/latest/download/kiln-installer.sh | sh
+brew install ratnam1510/tap/kiln
 ```
 
-Then `cd your-project && kiln`. Prebuilt for macOS (Apple Silicon, Intel) and Linux (x64, arm64). From source: `cargo install --git https://github.com/ratnam1510/kiln`.
+Then `cd your-project && kiln`. Works on macOS (Apple Silicon, Intel) and Linux (x64, arm64).
 
 Needs at least one agent CLI (`claude`, `codex`, `agy`, `opencode`, …). kiln detects your existing logins on launch.
 

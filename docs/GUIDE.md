@@ -65,7 +65,7 @@ the room's loop or goal. Stop an active turn before switching.
 ## Getting started
 
 ```
-cargo install --path .        # puts `kiln` in ~/.cargo/bin
+brew install ratnam1510/tap/kiln
 cd your-project && kiln
 ```
 
