@@ -19,8 +19,28 @@ pub struct Folder {
 }
 
 pub(crate) fn project_contains(dir: &Path, cwd: &Path) -> bool {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    cwd.starts_with(dir) && !cwd.ancestors().take_while(|p| *p != dir).any(|p| p.join(".git").exists())
+    if cwd.starts_with(&dir) {
+        return !cwd.ancestors().take_while(|p| *p != dir).any(|p| p.join(".git").exists());
+    }
+    // Linked git worktrees (e.g. `wt` rooms) live outside the main checkout.
+    cwd.ancestors().find_map(|p| {
+        let g = p.join(".git");
+        if g.is_dir() {
+            return Some(None);
+        }
+        if !g.is_file() {
+            return None;
+        }
+        let main = std::fs::read_to_string(&g).ok().and_then(|s| {
+            let rel = s.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = p.join(rel);
+            let wt = gitdir.parent()?;
+            (wt.file_name()? == "worktrees").then(|| wt.parent()?.parent().map(Path::to_path_buf)).flatten()
+        });
+        Some(main.map(|m| m.canonicalize().unwrap_or(m)))
+    }).flatten().is_some_and(|main| main == dir)
 }
 
 /// A transcript search match returned from the store or live in-memory threads.
@@ -1549,6 +1569,27 @@ mod tests {
         assert_eq!(saved[0].0.folder, Some(folder));
         assert_eq!(saved.last().unwrap().0.parent, Some(1));
         assert!(!saved.iter().any(|(m, _)| m.id == 2));
+    }
+
+    #[test]
+    fn project_contains_matches_linked_worktrees_only_for_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("app");
+        let sub = repo.join("sub");
+        let wt = root.join("worktrees/t1");
+        let wt_sub = wt.join("src");
+        let other = root.join("other");
+        std::fs::create_dir_all(repo.join(".git/worktrees/t1")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/t1").display())).unwrap();
+
+        assert!(project_contains(&repo, &wt));
+        assert!(project_contains(&repo, &wt_sub));
+        assert!(!project_contains(&sub, &wt));
+        assert!(!project_contains(&other, &wt));
     }
 
     #[test]

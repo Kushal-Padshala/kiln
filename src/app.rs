@@ -7531,7 +7531,7 @@ impl App {
     }
 
     fn scroll_sidebar(&mut self, d: isize) {
-        let first = self.side_scroll.unwrap_or(self.side_first);
+        let first = self.side_scroll.unwrap_or(self.side_first).min(self.side_max);
         self.side_scroll = Some(first.saturating_add_signed(d).min(self.side_max));
         self.dirty = true;
     }
@@ -7693,8 +7693,8 @@ impl App {
             self.update_folder(id, |f| f.cwd = Some(cwd))
                 .map(|()| self.say("Project directory saved · existing chats unchanged"))
         } else {
-            let base = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("Project");
-            let mut name = provider::one_line(base, 60);
+            let base = provider::one_line(cwd.file_name().and_then(|n| n.to_str()).unwrap_or("Project"), 60);
+            let mut name = base.clone();
             let mut suffix = 2;
             while self.folders.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
                 name = format!("{base} ({suffix})");

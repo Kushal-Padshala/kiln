@@ -2649,7 +2649,7 @@ fn draw_hero(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     buf.set_string(folders.x, fy, " Folders ", base.bg(pal.wall));
     app.hits.push((folders, Hit::Folders(Folders::List)));
     if !app.threads.is_empty() {
-        app.hits.push((Rect::new(x, fy, foot.width() as u16, 1), Hit::ConnectBack));
+        app.hits.push((Rect::new(x, fy, (foot.width() as u16).min(w - 10), 1), Hit::ConnectBack));
     }
     if let Some((text, _)) = &app.flash {
         put(buf, Rect::new(x, fy.saturating_sub(1), w, 1), text, base.fg(pal.signal));
