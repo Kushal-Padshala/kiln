@@ -159,4 +159,8 @@ pub enum Msg {
     Linked(crate::integrations::Linked),
     /// Off-thread transcript search results from SQLite.
     SearchResults { id: u64, query: String, epoch: u64, hits: Vec<crate::store::SearchHit> },
+    /// Background update check found a newer release.
+    UpdateAvailable(crate::update::ReleaseInfo),
+    /// In-app upgrade progress stage update.
+    UpdateStage(crate::update::Stage),
 }

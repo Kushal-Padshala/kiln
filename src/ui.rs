@@ -51,14 +51,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         if settle < 1.0 {
             fade_cells(f.buffer_mut(), area, pal.ground, settle);
         }
-        if app.scenery {
+        if let Some((look, strength)) = app.scene_paint() {
             if app.connection.is_none() {
                 // Composer first: the sky fills the screen, the card is glass.
-                crate::scene::paint(f.buffer_mut(), area, &pal, app.look, 0.62, area, |_, _| settle);
+                crate::scene::paint(f.buffer_mut(), area, &pal, look, 0.62, area, |_, _| settle * strength);
                 let g = app.glass.clone();
                 glass(f.buffer_mut(), &g, &pal, 0.78 * settle);
             } else {
-                paint_welcome(f.buffer_mut(), area, app.look, &pal, settle, app.emblem);
+                paint_welcome(f.buffer_mut(), area, look, &pal, settle * strength, app.emblem);
             }
         }
         draw_kiln(f.buffer_mut(), area, app, &pal, t, settle);
@@ -76,6 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         if app.secret_for.is_some() {
             draw_secret(f, area, app, &pal);
         }
+        draw_update_overlay(f.buffer_mut(), area, app, &pal);
         if !crate::theme::truecolor() { downsample(f.buffer_mut(), area); }
         return;
     }
@@ -229,6 +230,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.rekindling() {
         draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
     }
+    draw_update_overlay(f.buffer_mut(), area, app, &pal);
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
     }
@@ -967,7 +969,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let input = Rect::new(bx, y, bw, input_h);
     let ctrl_r = Rect::new(bx, y + input_h, bw, ctrl_h);
 
-    let scenic = matches!(body, Body::Room(..)) && rd.gutter > 0 && app.scenery;
+    let scene = if matches!(body, Body::Room(..)) { app.scene_paint() } else { None };
     let buf = f.buffer_mut();
     match body {
         Body::Room(i, tabs) => {
@@ -1036,8 +1038,9 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         let ah = approval_hits(app, i, appr.x, appr.y + last as u16, appr.width);
         app.hits.extend(ah);
     }
-    if scenic {
-        paint_margins(buf, r, body_r.y + 1, rd.x, rd.x + rd.gutter + rd.text, app.look, pal, open);
+    if let Some((look, strength)) = scene {
+        let (x0, x1) = if rd.gutter > 0 { (rd.x, rd.x + rd.gutter + rd.text) } else { (r.x + 2, r.right().saturating_sub(2)) };
+        paint_margins(buf, r, body_r.y + 1, x0, x1, look, pal, open, strength);
     }
     if !live {
         return None;
@@ -1068,8 +1071,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The landscape behind the room. Slabs, code and the composer float over it;
 /// across the reading column it is a faint glass so text stays crisp, and it
 /// comes up to full strength toward the window edges.
-fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal, open: f32) {
-    if r.height < 8 {
+fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal, open: f32, strength: f32) {
+    if r.height < 8 || strength <= 0.01 {
         return;
     }
     // A fresh room shows the whole sky; it settles to glass as the talk starts.
@@ -1079,7 +1082,7 @@ fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: cr
         let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
         let v = ((y - top) as f32 / 3.0).min(1.0);
         let t = (d / fade).clamp(0.0, 1.0);
-        (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v
+        (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v * strength
     });
 }
 
@@ -2332,6 +2335,14 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     y += em;
     // Masthead: the name, where you are, nothing else.
     buf.set_string(x, y, "kiln", base.add_modifier(Modifier::BOLD));
+    if let Some(rel) = app.update_available.as_ref().filter(|_| !app.update_dismissed) {
+        let badge = format!("↑ v{}", rel.version);
+        let bx = x + 6;
+        if bx + badge.width() as u16 + 14 < x + w {
+            buf.set_string(bx, y, &badge, base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            app.hits.push((Rect::new(bx, y, badge.width() as u16, 1), Hit::Update));
+        }
+    }
     let place = format!("in {}", app.cwd.file_name().unwrap_or_default().to_string_lossy());
     let pw = place.width() as u16;
     if pw + 8 < w {
@@ -2719,6 +2730,14 @@ fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
         cv.spark(Spark { x: sx, y: sy, color: lerp(ember, hot, hash(i, 17)), a });
     }
     cv.blit(buf, (area.x, area.y), ground, 1.0);
+}
+
+fn draw_update_overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Pal) {
+    let Some((clock, progress, title, detail, hint)) = app.update_display() else {
+        return;
+    };
+    fade_cells(buf, area, pal.ground, 0.16);
+    crate::entrance::render_forge(buf, area, pal, clock, progress, title, &detail, hint);
 }
 
 /// The side panel's tab strip, after Zeron's: the open thing as a tab, + for
@@ -4216,6 +4235,13 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal) -> Vec<(Rect, Hit)
     }
     if chat {
         tail.push((" ⋯ ".into(), base.fg(pal.ink), key(KeyCode::Char('k'), ctrl)));
+    }
+    if let Some(rel) = app.update_available.as_ref().filter(|_| !app.update_dismissed && r.width >= 90) {
+        tail.push((
+            format!(" ↑ v{} ", rel.version),
+            base.fg(pal.beacon).add_modifier(Modifier::BOLD),
+            Hit::Update,
+        ));
     }
     let tail_w: u16 = tail.iter().map(|t| t.0.width() as u16).sum();
     let mut edge = r.right().saturating_sub(tail_w + 1);
