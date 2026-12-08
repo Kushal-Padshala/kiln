@@ -41,6 +41,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.explorer.tree_area = None;
     app.explorer.preview_area = None;
     app.hits.clear();
+    app.sel_regions.clear();
     app.todo_caret = None;
 
     app.menu_rows.clear();
@@ -68,7 +69,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         draw_kiln(f.buffer_mut(), area, app, &pal, t, settle);
-        if let Some(button) = app.hovered_control() {
+        if !app.sel_moved && let Some(button) = app.hovered_control() {
             let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
             for y in button.top()..button.bottom() {
                 for x in button.left()..button.right() {
@@ -217,7 +218,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.menu_rows = crate::menu::draw(f.buffer_mut(), area, area.bottom(), &mut menu, &data, &pal);
         app.menu = Some(menu);
     }
-    if let Some(button) = app.hovered_control() {
+    if !app.sel_moved && let Some(button) = app.hovered_control() {
         let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
         let on_link = !app.launcher && app.panes.first().filter(|(pane, _)| pane.x == work.x)
             .and_then(|(pane, _)| room_links_area(*pane))
@@ -351,6 +352,11 @@ fn snapshot_screen(buf: &Buffer, area: Rect, app: &mut App) {
                 x += 1;
                 continue;
             }
+            if sym.starts_with('\u{10EEEE}') {
+                s.push(' ');
+                x = x.saturating_add(1);
+                continue;
+            }
             let w = UnicodeWidthStr::width(sym).max(1) as u16;
             s.push_str(sym);
             x = x.saturating_add(w);
@@ -364,33 +370,14 @@ fn snapshot_screen(buf: &Buffer, area: Rect, app: &mut App) {
 
 fn paint_selection(buf: &mut Buffer, app: &App) {
     let (Some(a), Some(b)) = (app.sel_anchor, app.sel_at) else { return };
-    if a == b {
-        return;
-    }
-    let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
-    let (x1, y1) = (a.0.max(b.0), a.1.max(b.1));
-    let right = buf.area.right().saturating_sub(1);
-    let bottom = buf.area.bottom().saturating_sub(1);
-    for y in y0..=y1.min(bottom) {
-        let (from, to) = if y0 == y1 {
-            (x0, x1)
-        } else if y == y0 {
-            (x0, right)
-        } else if y == y1 {
-            (0, x1)
-        } else {
-            (0, right)
-        };
-        let mut x = from;
-        while x <= to {
+    let bounds = app.sel_bounds.map(|r| r.intersection(buf.area)).or(Some(buf.area));
+    let Some((start, end, left, right)) = crate::app::selection_range(a, b, bounds) else { return };
+    for y in start.1..=end.1 {
+        let from = if y == start.1 { start.0 } else { left };
+        let to = if y == end.1 { end.0 } else { right };
+        for x in from..=to {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.modifier.insert(Modifier::REVERSED);
-            } else {
-                break;
-            }
-            x = x.saturating_add(1);
-            if x == 0 {
-                break;
             }
         }
     }
@@ -631,6 +618,7 @@ enum SideRow {
 /// The left column at ≥120 columns: a button to start a room, then every room on
 /// shelves (Needs you, Working, Done, Rooms), then buttons for what is everywhere.
 fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    app.sel_regions.push(Rect::new(r.x, r.y, r.width.saturating_sub(1), r.height));
     let side = mix(pal.ground, pal.wall, 0.45);
     let base = Style::new().bg(side).fg(pal.ink);
     buf.set_style(Rect::new(r.x, r.y, r.width - 1, r.height), base);
@@ -1176,6 +1164,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         None
     };
     let buf = f.buffer_mut();
+    app.sel_regions.push(body_r);
     match body {
         Body::Room(i, tabs) => {
             if body_r.height >= 2 {
@@ -1240,6 +1229,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         buf.set_line(input.x + pad - 2, input.y + k as u16, l, input.width.saturating_sub(pad - 1));
     }
     app.hits.push((input, Hit::Composer { room: ti, x: input.x + pad, y: input.y.saturating_sub(skip as u16) }));
+    app.sel_regions.push(input);
+    app.sel_regions.push(Rect::new(input.x + pad, input.y, input.width.saturating_sub(pad), input.height));
     if controls {
         let hh = draw_hint(buf, ctrl_r, app, pal, true);
         app.hits.extend(hh);
@@ -1944,6 +1935,8 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let Reading { x: rx, gutter: g, text: width } = reading(body);
     let spine = g > 0;
     let margin = rx + g - body.x;
+    app.sel_regions.push(body);
+    app.sel_regions.push(Rect::new(body.x + margin, body.y, width, body.height));
     let n = t.blocks.len();
     if n == 0 && !t.busy && in_focus && t.meta.parent.is_none() && app.input.is_empty()
         && body.height >= 9 && body.width >= 48 && matches!(app.view, View::Chat) {
@@ -3408,6 +3401,7 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     };
 
     if let Some(list) = list {
+        app.sel_regions.push(list);
         let h = list.height as usize;
         let top = app.diff_list_top.unwrap_or_else(|| current.saturating_sub(h / 2)).min(files.len().saturating_sub(h));
         app.diff_list = Some((list, top));
@@ -3463,6 +3457,7 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     };
     app.body_h = body.height.saturating_add(1);
     let w = body.width.saturating_sub(4);
+    app.sel_regions.push(Rect::new(body.x + 2, body.y, w, body.height));
     if cache.as_ref().is_none_or(|(cw, _)| *cw != w) {
         *cache = Some((w, diff_code_lines(&raw, w, pal)));
     }
@@ -3664,7 +3659,7 @@ fn file_preview_layout(contents: &str, lang: &str, width: u16, pal: &Pal) -> cra
             rows.push(PreviewRow { origin: (number, range.start), line: Line::from(row) });
         }
     }
-    PreviewLayout { width, rows }
+    PreviewLayout { width, gutter: gutter as u16, rows }
 }
 
 fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -3703,6 +3698,7 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     };
 
     if tree.height > 0 {
+        app.sel_regions.push(tree);
         files.tree_area = Some(tree);
         let top = files.top;
         let rows = files.rows();
@@ -3751,6 +3747,7 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
     let view = Rect::new(preview.x, preview.y + 1, preview.width, preview.height - 1);
     files.preview_area = Some(view);
+    app.sel_regions.push(view);
     if view.height == 0 {
         return;
     }
@@ -3765,7 +3762,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                 }
                 files.preview_layout = Some(layout);
             }
-            let rows = &files.preview_layout.as_ref().unwrap().rows;
+            let layout = files.preview_layout.as_ref().unwrap();
+            let gutter = layout.gutter;
+            let rows = &layout.rows;
             let h = view.height as usize;
             files.preview_top = files.preview_top.min(rows.len().saturating_sub(h));
             for (k, row) in rows.iter().skip(files.preview_top).take(h).enumerate() {
@@ -3774,6 +3773,7 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             if rows.is_empty() {
                 buf.set_string(view.x + 1, view.y, "Empty file", plain.fg(pal.dim));
             }
+            app.sel_regions.push(Rect::new(view.x + gutter, view.y, view.width.saturating_sub(gutter), view.height));
         }
         Some(Ok(Preview::Image(picture))) => {
             draw_file_picture(buf, view, picture, &mut files.preview_top);
@@ -3925,6 +3925,7 @@ fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         for (n, line) in lines.iter().skip(o.scroll).take(view).enumerate() {
             buf.set_line(body.x + 2, body.y + n as u16, line, width);
         }
+        app.sel_regions.push(Rect::new(body.x + 2, body.y, width, body.height));
         // A thin scroll thumb on the right edge; the track is draggable.
         if lines.len() > view && view > 2 {
             let h = ((view * view) / lines.len()).max(1);
@@ -6108,6 +6109,121 @@ new file mode 100644
         let collapsed_view = snapshot(&mut app);
         assert!(collapsed_view.contains("▸ kiln"));
         assert!(collapsed_view.contains("● 1"));
+    }
+
+    #[tokio::test]
+    async fn drag_selection_stays_within_chat_code_and_file_preview_without_spilling() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("notes.rs");
+        std::fs::write(&file, "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), tmp.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Chat room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: tmp.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: false,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+        };
+        let mut room = Thread::new(
+            meta,
+            vec![Block::Assistant("Here is code:\n\n```rust\nlet first_value = 10;\nlet second_value = 20;\n```".into())],
+            true,
+        );
+        room.rail_seen = true;
+        app.threads.push(room);
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let mouse = |kind, (column, row)| Event::Mouse(MouseEvent {
+            kind, column, row, modifiers: KeyModifiers::NONE,
+        });
+        let files_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(cmd) if cmd == "files").then_some(*r)).unwrap();
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (files_btn.x, files_btn.y)));
+        async fn next_explorer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>) -> crate::event::Msg {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::Explorer(_)) {
+                        break m;
+                    }
+                }
+            }).await.unwrap()
+        }
+        app.on_msg(next_explorer(&mut rx).await);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let file_row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &file).then_some(*r)).unwrap();
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (file_row.x, file_row.y)));
+        app.on_msg(next_explorer(&mut rx).await);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let find_text = |screen: &[String], needle: &str| -> (u16, u16) {
+            for (y, row) in screen.iter().enumerate() {
+                if let Some(byte) = row.find(needle) {
+                    let col = row[..byte].chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum::<usize>() as u16;
+                    return (col, y as u16);
+                }
+            }
+            panic!("missing {needle:?} in screen");
+        };
+
+        let (x1, y1) = find_text(&app.screen, "value = 10;");
+        let (x2, y2) = find_text(&app.screen, "second");
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (x1, y1)));
+        assert!(app.flash.is_none());
+        app.on_event(mouse(MouseEventKind::Drag(MouseButton::Left), (x2 + 5, y2)));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let bounds = app.sel_bounds.unwrap();
+        assert!(!buf[(0, y1)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(bounds.x.saturating_sub(1), y2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(bounds.right(), y1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(x1, y1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(x2, y2)].modifier.contains(Modifier::REVERSED));
+        app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), (x2 + 5, y2)));
+        let copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
+        assert!(copied.starts_with("value = 10;"), "{copied:?}");
+        assert!(copied.ends_with("let second"), "{copied:?}");
+        assert!(!copied.contains("Chat room"));
+        assert!(!copied.contains("notes.rs"));
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| !s.starts_with("copied code block")));
+
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (x1, y1)));
+        app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), (x1, y1)));
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s == "copied code block (2 lines)"));
+
+        let (fx1, fy1) = find_text(&app.screen, "alpha = 1;");
+        let (fx2, fy2) = find_text(&app.screen, "beta");
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (fx1, fy1)));
+        app.on_event(mouse(MouseEventKind::Drag(MouseButton::Left), (fx2 + 3, fy2)));
+        app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), (fx2 + 3, fy2)));
+        let file_copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
+        assert_eq!(file_copied, "alpha = 1;\nlet beta");
     }
 }
 

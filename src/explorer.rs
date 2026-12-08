@@ -37,6 +37,7 @@ pub struct PreviewRow {
 
 pub struct PreviewLayout {
     pub width: u16,
+    pub gutter: u16,
     pub rows: Vec<PreviewRow>,
 }
 

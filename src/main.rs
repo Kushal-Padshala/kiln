@@ -39,6 +39,7 @@ mod tools;
 mod ui;
 mod update;
 mod usage;
+mod weather;
 
 use std::io::stdout;
 use std::path::PathBuf;

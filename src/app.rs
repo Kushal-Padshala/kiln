@@ -957,7 +957,10 @@ pub struct App {
     /// Drag-to-copy: the two ends of the selection, whether the pointer moved, and the last frame's text.
     pub sel_anchor: Option<(u16, u16)>,
     pub sel_at: Option<(u16, u16)>,
+    pub sel_bounds: Option<Rect>,
+    pub sel_regions: Vec<Rect>,
     pub sel_moved: bool,
+    pub pending_click: Option<(Hit, u16, u16)>,
     pub screen: Vec<String>,
     pub folders: Vec<Folder>,
     /// Archived rooms, read when the Archived list opens.
@@ -1052,6 +1055,12 @@ pub struct App {
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
     pub scene_pin: Option<u8>,
+    pub weather_sync: bool,
+    pub weather: Option<crate::weather::LiveWeather>,
+    pub weather_loc: Option<String>,
+    weather_at: Option<Instant>,
+    weather_in_flight: bool,
+    weather_announce: bool,
     pub look: crate::scene::Look,
     look_at: Instant,
     scene_fade: Option<SceneFade>,
@@ -1192,6 +1201,14 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
+            weather_sync: std::env::var("KILN_SCENE").map_or(true, |v| {
+                v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
+            }),
+            weather: None,
+            weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
             scene_fade: None,
@@ -1240,7 +1257,10 @@ impl App {
             todo_caret: None,
             sel_anchor: None,
             sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
             sel_moved: false,
+            pending_click: None,
             screen: Vec::new(),
             folders: folders.unwrap_or_default(),
             archived: Vec::new(),
@@ -1267,6 +1287,7 @@ impl App {
         app.refresh_connections();
         app.refresh_linked();
         app.check_updates_background(false);
+        app.refresh_weather(false);
         app.ensure_loaded(app.focus);
         app.refresh_prompts();
         app.reload_todos();
@@ -1406,10 +1427,20 @@ impl App {
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
         let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
+        let weather_active = self.weather_sync && self.scene_pin.is_none();
+        let wind_step = if weather_active {
+            self.weather.as_ref().map_or(1.0, |w| {
+                let sw = w.to_scene_weather(unix_now());
+                let dir = if sw.wind_vx < -0.05 { -1.0 } else { 1.0 };
+                dir * (0.4 + w.wind_kmh / 18.0).clamp(0.35, 2.6)
+            })
+        } else {
+            1.0
+        };
         if working {
-            self.look.drift += dt;
+            self.look.drift += dt * wind_step;
         } else if live_scene {
-            self.look.drift += dt * 0.35;
+            self.look.drift += dt * 0.35 * wind_step;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1429,6 +1460,20 @@ impl App {
         let (v, seed) = crate::scene::for_room(id);
         self.look.variant = self.scene_pin.unwrap_or(v);
         self.look.seed = seed;
+        self.look.weather = if weather_active {
+            self.weather.as_ref().map(|w| w.to_scene_weather(unix_now()))
+        } else {
+            None
+        };
+        if !cfg!(test)
+            && self.scenery
+            && self.weather_sync
+            && self.scene_pin.is_none()
+            && !self.weather_in_flight
+            && self.weather_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
+        {
+            self.refresh_weather(false);
+        }
         if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
             self.scene_fade = None;
         }
@@ -1462,9 +1507,33 @@ impl App {
         self.scenery = scenery;
         self.scene_pin = pin;
         self.tick_look();
-        if self.motion_ok && (prev_scenery != self.scenery || prev_look.variant != self.look.variant || prev_look.seed != self.look.seed) {
+        if self.motion_ok
+            && (prev_scenery != self.scenery
+                || prev_look.variant != self.look.variant
+                || prev_look.seed != self.look.seed
+                || prev_look.weather != self.look.weather)
+        {
             self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
         }
+    }
+
+    pub fn refresh_weather(&mut self, announce: bool) {
+        self.weather_announce |= announce;
+        if cfg!(test) || !self.scenery || !self.weather_sync || self.weather_in_flight {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.weather_in_flight = true;
+        self.weather_at = Some(Instant::now());
+        let out = self.out.clone();
+        let query = self.weather_loc.clone();
+        let cached = self.weather.as_ref().filter(|_| query.is_none()).map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
+        handle.spawn(async move {
+            let res = crate::weather::fetch(query, cached).await;
+            let _ = out.send(Msg::Weather(res));
+        });
     }
 
     pub fn animating(&self) -> bool {
@@ -4386,6 +4455,34 @@ impl App {
                 self.update_stage = Some(st);
                 self.dirty = true;
             }
+            Msg::Weather(res) => {
+                self.weather_in_flight = false;
+                let announce = std::mem::take(&mut self.weather_announce);
+                match res {
+                    Ok(w) => {
+                        let summary = w.summary();
+                        let prev = self.look.weather;
+                        self.weather = Some(w);
+                        self.tick_look();
+                        if self.motion_ok && self.scenery && prev != self.look.weather {
+                            self.scene_fade = Some(SceneFade {
+                                at: Instant::now(),
+                                from_scenery: true,
+                                from_look: crate::scene::Look { weather: prev, ..self.look },
+                            });
+                        }
+                        if announce {
+                            self.say(format!("weather: {summary}"));
+                        }
+                        self.dirty = true;
+                    }
+                    Err(e) => {
+                        if announce {
+                            self.say(format!("weather unavailable: {e}"));
+                        }
+                    }
+                }
+            }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
                     Ok(s) => s.lines().next().unwrap_or("done").to_string(),
@@ -5170,6 +5267,7 @@ impl App {
                 None
             };
             if changed {
+                self.clear_selection();
                 self.stash();
             }
             let id = self.threads[i].meta.id;
@@ -7471,7 +7569,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_))).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_))).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -7556,6 +7654,7 @@ impl App {
                 }
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        self.clear_selection();
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
                         if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
                             self.scroll_sidebar(-d);
@@ -7613,9 +7712,12 @@ impl App {
                             return;
                         }
                         let Some((room, y, h, max)) = self.drag else {
-                            if self.sel_anchor.is_some() {
+                            if let Some(anchor) = self.sel_anchor {
                                 self.sel_at = Some((m.column, m.row));
-                                self.sel_moved |= self.sel_at != self.sel_anchor;
+                                self.sel_moved |= selection_range(anchor, (m.column, m.row), self.sel_bounds).is_some();
+                                if self.sel_moved {
+                                    self.pending_click = None;
+                                }
                                 self.dirty = true;
                             }
                             return;
@@ -7642,9 +7744,17 @@ impl App {
                             }
                             self.dirty = true;
                         }
+                        let pending = self.pending_click.take();
                         if self.sel_moved {
                             self.copy_selection();
                             self.sel_moved = false;
+                            self.dirty = true;
+                        } else {
+                            self.clear_selection();
+                            if let Some((h, col, row)) = pending {
+                                self.click(h, col, row);
+                                self.dirty = true;
+                            }
                         }
                         return;
                     }
@@ -7673,6 +7783,7 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
+                        let had_sel = self.sel_anchor.is_some();
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                         if matches!(target, Some(Hit::Composer { .. })) {
                             self.dock_keys = false;
@@ -7681,15 +7792,17 @@ impl App {
                         if matches!(target, Some(Hit::TodoBox)) {
                             self.todo_box = true;
                         }
-                        let selecting = !matches!(target, Some(Hit::Bar { .. } | Hit::DocBar { .. } | Hit::ResizePane { .. }));
+                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_)));
+                        let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
                         if selecting {
+                            let pos = ratatui::layout::Position::new(m.column, m.row);
                             self.sel_anchor = Some((m.column, m.row));
                             self.sel_at = Some((m.column, m.row));
+                            self.sel_bounds = self.sel_regions.iter().rev().find(|r| r.contains(pos)).copied();
                             self.sel_moved = false;
+                            self.pending_click = if defer_click { target.clone().map(|h| (h, m.column, m.row)) } else { None };
                         } else {
-                            self.sel_anchor = None;
-                            self.sel_at = None;
-                            self.sel_moved = false;
+                            self.clear_selection();
                         }
                         // A click inside a pane focuses it first, so the action lands there.
                         let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
@@ -7710,15 +7823,16 @@ impl App {
                             return;
                         }
                         match target {
-                            Some(h) => self.click(h, m.column, m.row),
-                            None if pane.is_none() => return,
+                            Some(h) if !defer_click => self.click(h, m.column, m.row),
+                            Some(_) => {}
+                            None if pane.is_none() && !had_sel => return,
                             None => {}
                         }
                     }
                     _ => return,
                 }
             }
-            Event::Resize(..) => {}
+            Event::Resize(..) => self.clear_selection(),
             _ => return,
         }
         self.dirty = true;
@@ -7855,6 +7969,7 @@ impl App {
     }
 
     fn scroll(&mut self, d: isize) {
+        self.clear_selection();
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
             View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
@@ -8111,6 +8226,10 @@ impl App {
             KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
             KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
             KeyCode::Esc => {
+                if self.sel_anchor.is_some() && matches!(self.view, View::Chat) {
+                    self.clear_selection();
+                    return;
+                }
                 let at_bottom = self.threads.get(self.focus).is_some_and(|t| t.scroll == 0);
                 if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
@@ -8180,6 +8299,7 @@ impl App {
     }
 
     fn scroll_sidebar(&mut self, d: isize) {
+        self.clear_selection();
         let first = self.side_scroll.unwrap_or(self.side_first).min(self.side_max);
         self.side_scroll = Some(first.saturating_add_signed(d).min(self.side_max));
         self.dirty = true;
@@ -8711,7 +8831,7 @@ impl App {
     }
 
     /// Skies for `/scene`, each with its colour, plus the ways to cycle or hide it.
-    fn scene_choices() -> Vec<Item> {
+    fn scene_choices(&self) -> Vec<Item> {
         let mut v: Vec<Item> = crate::scene::names()
             .enumerate()
             .map(|(i, name)| {
@@ -8719,6 +8839,11 @@ impl App {
                     .dot(crate::scene::preview_color(i as u8))
             })
             .collect();
+        let (weather_desc, weather_dot) = match &self.weather {
+            Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
+            None => ("sync backdrop to live local weather".into(), ratatui::style::Color::Rgb(106, 170, 224)),
+        };
+        v.push(Item::new("weather", weather_desc, Act::Run("scene weather".into())).dot(weather_dot));
         v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
         v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
         v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
@@ -8736,7 +8861,7 @@ impl App {
         let body = &s[1..];
         match body.split_once(' ') {
             None if body == "scene" => {
-                d.items = Self::scene_choices();
+                d.items = self.scene_choices();
             }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
@@ -8822,7 +8947,7 @@ impl App {
                     ("skills", 1) => vec![
                         Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
                     ],
-                    ("scene", 1) => Self::scene_choices(),
+                    ("scene", 1) => self.scene_choices(),
                     ("update", 1) => vec![
                         Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
                         Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
@@ -9885,7 +10010,7 @@ impl App {
                     _ => None,
                 });
                 if let Some(c) = code {
-                    osc52(&c);
+                    copy_text(&c);
                     let n = c.lines().count();
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
                 }
@@ -10123,8 +10248,16 @@ impl App {
             self.say("nothing to copy yet");
             return;
         };
-        osc52(&text);
+        copy_text(&text);
         self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_at = None;
+        self.sel_bounds = None;
+        self.sel_moved = false;
+        self.pending_click = None;
     }
 
     fn copy_key(&mut self, k: KeyEvent) -> bool {
@@ -10142,11 +10275,11 @@ impl App {
 
     fn copy_selection(&mut self) -> bool {
         let (Some(a), Some(b)) = (self.sel_anchor, self.sel_at) else { return false };
-        let text = selection_text(&self.screen, a, b);
+        let text = selection_text(&self.screen, a, b, self.sel_bounds);
         if text.is_empty() {
             return false;
         }
-        osc52(&text);
+        copy_text(&text);
         self.say(format!("copied {} chars", text.chars().count()));
         true
     }
@@ -10471,26 +10604,54 @@ impl App {
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
                     self.set_scene(!self.scenery, self.scene_pin);
+                    if self.scenery && self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
                 } else if arg == "on" {
                     self.set_scene(true, self.scene_pin);
+                    if self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
                     self.say("landscape on");
                 } else if arg == "off" {
                     self.set_scene(false, self.scene_pin);
                     self.say("landscape off");
+                } else if arg == "weather" || arg.starts_with("weather ") {
+                    let loc = arg.strip_prefix("weather").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    let changed_loc = loc != self.weather_loc;
+                    if loc.is_some() || changed_loc {
+                        self.weather_loc = loc.clone();
+                        self.weather = None;
+                        self.weather_at = None;
+                    }
+                    self.weather_sync = true;
+                    self.set_scene(true, None);
+                    self.weather_at = None;
+                    self.refresh_weather(true);
+                    if let Some(w) = &self.weather {
+                        self.say(format!("weather: {}", w.summary()));
+                    } else if let Some(place) = &self.weather_loc {
+                        self.say(format!("syncing weather for {place}…"));
+                    } else {
+                        self.say("syncing live weather…");
+                    }
                 } else if arg == "next" {
                     self.tick_look();
                     let next = crate::scene::next_variant(self.look.variant);
+                    self.weather_sync = false;
                     self.set_scene(true, Some(next));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
+                    self.weather_sync = false;
                     self.set_scene(true, None);
                     self.say("each room gets its own landscape");
                 } else if let Some(v) = crate::scene::by_name(arg) {
+                    self.weather_sync = false;
                     self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
-                    self.say(format!("landscapes: {list}, next, mix, on, off"));
+                    self.say(format!("landscapes: weather, {list}, next, mix, on, off"));
                 }
             }
             "update" => match rest.as_str() {
@@ -11276,6 +11437,12 @@ mod tests {
             pointer: None,
             scene_pin: None,
             scenery: false,
+            weather_sync: false,
+            weather: None,
+            weather_loc: None,
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
             scene_fade: None,
@@ -11326,7 +11493,10 @@ mod tests {
             todo_caret: None,
             sel_anchor: None,
             sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
             sel_moved: false,
+            pending_click: None,
             screen: Vec::new(),
             folders: Vec::new(),
             archived: Vec::new(),
@@ -13546,6 +13716,57 @@ index 111..222 100644
     }
 
     #[test]
+    fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.scenery = true;
+        app.weather_sync = true;
+        app.motion_ok = true;
+
+        let live = crate::weather::LiveWeather {
+            city: "Binghamton".into(),
+            region: "New York".into(),
+            lat: 42.1,
+            lon: -75.9,
+            condition: "Rain".into(),
+            weather_code: 63,
+            temp_c: 8.4,
+            apparent_c: 5.0,
+            cloud_cover: 0.9,
+            precip_mm: 3.0,
+            rain_mm: 3.0,
+            snow_cm: 0.0,
+            wind_kmh: 22.0,
+            wind_deg: 270.0,
+            visibility_m: 8000.0,
+            is_day: true,
+            utc_offset_secs: 0,
+            sunrise_secs: 7 * 3600,
+            sunset_secs: 17 * 3600,
+            fetched_at: unix_now(),
+        };
+        app.on_msg(Msg::Weather(Ok(live)));
+        assert!(app.look.weather.is_some());
+        assert!(app.look.weather.unwrap().rain_intensity > 0.5);
+
+        app.input = "/scene ".into();
+        let data = app.slash_data();
+        let weather_item = data.items.iter().find(|it| it.label == "weather").unwrap();
+        assert!(weather_item.detail.contains("Rain"));
+        assert!(weather_item.detail.contains("Binghamton"));
+        assert!(weather_item.dot.is_some());
+
+        app.slash("scene aurora");
+        assert!(!app.weather_sync);
+        assert!(app.look.weather.is_none());
+
+        app.slash("scene weather");
+        assert!(app.weather_sync);
+        assert!(app.scene_pin.is_none());
+        assert!(app.look.weather.is_some());
+    }
+
+    #[test]
     fn update_badge_preview_and_commands_work() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
@@ -13714,12 +13935,26 @@ index 111..222 100644
     #[test]
     fn selection_text_keeps_wide_characters_and_joins_rows() {
         let screen = vec!["hello \u{4e16}\u{754c}".into(), "second line".into()];
-        assert_eq!(selection_text(&screen, (0, 0), (4, 0)), "hello");
-        assert_eq!(selection_text(&screen, (6, 0), (7, 0)), "\u{4e16}");
-        let both = selection_text(&screen, (0, 0), (5, 1));
+        assert_eq!(selection_text(&screen, (0, 0), (4, 0), None), "hello");
+        assert_eq!(selection_text(&screen, (6, 0), (7, 0), None), "\u{4e16}");
+        let both = selection_text(&screen, (0, 0), (5, 1), None);
         assert!(both.starts_with("hello"));
         assert!(both.ends_with("second"));
         assert!(both.contains('\n'));
+    }
+
+    #[test]
+    fn selection_text_in_orders_backwards_drag_and_stays_inside_bounds() {
+        let screen = vec![
+            "side|  alpha beta  |panel".into(),
+            "side|  gamma delta |panel".into(),
+            "side|  epsilon     |panel".into(),
+        ];
+        let bounds = Rect::new(7, 0, 11, 3);
+        let down_left = selection_text(&screen, (13, 0), (9, 2), Some(bounds));
+        let up_right = selection_text(&screen, (9, 2), (13, 0), Some(bounds));
+        assert_eq!(down_left, "beta\ngamma delta\neps");
+        assert_eq!(up_right, down_left);
     }
 }
 
@@ -13824,25 +14059,36 @@ pub(crate) fn slice_cols(s: &str, start: usize, end: usize) -> String {
     out
 }
 
-/// Text between two cells of a frame, one display row per entry. Columns are terminal columns.
-pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16)) -> String {
+pub(crate) fn selection_range(a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> Option<((u16, u16), (u16, u16), u16, u16)> {
+    let (left, right, top, bottom) = match bounds {
+        Some(r) if r.width > 0 && r.height > 0 => (
+            r.x,
+            r.right().saturating_sub(1),
+            r.y,
+            r.bottom().saturating_sub(1),
+        ),
+        Some(_) => return None,
+        None => (0, u16::MAX, 0, u16::MAX),
+    };
+    let clamp = |p: (u16, u16)| (p.0.clamp(left, right), p.1.clamp(top, bottom));
+    let (a, b) = (clamp(a), clamp(b));
     if a == b {
-        return String::new();
+        return None;
     }
-    let (x0, y0) = (a.0.min(b.0) as usize, a.1.min(b.1) as usize);
-    let (x1, y1) = (a.0.max(b.0) as usize, a.1.max(b.1) as usize);
+    let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+    Some((start, end, left, right))
+}
+
+pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> String {
+    let Some((start, end, left, right)) = selection_range(a, b, bounds) else {
+        return String::new();
+    };
+    let right_excl = (right as usize).saturating_add(1);
     let mut lines = Vec::new();
-    for y in y0..=y1 {
+    for y in start.1 as usize..=end.1 as usize {
         let Some(row) = screen.get(y) else { continue };
-        let (from, to) = if y0 == y1 {
-            (x0, x1.saturating_add(1))
-        } else if y == y0 {
-            (x0, usize::MAX / 4)
-        } else if y == y1 {
-            (0, x1.saturating_add(1))
-        } else {
-            (0, usize::MAX / 4)
-        };
+        let from = if y == start.1 as usize { start.0 as usize } else { left as usize };
+        let to = if y == end.1 as usize { (end.0 as usize).saturating_add(1) } else { right_excl };
         lines.push(slice_cols(row, from, to).trim_end().to_string());
     }
     while lines.last().is_some_and(|l| l.is_empty()) {
@@ -13852,6 +14098,43 @@ pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16)) ->
         lines.remove(0);
     }
     lines.join("\n")
+}
+
+fn copy_text(text: &str) {
+    osc52(text);
+    #[cfg(not(test))]
+    native_clipboard_copy(text);
+}
+
+#[cfg(not(test))]
+fn native_clipboard_copy(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let payload = text.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("/usr/bin/pbcopy", &[])];
+        #[cfg(target_os = "linux")]
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        } else {
+            &[("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let candidates: &[(&str, &[&str])] = &[];
+        for (cmd, args) in candidates {
+            if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
 }
 
 /// Put text on the system clipboard through the terminal (OSC 52).
