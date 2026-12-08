@@ -4,11 +4,13 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::event::Msg;
 
 const PREVIEW_LIMIT: usize = 256 * 1024;
+const IMAGE_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -28,11 +30,52 @@ pub struct Text {
     pub truncated: bool,
 }
 
+pub struct PreviewRow {
+    pub origin: (usize, usize),
+    pub line: Line<'static>,
+}
+
+pub struct PreviewLayout {
+    pub width: u16,
+    pub rows: Vec<PreviewRow>,
+}
+
+pub enum Preview {
+    Text(Text),
+    Image(Picture),
+    Pdf { index: usize, pages: usize, picture: Picture },
+    PdfNeedsEngine { installing: bool },
+}
+
+pub struct Picture {
+    pic: crate::pic::Pic,
+    layout: Option<(u16, Vec<Line<'static>>)>,
+}
+
+impl Picture {
+    fn new(pic: crate::pic::Pic) -> Self {
+        Self { pic, layout: None }
+    }
+
+    pub fn lines(&mut self, width: u16) -> &[Line<'static>] {
+        if self.layout.as_ref().is_none_or(|(w, _)| *w != width) {
+            self.layout = Some((width, self.pic.lines(width as usize)));
+        }
+        &self.layout.as_ref().unwrap().1
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        crate::pic::forget([self.pic.id]);
+    }
+}
+
 type Folder = Result<Vec<Entry>, String>;
 
 pub enum Update {
     Folder(u64, PathBuf, Folder),
-    Preview(u64, Result<Text, String>),
+    Preview(u64, Result<Preview, String>),
 }
 
 #[derive(Default)]
@@ -43,7 +86,8 @@ pub struct Explorer {
     pub selected: Option<PathBuf>,
     pub top: usize,
     pub preview_path: Option<PathBuf>,
-    pub preview: Option<Result<Text, String>>,
+    pub preview: Option<Result<Preview, String>>,
+    pub preview_layout: Option<PreviewLayout>,
     pub preview_top: usize,
     pub preview_area: Option<Rect>,
     pub tree_area: Option<Rect>,
@@ -90,7 +134,7 @@ impl Explorer {
         }
     }
 
-    pub fn activate(&mut self, path: PathBuf, out: &UnboundedSender<Msg>) {
+    pub fn activate(&mut self, path: PathBuf, under: [u8; 3], out: &UnboundedSender<Msg>) {
         let kind = self.rows().into_iter().find(|(entry, _)| entry.path == path).map(|(entry, _)| entry.kind);
         let Some(kind) = kind else { return };
         self.selected = Some(path.clone());
@@ -103,24 +147,50 @@ impl Explorer {
                     }
                 }
             }
-            Kind::File => {
-                self.preview_path = Some(path.clone());
-                self.preview = None;
-                self.preview_top = 0;
-                self.preview_id = self.preview_id.wrapping_add(1);
-                let (root, id, out) = (self.root.clone(), self.preview_id, out.clone());
-                tokio::task::spawn_blocking(move || {
-                    let result = read_text(&root, &path).map_err(|e| e.to_string());
-                    let _ = out.send(Msg::Explorer(Update::Preview(id, result)));
-                });
-            }
+            Kind::File => self.open_preview(path, 0, under, out),
             Kind::Link | Kind::Other => {
-                self.preview_id = self.preview_id.wrapping_add(1);
+                self.close_preview();
                 self.preview_path = Some(path);
-                self.preview_top = 0;
                 self.preview = Some(Err("Links and special files are not opened by the explorer.".into()));
             }
         }
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview_path = None;
+        self.preview = None;
+        self.preview_layout = None;
+        self.preview_top = 0;
+        self.preview_id = self.preview_id.wrapping_add(1);
+    }
+
+    fn open_preview(&mut self, path: PathBuf, page: usize, under: [u8; 3], out: &UnboundedSender<Msg>) {
+        self.close_preview();
+        self.preview_path = Some(path.clone());
+        let (root, id, out) = (self.root.clone(), self.preview_id, out.clone());
+        tokio::task::spawn_blocking(move || {
+            let result = read_preview(&root, &path, page, under);
+            let _ = out.send(Msg::Explorer(Update::Preview(id, result)));
+        });
+    }
+
+    pub fn pdf_page(&mut self, delta: isize, out: &UnboundedSender<Msg>) {
+        let Some(Ok(Preview::Pdf { index, pages, .. })) = &self.preview else { return };
+        let page = index.saturating_add_signed(delta).min(pages - 1);
+        if page != *index && let Some(path) = self.preview_path.clone() {
+            self.open_preview(path, page, [255; 3], out);
+        }
+    }
+
+    pub fn install_pdf_engine(&mut self, out: &UnboundedSender<Msg>) {
+        let Some(Ok(Preview::PdfNeedsEngine { installing: false })) = self.preview else { return };
+        let Some(path) = self.preview_path.clone() else { return };
+        self.preview = Some(Ok(Preview::PdfNeedsEngine { installing: true }));
+        let (root, id, out) = (self.root.clone(), self.preview_id, out.clone());
+        tokio::task::spawn_blocking(move || {
+            let result = crate::pdfium::install().and_then(|_| read_preview(&root, &path, 0, [255; 3]));
+            let _ = out.send(Msg::Explorer(Update::Preview(id, result)));
+        });
     }
 
     pub fn update(&mut self, update: Update) {
@@ -128,7 +198,10 @@ impl Explorer {
             Update::Folder(epoch, path, result) if self.epoch == epoch => {
                 self.folders.insert(path, Some(result));
             }
-            Update::Preview(id, result) if self.preview_id == id => self.preview = Some(result),
+            Update::Preview(id, result) if self.preview_id == id => {
+                self.preview = Some(result);
+                self.preview_layout = None;
+            }
             _ => {}
         }
     }
@@ -163,13 +236,35 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn read_text(root: &Path, path: &Path) -> io::Result<Text> {
-    let path = contained(root, path)?;
+fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let path = contained(root, path).map_err(|e| e.to_string())?;
     if !path.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not a regular file"));
+        return Err("Not a regular file".into());
     }
+    match ext.as_str() {
+        "pdf" => match crate::docpdf::preview_page(&path, page) {
+            Ok((index, pages, pic)) => Ok(Preview::Pdf { index, pages, picture: Picture::new(pic) }),
+            Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
+            Err(e) => Err(e),
+        },
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => {
+            let mut bytes = Vec::new();
+            File::open(&path).and_then(|file| file.take((IMAGE_LIMIT + 1) as u64).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > IMAGE_LIMIT {
+                return Err("Image is too large for the inline preview (limit: 32 MiB)".into());
+            }
+            let pic = crate::pic::Pic::decode(&bytes, under).ok_or("Can't decode this image")?;
+            Ok(Preview::Image(Picture::new(pic.for_terminal())))
+        }
+        _ => read_text(&path).map(Preview::Text).map_err(|e| e.to_string()),
+    }
+}
+
+fn read_text(path: &Path) -> io::Result<Text> {
     let mut bytes = Vec::new();
-    File::open(&path)?.take((PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    File::open(path)?.take((PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > PREVIEW_LIMIT;
     bytes.truncate(PREVIEW_LIMIT);
     if bytes.contains(&0) {
@@ -202,16 +297,56 @@ mod tests {
         explorer.update(update);
         assert_eq!(explorer.rows().iter().map(|(e, _)| e.path.strip_prefix(root).unwrap())
             .collect::<Vec<_>>(), [Path::new("src"), Path::new("read me.txt")]);
-        explorer.activate(root.join("src"), &tx);
+        explorer.activate(root.join("src"), [0; 3], &tx);
         let Some(Msg::Explorer(update)) = rx.recv().await else { panic!("expected children") };
         explorer.update(update);
         assert_eq!(explorer.rows()[1].1, 1);
-        explorer.activate(root.join("src/main.rs"), &tx);
+        explorer.activate(root.join("src/main.rs"), [0; 3], &tx);
         let Some(Msg::Explorer(update)) = rx.recv().await else { panic!("expected preview") };
         explorer.update(update);
-        assert_eq!(explorer.preview.as_ref().unwrap().as_ref().unwrap().contents, "fn main() {}");
-        explorer.activate(root.join("src"), &tx);
+        let Some(Ok(Preview::Text(text))) = &explorer.preview else { panic!("expected code preview") };
+        assert_eq!(text.contents, "fn main() {}");
+        explorer.activate(root.join("src"), [0; 3], &tx);
         assert_eq!(explorer.rows().len(), 2);
+    }
+
+    #[test]
+    fn pdf_preview_renders_the_requested_page_or_offers_setup() {
+        use std::fmt::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.PDF");
+        let stream = "0 0 1 rg 20 15 60 40 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 80] /Resources << >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << >> /Contents 5 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{obj}\nendobj", i + 1).unwrap();
+        }
+        let xref = pdf.len();
+        writeln!(pdf, "xref\n0 {}\n0000000000 65535 f ", offsets.len() + 1).unwrap();
+        for byte in offsets {
+            writeln!(pdf, "{byte:010} 00000 n ").unwrap();
+        }
+        writeln!(pdf, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).unwrap();
+        fs::write(&path, pdf).unwrap();
+
+        let preview = read_preview(temp.path(), &path, 1, [0; 3]).unwrap();
+        if crate::pdfium::installed() {
+            let Preview::Pdf { index, pages, picture } = preview else { panic!("expected rendered PDF") };
+            assert_eq!((index, pages), (1, 2));
+            assert_eq!(picture.pic.w, 2 * picture.pic.h);
+        } else {
+            assert!(matches!(preview, Preview::PdfNeedsEngine { installing: false }));
+            eprintln!("PDFium is not installed; verified the inline setup state.");
+        }
     }
 
     #[test]
@@ -220,16 +355,16 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let path = root.path().join("large");
         fs::write(&path, "a".repeat(PREVIEW_LIMIT + 50)).unwrap();
-        let preview = read_text(root.path(), &path).unwrap();
+        let Preview::Text(preview) = read_preview(root.path(), &path, 0, [0; 3]).unwrap() else { panic!("expected text") };
         assert_eq!(preview.contents.len(), PREVIEW_LIMIT);
         assert!(preview.truncated);
         let secret = outside.path().join("outside");
         fs::write(&secret, "outside workspace").unwrap();
-        assert!(read_text(root.path(), &secret).is_err());
+        assert!(read_preview(root.path(), &secret, 0, [0; 3]).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&secret, root.path().join("link")).unwrap();
-            assert!(read_text(root.path(), &root.path().join("link")).is_err());
+            assert!(read_preview(root.path(), &root.path().join("link"), 0, [0; 3]).is_err());
         }
     }
 }

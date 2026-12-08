@@ -42,7 +42,10 @@ pub enum Hit {
     FileEntry(PathBuf),
     FileRefresh,
     FileClosePreview,
+    FilePdfPage(isize),
+    FilePdfInstall,
     OpenChanges,
+    RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
     DiffIndex { tid: ThreadId, mode: DiffMode, path: String },
@@ -71,7 +74,7 @@ pub enum Hit {
     DockTab(usize),
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
-    ResizePane { x: u16, width: u16 },
+    ResizePane { x: u16, width: u16, compact: bool },
     Compare,
     CancelCompare,
     /// Act as if this key was pressed.
@@ -1053,7 +1056,8 @@ pub struct App {
     look_at: Instant,
     scene_fade: Option<SceneFade>,
     pub split_percent: u16,
-    resizing: Option<(u16, u16)>,
+    pub workspace_list_width: Option<u16>,
+    resizing: Option<(u16, u16, bool)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
     /// A document picked up from the Docs list (dropped on the composer, it attaches).
@@ -1191,7 +1195,7 @@ impl App {
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
             scene_fade: None,
-            split_percent: 50, resizing: None,
+            split_percent: 50, workspace_list_width: None, resizing: None,
             drag: None,
             doc_drag: None,
             doc_bar: None,
@@ -2412,14 +2416,31 @@ impl App {
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
     }
 
+    pub(crate) fn workspace_preview(&self) -> Option<bool> {
+        match self.view {
+            View::Files => Some(self.explorer.preview_path.is_some()),
+            View::Diff { preview, .. } => Some(preview),
+            _ => None,
+        }
+    }
+
     fn open_files(&mut self) {
         self.launcher = false;
         self.view = View::Files;
+        self.explorer.close_preview();
         self.note_dock(DockTab::Files);
         let root = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).clone();
         if self.explorer.root != root || self.explorer.folders.is_empty() {
             self.explorer.load(root, &self.out);
         }
+    }
+
+    fn open_file_preview(&mut self, path: PathBuf) {
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0; 3],
+        };
+        self.explorer.activate(path, under, &self.out);
     }
 
     fn files_key(&mut self, k: KeyEvent) -> bool {
@@ -2429,13 +2450,21 @@ impl App {
             return false;
         }
         if k.code == KeyCode::Esc {
-            if self.explorer.preview_path.take().is_none() {
+            if self.explorer.preview_path.is_some() {
+                self.explorer.close_preview();
+            } else {
                 self.view = View::Chat;
             }
             return true;
         }
         if !self.input.is_empty() {
             return false;
+        }
+        if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
+        {
+            self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
+            return true;
         }
         if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
             let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
@@ -2453,7 +2482,7 @@ impl App {
                 if let Some((entry, _)) = rows.get(index) {
                     let path = entry.path.clone();
                     if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
-                        self.explorer.activate(path, &self.out);
+                        self.open_file_preview(path);
                     } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
                         self.explorer.selected = Some(rows[index + 1].0.path.clone());
                     }
@@ -6384,9 +6413,25 @@ impl App {
     fn open_changes(&mut self) {
         self.launcher = false;
         if let View::Diff { tid, .. } = self.view {
+            self.diff_close_preview();
             self.refresh_live(tid);
         } else {
             self.show_diff(Some(DiffMode::Unstaged));
+        }
+    }
+
+    pub(crate) fn resolve_diff_jump(&mut self) {
+        let View::Diff { text, sel, scroll, preview, .. } = &mut self.view else { return };
+        if text == "looking at changes…" {
+            return;
+        }
+        let Some(path) = self.diff_jump.take() else { return };
+        if let Some((idx, file)) = diff_targets(text).iter().enumerate().find(|(_, t)| {
+            t.kind == DiffKind::File && (t.path == path || t.rename_from.as_deref() == Some(path.as_str()))
+        }) {
+            *sel = idx;
+            *scroll = file.line;
+            *preview = true;
         }
     }
 
@@ -7557,8 +7602,13 @@ impl App {
                             self.dirty = true;
                             return;
                         }
-                        if let Some((x,width)) = self.resizing {
-                            self.split_percent = ((m.column.saturating_sub(x) as u32 * 100 / width.max(1) as u32) as u16).clamp(30,70);
+                        if let Some((x, width, compact)) = self.resizing {
+                            let left = m.column.saturating_sub(x);
+                            if compact {
+                                self.workspace_list_width = Some(width.saturating_sub(left.saturating_add(1)).clamp(26, (width / 2).max(26)));
+                            } else {
+                                self.split_percent = ((left as u32 * 100 / width.max(1) as u32) as u16).clamp(30, 70);
+                            }
                             self.dirty = true;
                             return;
                         }
@@ -9700,7 +9750,7 @@ impl App {
                     tokio::spawn(async move { let _ = tokio::process::Command::new(opener).arg(url).status().await; });
                 }
             }
-            Hit::ResizePane { x, width } => self.resizing = Some((x,width)),
+            Hit::ResizePane { x, width, compact } => self.resizing = Some((x, width, compact)),
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
                 // Only a running turn can be stopped; never fall through to ctrl-c's
@@ -9841,11 +9891,12 @@ impl App {
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
-            Hit::FileEntry(path) => self.explorer.activate(path, &self.out),
+            Hit::FileEntry(path) => self.open_file_preview(path),
             Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
-            Hit::FileClosePreview => {
-                self.explorer.preview_path = None;
-            }
+            Hit::FileClosePreview => self.explorer.close_preview(),
+            Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
+            Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
+            Hit::FilePdfPage(_) | Hit::FilePdfInstall => {}
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -9915,6 +9966,11 @@ impl App {
                 }
             }
             Hit::OpenChanges => self.open_changes(),
+            Hit::RefreshChanges => {
+                if let View::Diff { tid, .. } = self.view {
+                    self.refresh_live(tid);
+                }
+            }
             Hit::DiffFile(k) => self.diff_file_preview(k),
             Hit::DiffClosePreview => self.diff_close_preview(),
             Hit::DiffIndex { tid, mode, path } => {
@@ -10456,6 +10512,7 @@ impl App {
         }
         // Invalidate every cached render after a palette switch.
         if cmd == "night" || cmd == "day" {
+            self.explorer.preview_layout = None;
             for t in &mut self.threads {
                 t.invalidate();
             }
@@ -11223,6 +11280,7 @@ mod tests {
             look_at: Instant::now(),
             scene_fade: None,
             split_percent: 50,
+            workspace_list_width: None,
             resizing: None,
             drag: None,
             doc_drag: None,
