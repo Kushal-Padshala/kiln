@@ -746,6 +746,7 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     app.side_first = first;
     app.side_max = max_first;
     app.side_order = rows.iter().filter_map(|r| match r { SideRow::Room(i, _) => Some(*i), _ => None }).collect();
+    let active_bg = mix(pal.wall, pal.haze, 0.55);
     let step = app.step();
     for row in rows.iter().skip(first).take(page) {
         let (i, nested) = match *row {
@@ -764,8 +765,13 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             SideRow::Folder(k) => {
                 let f = &app.folders[k];
                 let here = f.collapsed && app.threads.get(root).is_some_and(|t| t.meta.folder == Some(f.id));
-                let st = if here { base.bg(pal.wall) } else { base };
+                let st = if here { Style::new().bg(active_bg).fg(pal.ink) } else { base };
                 buf.set_style(Rect::new(r.x, y, w, 2), st);
+                if here {
+                    let accent = pal.hue(&app.threads[root].meta.kind);
+                    buf.set_string(r.x, y, "▌", st.fg(accent));
+                    buf.set_string(r.x, y + 1, "▌", st.fg(accent));
+                }
                 let arrow = if f.collapsed { "▸" } else { "▾" };
                 buf.set_string(x, y, fit(&format!("{arrow} {}", f.name), inner - 6), st.add_modifier(Modifier::BOLD));
                 let mut busy_n = 0usize;
@@ -817,16 +823,21 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         };
         let t = &app.threads[i];
         let here = i == root;
-        // The room you are in sits on the wall colour; heat lives in its left column.
-        let st = if here { Style::new().bg(pal.wall).fg(pal.ink) } else { base };
+        let st = if here { Style::new().bg(active_bg).fg(pal.ink) } else { base };
         let rr = Rect::new(r.x, y, w, 2);
         buf.set_style(rr, st);
+        if here {
+            let accent = pal.hue(&t.meta.kind);
+            buf.set_string(r.x, y, "▌", st.fg(accent));
+            buf.set_string(r.x, y + 1, "▌", st.fg(accent));
+        }
         // A running side chat or subagent turns the room's mark, even while the room itself is idle.
         let lanes = app.lanes_busy(t.meta.id);
         let (mark, mst) = if !(t.busy || t.starting) && lanes > 0 {
             (SPIN[(step % 8) as usize], st.fg(pal.beacon))
         } else {
-            state_mark(t, step, pal, st)
+            let (mark, mst) = state_mark(t, step, pal, st);
+            (mark, if here && mark == "·" { st.fg(pal.dim) } else { mst })
         };
         let indent = if nested { 2 } else { 0 };
         buf.set_string(x + indent, y, mark, mst);
@@ -6109,6 +6120,21 @@ new file mode 100644
         let collapsed_view = snapshot(&mut app);
         assert!(collapsed_view.contains("▸ kiln"));
         assert!(collapsed_view.contains("● 1"));
+
+        app.folders[0].collapsed = false;
+        app.focus = 1;
+        let area = Rect::new(0, 0, 34, 24);
+        let mut buf = Buffer::empty(area);
+        app.rooms.clear();
+        draw_side(&mut buf, area, &mut app, &pal);
+        let focused_rr = app.rooms.iter().find_map(|&(rr, idx)| (idx == 1).then_some(rr)).unwrap();
+        let other_rr = app.rooms.iter().find_map(|&(rr, idx)| (idx == 0).then_some(rr)).unwrap();
+        let expected_bg = mix(pal.wall, pal.haze, 0.55);
+        assert_eq!(buf[(focused_rr.x, focused_rr.y)].symbol(), "▌");
+        assert_eq!(buf[(focused_rr.x, focused_rr.y + 1)].symbol(), "▌");
+        assert_eq!(buf[(focused_rr.x + 2, focused_rr.y)].bg, expected_bg);
+        assert_ne!(buf[(other_rr.x, other_rr.y)].symbol(), "▌");
+        assert_ne!(buf[(other_rr.x + 2, other_rr.y)].bg, expected_bg);
     }
 
     #[tokio::test]
