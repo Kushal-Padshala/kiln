@@ -4720,30 +4720,14 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool,
         return hits;
     };
     let t = &app.threads[i];
-    // The fire line: the rule above the composer carries the room's heat.
-    // Ash while idle, a flame that breathes with the agent's output while it
-    // works, white-hot when it needs you, a dull ember once it has failed.
-    let step = app.step();
-    // A thin edge (▂) sits flush on the composer block, so the heat reads as the
-    // block's lit top edge rather than a separate rule.
     let edge = |buf: &mut Buffer, dx: u16, c: Color| buf.set_string(r.x + dx, r.y, "▂", Style::new().fg(c).bg(pal.ground));
     match light(t, app) {
-        Light::Lit(e) => {
-            let base = mix(pal.wall, pal.beacon, 0.55 + 0.45 * e);
-            let hot = (step * 2) as u16 % r.width.max(1);
-            for dx in 0..r.width {
-                let d = (dx as i32 - hot as i32).unsigned_abs() as f32;
-                let c = if d < 8.0 { mix(base, pal.signal, (1.0 - d / 8.0) * 0.75) } else { base };
-                edge(buf, dx, c);
-            }
-        }
         Light::Hot(on) => {
             let c = if on { pal.signal } else { mix(pal.wall, pal.signal, 0.6) };
             (0..r.width).for_each(|dx| edge(buf, dx, c));
         }
         Light::Ember => (0..r.width).for_each(|dx| edge(buf, dx, pal.ember)),
-        Light::Glow => (0..r.width).for_each(|dx| edge(buf, dx, mix(pal.wall, pal.glow, 0.7))),
-        Light::Dark => {
+        Light::Lit(_) | Light::Glow | Light::Dark => {
             let c = if live { mix(pal.wall, pal.haze, 0.5) } else { pal.wall };
             (0..r.width).for_each(|dx| edge(buf, dx, c));
         }
@@ -6334,6 +6318,50 @@ new file mode 100644
         }
         let copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
         assert_eq!(copied, "1. Check pal.wall in prose and draw_side here.");
+    }
+
+    #[tokio::test]
+    async fn busy_composer_rule_uses_quiet_edge_instead_of_orange_bar() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Quiet".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+        };
+        let mut t = Thread::new(meta, vec![Block::User("go".into())], true);
+        t.busy = true;
+        app.threads.push(t);
+        let r = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(r);
+        draw_rule(&mut buf, r, &app, Some(0), true, false, &pal);
+        let expected = mix(pal.wall, pal.haze, 0.5);
+        for x in r.left()..r.right() {
+            assert_eq!(buf[(x, 0)].fg, expected);
+        }
     }
 }
 
