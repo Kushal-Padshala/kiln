@@ -5391,8 +5391,12 @@ mod tests {
         app.on_event(mouse(MouseEventKind::Moved));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let cell = &terminal.backend().buffer()[(changes.x, changes.y)];
+        let ground = match pal.ground {
+            Color::Rgb(r, g, b) if !crate::theme::truecolor() => Color::Indexed(crate::theme::to_256(r, g, b)),
+            c => c,
+        };
         assert_eq!(cell.symbol(), "C");
-        assert_eq!(cell.bg, pal.ground);
+        assert_eq!(cell.bg, ground);
         assert!(cell.modifier.contains(Modifier::UNDERLINED));
 
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left)));
