@@ -39,6 +39,13 @@ struct SceneFade {
 pub enum Hit {
     /// A document in the Docs list, by index.
     Doc(usize),
+    FileEntry(PathBuf),
+    FileRefresh,
+    FileClosePreview,
+    OpenChanges,
+    DiffFile(usize),
+    DiffClosePreview,
+    DiffIndex { tid: ThreadId, mode: DiffMode, path: String },
     /// The reader's scroll track: (top, height, max scroll).
     DocBar { y: u16, h: u16, max: usize },
     /// The reader's title: open the file in its own app.
@@ -697,15 +704,6 @@ impl DiffMode {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Turn => "turn",
-            Self::Unstaged => "unstaged",
-            Self::Staged => "staged",
-            Self::All => "all",
-        }
-    }
-
     pub fn cycle(self, has_turn: bool) -> Self {
         match self {
             Self::Turn => Self::Unstaged,
@@ -718,6 +716,7 @@ impl DiffMode {
 
 pub enum View {
     Chat,
+    Files,
     /// Changes in a room, live. `mode`: turn / unstaged / staged / all uncommitted.
     Diff {
         tid: ThreadId,
@@ -726,6 +725,7 @@ pub enum View {
         cache: Option<(u16, Vec<Line<'static>>)>,
         mode: DiffMode,
         sel: usize,
+        preview: bool,
         confirm: bool,
         nav: bool,
     },
@@ -755,6 +755,7 @@ pub enum DockTab {
     Lane(ThreadId),
     Todo,
     Docs,
+    Files,
     Diff,
     Usage,
     Worktrees,
@@ -782,7 +783,8 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
 ];
 
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
-pub const DOCK_ITEMS: [(&str, &str, char); 9] = [
+pub const DOCK_ITEMS: [(&str, &str, char); 10] = [
+    ("▤", "Files", 'f'),
     ("Δ", "Changes", 'c'),
     ("◇", "Side chat", 's'),
     ("⑂", "Fork chat", 'k'),
@@ -977,6 +979,7 @@ pub struct App {
     /// Todos and reminders for every project (small; reloaded after agents touch them).
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
+    pub explorer: crate::explorer::Explorer,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -999,10 +1002,11 @@ pub struct App {
     pub sheet_clock: bool,
     /// The changes rail shows everything uncommitted rather than this turn.
     pub rail_all: bool,
-    /// The rail was drawn this frame (the toolbar then drops its Changes button).
-    pub rail_on: bool,
     /// The diff view should scroll to this file once its text is in.
     pub diff_jump: Option<String>,
+    pub diff_list: Option<(Rect, usize)>,
+    pub diff_list_top: Option<usize>,
+    diff_write: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub connection: Option<usize>,
     pub connection_cursor: usize,
     pub connection_action: usize,
@@ -1011,8 +1015,10 @@ pub struct App {
     pending_connection: Option<String>,
     auth_serial: u64,
     pub welcome_at: Instant,
-    /// Images waiting to go with the next message.
+    /// Files waiting to go with the next message.
     pub attach: Vec<String>,
+    attachment_room: Option<Option<ThreadId>>,
+    clipboard_images: Vec<tempfile::TempDir>,
     /// The side panel's thread (a lane, or another room), shown right of `left`.
     /// Sides stay put; focus only decides which composer is live.
     pub split: Option<ThreadId>,
@@ -1161,9 +1167,11 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: no_rooms, sheet_clock: false, rail_all: false, rail_on: false, diff_jump: None, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, sheet_clock: false, rail_all: false, diff_jump: None, diff_list: None, diff_list_top: None, diff_write: Default::default(), connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -1195,6 +1203,7 @@ impl App {
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -2401,6 +2410,78 @@ impl App {
         let all = matches!(self.view, View::Todo { all: true, .. });
         let p = self.todo_project();
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
+    }
+
+    fn open_files(&mut self) {
+        self.launcher = false;
+        self.view = View::Files;
+        self.note_dock(DockTab::Files);
+        let root = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).clone();
+        if self.explorer.root != root || self.explorer.folders.is_empty() {
+            self.explorer.load(root, &self.out);
+        }
+    }
+
+    fn files_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Files)
+            || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return false;
+        }
+        if k.code == KeyCode::Esc {
+            if self.explorer.preview_path.take().is_none() {
+                self.view = View::Chat;
+            }
+            return true;
+        }
+        if !self.input.is_empty() {
+            return false;
+        }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
+            let scroll = if self.explorer.preview_path.is_some() { &mut self.explorer.preview_top } else { &mut self.explorer.top };
+            let delta = if k.code == KeyCode::PageUp { -(page as isize) } else { page as isize };
+            *scroll = scroll.saturating_add_signed(delta);
+            return true;
+        }
+        let rows = self.explorer.rows();
+        let current = rows.iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path));
+        let last = rows.len().saturating_sub(1);
+        let index = current.unwrap_or(0);
+        match k.code {
+            KeyCode::Enter | KeyCode::Right => {
+                if let Some((entry, _)) = rows.get(index) {
+                    let path = entry.path.clone();
+                    if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
+                        self.explorer.activate(path, &self.out);
+                    } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
+                        self.explorer.selected = Some(rows[index + 1].0.path.clone());
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(path) = self.explorer.selected.clone() {
+                    if !self.explorer.expanded.remove(&path) {
+                        self.explorer.selected = path.parent().filter(|p| *p != self.explorer.root).map(Path::to_path_buf);
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+                let next = match k.code {
+                    KeyCode::Up => index.saturating_sub(1),
+                    KeyCode::Down if current.is_some() => (index + 1).min(last),
+                    KeyCode::End => last,
+                    _ => 0,
+                };
+                self.explorer.selected = rows.get(next).map(|(e, _)| e.path.clone());
+            }
+            _ => return false,
+        }
+        if let Some(index) = self.explorer.rows().iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path)) {
+            let height = self.explorer.tree_area.map_or(1, |r| r.height.max(1)) as usize;
+            self.explorer.top = self.explorer.top.clamp((index + 1).saturating_sub(height), index);
+        }
+        true
     }
 
     /// The Docs panel: the project's documents, then a reader.
@@ -3980,6 +4061,8 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
+            Msg::Attachment(result) => self.finish_attachment(result),
+            Msg::Explorer(update) => self.explorer.update(update),
             Msg::Connection(serial, name, status) => {
                 if serial == self.auth_serial {
                     let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
@@ -4149,13 +4232,25 @@ impl App {
                     t.files = file_stats(&text);
                 }
                 let again = std::mem::take(&mut t.diff_again);
-                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, confirm, .. } = &mut self.view {
+                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, scroll, preview, confirm, .. } = &mut self.view {
                     if *tid == id && *view_mode == mode && *shown != text {
+                        let old = diff_targets(shown);
+                        let path = old.get(*sel).map(|t| &t.path);
+                        let offset = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p))
+                            .map_or(0, |file| scroll.saturating_sub(file.line));
+                        let next = diff_targets(&text);
+                        if let Some((i, file)) = next.iter().enumerate().find(|(_, t)| t.kind == DiffKind::File && path == Some(&t.path)) {
+                            *sel = i;
+                            *scroll = file.line + offset;
+                        } else {
+                            *sel = 0;
+                            *scroll = 0;
+                            *preview = false;
+                            self.diff_list_top = None;
+                        }
                         *shown = text;
                         *cache = None;
                         *confirm = false;
-                        let n = diff_targets(shown).len();
-                        *sel = (*sel).min(n.saturating_sub(1));
                     }
                 }
                 if again {
@@ -4981,7 +5076,7 @@ impl App {
             return false;
         }
         let live_draft = i == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty());
-        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() {
+        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() || self.attachment_room == Some(Some(t.meta.id)) {
             return false;
         }
         !t.blocks.iter().any(|b| !matches!(b, Block::Notice(_)))
@@ -5158,14 +5253,15 @@ impl App {
         };
         // Plain letters are always typing. Shortcuts need alt (the panel's buttons
         // send alt+letter when clicked), so a message never turns into an action.
-        if k.modifiers != KeyModifiers::ALT || !"skcuhrtid".contains(c) {
+        if k.modifiers != KeyModifiers::ALT || !DOCK_ITEMS.iter().any(|item| item.2 == c) {
             return false;
         }
         self.launcher = false;
         match c {
             's' => self.open_lane(false, None, None),
             'k' => self.open_lane(true, None, None),
-            'c' => self.open_diff(),
+            'c' => self.open_changes(),
+            'f' => self.open_files(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
             'r' => self.pair_room(),
@@ -5444,6 +5540,7 @@ impl App {
             DockTab::Todo => matches!(self.view, View::Todo { .. }),
             DockTab::Docs => matches!(self.view, View::Docs { .. }),
             DockTab::Diff => matches!(self.view, View::Diff { .. }),
+            DockTab::Files => matches!(self.view, View::Files),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
         }
@@ -5467,7 +5564,8 @@ impl App {
             }
             DockTab::Todo => self.open_todo(),
             DockTab::Docs => self.open_docs(),
-            DockTab::Diff => self.open_diff(),
+            DockTab::Diff => self.open_changes(),
+            DockTab::Files => self.open_files(),
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
         }
@@ -6283,6 +6381,15 @@ impl App {
         true
     }
 
+    fn open_changes(&mut self) {
+        self.launcher = false;
+        if let View::Diff { tid, .. } = self.view {
+            self.refresh_live(tid);
+        } else {
+            self.show_diff(Some(DiffMode::Unstaged));
+        }
+    }
+
     /// Open or cycle `View::Diff`: this turn → unstaged → staged → all uncommitted → chat.
     fn open_diff(&mut self) {
         let r = self.root_of(self.focus);
@@ -6305,6 +6412,7 @@ impl App {
         let r = self.root_of(self.focus);
         let Some(t) = self.threads.get(r) else { return };
         let id = t.meta.id;
+        self.diff_list_top = None;
         self.view = View::Diff {
             tid: id,
             text: "looking at changes…".into(),
@@ -6312,6 +6420,7 @@ impl App {
             cache: None,
             mode,
             sel: 0,
+            preview: false,
             confirm: false,
             nav: false,
         };
@@ -6321,7 +6430,7 @@ impl App {
 
     fn diff_set_mode(&mut self, next: DiffMode) {
         let tid = match &mut self.view {
-            View::Diff { tid, mode, text, scroll, cache, sel, confirm, .. } => {
+            View::Diff { tid, mode, text, scroll, cache, sel, preview, confirm, .. } => {
                 if *mode == next {
                     return;
                 }
@@ -6330,11 +6439,13 @@ impl App {
                 *scroll = 0;
                 *cache = None;
                 *sel = 0;
+                *preview = false;
                 *confirm = false;
                 *tid
             }
             _ => return,
         };
+        self.diff_list_top = None;
         self.refresh_live(tid);
     }
 
@@ -6383,8 +6494,14 @@ impl App {
         let Some(i) = self.idx(tid) else { return };
         let dir = self.threads[i].meta.cwd.clone();
         let out = self.out.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = out.send(Msg::GitDone(tid, f(&dir)));
+        let queue = self.diff_write.clone();
+        tokio::spawn(async move {
+            let guard = queue.lock_owned().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                f(&dir)
+            }).await.unwrap_or_else(|e| Err(format!("Git job failed: {e}")));
+            let _ = out.send(Msg::GitDone(tid, result));
         });
     }
 
@@ -6392,6 +6509,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.stage_diff_target(tid, target);
+    }
+
+    fn stage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -6435,6 +6556,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.unstage_diff_target(tid, target);
+    }
+
+    fn unstage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -6546,14 +6671,47 @@ impl App {
         self.say(format!("quoted {}", target.path));
     }
 
+    fn diff_file_preview(&mut self, k: usize) {
+        if let View::Diff { text, sel, scroll, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(file) = targets.get(k).filter(|t| t.kind == DiffKind::File) {
+                *preview = !(*preview && targets.get(*sel).is_some_and(|t| t.path == file.path));
+                *sel = k;
+                *scroll = file.line;
+                *confirm = false;
+            }
+        }
+    }
+
+    fn diff_close_preview(&mut self) {
+        if let View::Diff { text, sel, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(k) = (0..=(*sel).min(targets.len().saturating_sub(1))).rev()
+                .find(|&k| targets.get(k).is_some_and(|t| t.kind == DiffKind::File))
+            {
+                *sel = k;
+            }
+            *preview = false;
+            *confirm = false;
+        }
+    }
+
     fn diff_step(&mut self, delta: isize, targets: &[DiffTarget], view_h: usize) {
         if targets.is_empty() {
             self.scroll(if delta < 0 { 3 } else { -3 });
             return;
         }
-        if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
-            if delta < 0 {
-                *sel = sel.saturating_sub(1).min(targets.len() - 1);
+        self.diff_list_top = None;
+        if let View::Diff { sel, scroll, preview, confirm, .. } = &mut self.view {
+            *sel = (*sel).min(targets.len() - 1);
+            if !*preview {
+                let is_file = |k: &usize| targets[*k].kind == DiffKind::File;
+                let next = if delta < 0 { (0..*sel).rev().find(is_file) } else { (*sel + 1..targets.len()).find(is_file) };
+                if let Some(next) = next {
+                    *sel = next;
+                }
+            } else if delta < 0 {
+                *sel = sel.saturating_sub(1);
             } else {
                 *sel = (*sel + 1).min(targets.len() - 1);
             }
@@ -6570,8 +6728,8 @@ impl App {
     }
 
     fn diff_key(&mut self, k: KeyEvent) -> bool {
-        let (targets, confirm, nav) = match &self.view {
-            View::Diff { text, confirm, nav, .. } => (diff_targets(text), *confirm, *nav),
+        let (targets, sel, preview, confirm, nav) = match &self.view {
+            View::Diff { text, sel, preview, confirm, nav, .. } => (diff_targets(text), *sel, *preview, *confirm, *nav),
             _ => return false,
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -6613,6 +6771,14 @@ impl App {
         }
         let view_h = self.body_h.saturating_sub(1) as usize;
         match k.code {
+            KeyCode::Enter | KeyCode::Right if !preview && self.input.is_empty() && !targets.is_empty() => {
+                self.diff_file_preview(sel);
+                return true;
+            }
+            KeyCode::Left if preview && self.input.is_empty() => {
+                self.diff_close_preview();
+                return true;
+            }
             KeyCode::Up if self.input.is_empty() && self.hist.is_none() => {
                 self.diff_step(-1, &targets, view_h);
                 return true;
@@ -6621,12 +6787,13 @@ impl App {
                 self.diff_step(1, &targets, view_h);
                 return true;
             }
-            KeyCode::PageUp => {
-                self.scroll(view_h.max(1) as isize);
-                return true;
-            }
-            KeyCode::PageDown => {
-                self.scroll(-(view_h.max(1) as isize));
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let d = if k.code == KeyCode::PageUp { -(view_h.max(1) as isize) } else { view_h.max(1) as isize };
+                if preview {
+                    self.scroll(-d);
+                } else if let Some((_, top)) = self.diff_list {
+                    self.diff_list_top = Some(top.saturating_add_signed(d));
+                }
                 return true;
             }
             KeyCode::Delete if self.input.is_empty() => {
@@ -6639,6 +6806,10 @@ impl App {
                         *confirm = false;
                     }
                     self.say("discard cancelled");
+                    return true;
+                }
+                if preview {
+                    self.diff_close_preview();
                     return true;
                 }
                 if nav {
@@ -6697,6 +6868,12 @@ impl App {
         };
         let t = &mut self.threads[r];
         if crate::git::root(&t.meta.cwd).is_none() {
+            if let View::Diff { tid, text, cache, .. } = &mut self.view
+                && *tid == t.meta.id
+            {
+                *text = "This workspace is not a Git repository.".into();
+                *cache = None;
+            }
             return;
         }
         if t.diffing {
@@ -7278,14 +7455,8 @@ impl App {
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
             }
-            Event::Paste(s) => {
-                let s = s.replace("\r\n", "\n").replace('\r', "\n");
-                // Dragging files into the terminal pastes their paths: they attach.
-                if !self.drop_files(&s) {
-                    self.input.insert_str(self.cursor, &s);
-                    self.cursor += s.len();
-                }
-            }
+            Event::Paste(s) if s.is_empty() && crate::attachment::NATIVE => self.request_attachment(true),
+            Event::Paste(s) => self.paste_text(&s),
             Event::Mouse(m) => {
                 if self.welcome && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                     let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
@@ -7345,8 +7516,26 @@ impl App {
                             self.scroll_sidebar(-d);
                             return;
                         }
+                        if matches!(self.view, View::Diff { .. })
+                            && let Some((_, top)) = self.diff_list.filter(|(r, _)| hit(r))
+                        {
+                            self.diff_list_top = Some(top.saturating_add_signed(-d));
+                            return;
+                        }
+                        if matches!(self.view, View::Files) {
+                            let files = &mut self.explorer;
+                            if files.tree_area.as_ref().is_some_and(hit) {
+                                files.top = files.top.saturating_add_signed(-d);
+                                return;
+                            }
+                            if files.preview_area.as_ref().is_some_and(hit) {
+                                files.preview_top = files.preview_top.saturating_add_signed(-d);
+                                return;
+                            }
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat) || self.panel().is_some_and(|p| p.0 != i) => {
+                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files)
+                                || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                                 }
@@ -7493,6 +7682,82 @@ impl App {
         }
     }
 
+    fn request_attachment(&mut self, paste: bool) {
+        if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
+            || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
+            || self.focused().is_some_and(|t| t.meta.lane.is_some())
+            || self.threads.is_empty() && !matches!(self.view, View::Chat)
+        {
+            return;
+        }
+        if !crate::attachment::NATIVE {
+            return self.say("Drag an image into the terminal or use /image <path>");
+        }
+        if self.attachment_room.is_some() {
+            return;
+        }
+        self.attachment_room = Some(self.focused().map(|t| t.meta.id));
+        let out = self.out.clone();
+        let number = self.clipboard_images.len() + 1;
+        tokio::spawn(async move {
+            let result = if paste { crate::attachment::paste(number).await } else { crate::attachment::choose().await };
+            let _ = out.send(Msg::Attachment(result));
+        });
+        self.say(if paste { "Reading clipboard…" } else { "Choose images to attach…" });
+    }
+
+    fn finish_attachment(&mut self, result: anyhow::Result<crate::attachment::Input>) {
+        use crate::attachment::Input;
+        let Some(room) = self.attachment_room.take() else { return };
+        self.flash = None;
+        let other = match room {
+            Some(id) => match self.idx(id) {
+                Some(i) if i == self.focus => None,
+                Some(i) => Some(i),
+                None => return,
+            },
+            None if self.threads.is_empty() => None,
+            None => return,
+        };
+        let files = match result {
+            Ok(Input::ClipboardImage(dir, path)) => {
+                self.clipboard_images.push(dir);
+                vec![path]
+            }
+            Ok(Input::Files(files)) => files,
+            Ok(Input::Text(text)) => {
+                if let Some(i) = other {
+                    let t = &mut self.threads[i];
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    t.draft.insert_str(t.draft_cur, &text);
+                    t.draft_cur += text.len();
+                } else {
+                    self.paste_text(&text);
+                }
+                return;
+            }
+            Err(e) => return self.say(format!("{e} · drag an image here or use /image <path>")),
+        };
+        if let Some(i) = other {
+            let t = &mut self.threads[i];
+            for path in files {
+                if !t.draft_attach.contains(&path) {
+                    t.draft_attach.push(path);
+                }
+            }
+        } else {
+            self.attach_files(files);
+        }
+    }
+
+    fn paste_text(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if !self.drop_files(&s) {
+            self.input.insert_str(self.cursor, &s);
+            self.cursor += s.len();
+        }
+    }
+
     /// Files dropped on kiln (the terminal pastes their paths). True when the paste
     /// was all existing paths: files attach, a document also opens in the reader, a
     /// folder goes in as its path. Anything else is ordinary pasted text.
@@ -7542,6 +7807,7 @@ impl App {
     fn scroll(&mut self, d: isize) {
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
@@ -7644,7 +7910,7 @@ impl App {
             if self.todo_key(k) {
                 return;
             }
-            if self.docs_key(k) {
+            if self.files_key(k) || self.docs_key(k) {
                 return;
             }
             if self.diff_key(k) {
@@ -7699,6 +7965,7 @@ impl App {
             KeyCode::Char('k') if ctrl => self.open_menu(MenuKind::Palette),
             KeyCode::Char('p') if ctrl => self.open_menu(MenuKind::Model),
             KeyCode::Char('f') if ctrl => self.open_search(None),
+            KeyCode::Char('v' | 'V') if ctrl || k.modifiers.contains(KeyModifiers::SUPER) => self.request_attachment(true),
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
                 View::Diff { .. } => self.view = View::Chat,
@@ -9242,6 +9509,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.attachment_room == Some(self.focused().map(|t| t.meta.id)) {
+            return self.say("Finish adding the attachment before sending");
+        }
         if !self.input.starts_with('/') && self.focused().is_some_and(|t| self.comparisons.contains_key(&t.meta.id)) {
             return self.say("Comparison running · stop it to send a new message");
         }
@@ -9571,6 +9841,11 @@ impl App {
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
+            Hit::FileEntry(path) => self.explorer.activate(path, &self.out),
+            Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
+            Hit::FileClosePreview => {
+                self.explorer.preview_path = None;
+            }
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -9637,6 +9912,21 @@ impl App {
                 };
                 if let Some(id) = id {
                     self.begin_todo_edit(id);
+                }
+            }
+            Hit::OpenChanges => self.open_changes(),
+            Hit::DiffFile(k) => self.diff_file_preview(k),
+            Hit::DiffClosePreview => self.diff_close_preview(),
+            Hit::DiffIndex { tid, mode, path } => {
+                if let View::Diff { tid: active, mode: view, text, .. } = &self.view
+                    && *active == tid && *view == mode
+                    && let Some(target) = diff_targets(text).into_iter().find(|t| t.kind == DiffKind::File && t.path == path)
+                {
+                    if mode == DiffMode::Staged {
+                        self.unstage_diff_target(tid, target);
+                    } else {
+                        self.stage_diff_target(tid, target);
+                    }
                 }
             }
             Hit::DiffSel(k) => {
@@ -9923,6 +10213,9 @@ impl App {
             ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \
             ctrl-g answer a deferred request · pgup/pgdn dig"
             .into());
+        if crate::attachment::NATIVE {
+            help.push("ctrl-v paste an image or text · /image opens the file picker · drag image files to attach them".into());
+        }
         help.push("⌘N new room · ⌘W archive room · ⌘E archived rooms · ⌘B sidebar · ⌘\\ side panel · \
             ⌘D changes · ⌘K everything · ⌘1–9 jump to a room · ⌘[ ⌘] previous/next · right-click a room for more"
             .into());
@@ -10025,6 +10318,7 @@ impl App {
                 self.send_prompt(i, prompt, Vec::new());
             }
             "diff" => self.open_diff(),
+            "files" => self.open_files(),
             "rail" => {
                 self.rail_all = !self.rail_all;
                 let r = self.root_of(self.focus);
@@ -10068,12 +10362,13 @@ impl App {
                     self.say(format!("saved {name}  ·  {}", p.parent().map(|d| d.display().to_string()).unwrap_or_default()));
                 }
             }
+            "image" if rest.is_empty() && crate::attachment::NATIVE => self.request_attachment(false),
             "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
                     self.say("usage: /image <path.png|jpg|gif|webp>; or drag the file into the terminal");
                 } else {
-                    self.attach.extend(paths);
+                    self.attach_files(paths);
                 }
             }
             "split" => self.pair_room(),
@@ -10266,6 +10561,9 @@ pub fn dropped_paths(s: &str) -> Option<Vec<String>> {
     if s.is_empty() || s.contains('\n') && !s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with(['/', '~', '\'', '"']) || l.trim().starts_with("file://")) {
         return None;
     }
+    if Path::new(s).is_absolute() && Path::new(s).exists() {
+        return Some(vec![s.to_string()]);
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -10303,7 +10601,7 @@ fn percent_decode_path(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i+1..i+3].iter().all(u8::is_ascii_hexdigit) {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -10890,8 +11188,10 @@ mod tests {
             welcome: true,
             sheet_clock: false,
             rail_all: false,
-            rail_on: false,
             diff_jump: None,
+            diff_list: None,
+            diff_list_top: None,
+            diff_write: Default::default(),
             connection: None,
             connection_cursor: 0,
             connection_action: 0,
@@ -10901,6 +11201,8 @@ mod tests {
             auth_serial: 0,
             welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -10933,6 +11235,7 @@ mod tests {
             stars: Vec::new(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -11008,7 +11311,9 @@ mod tests {
         // Any dropped file or folder counts as a drop; prose and relative words don't.
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(dropped_paths(&format!("{} {dir}", fs.replace(' ', "\\ "))), Some(vec![fs.clone(), dir.clone()]));
+        assert_eq!(dropped_paths(&fs), Some(vec![fs.clone()]));
         assert_eq!(dropped_paths(&format!("file://{}", fs.replace(' ', "%20"))), Some(vec![fs.clone()]));
+        assert_eq!(dropped_paths("file:///tmp/%あ.png"), None);
         assert_eq!(dropped_paths(&format!("'{fs}'\n'{dir}'")), Some(vec![fs.clone(), dir.clone()]));
         assert_eq!(dropped_paths("see the notes"), None);
         assert_eq!(dropped_paths(&format!("look at {fs}")), None);
@@ -11016,6 +11321,41 @@ mod tests {
         assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
         assert!(image_paths("hello world").is_empty());
         assert!(image_paths(&format!("{fs} and text")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn clipboard_image_follows_its_draft_and_queues_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Clipboard image 1.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3])).save(&path).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(project.path().to_path_buf());
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "first room", None, None), vec![], true));
+        app.threads.push(Thread::new(test_meta(2, "second room", None, None), vec![], true));
+        app.input = "Look at this".into();
+        app.cursor = app.input.len();
+        app.attachment_room = Some(Some(1));
+        app.submit();
+        assert_eq!(app.input, "Look at this");
+        app.set_focus(1);
+        app.on_msg(Msg::Attachment(Ok(crate::attachment::Input::ClipboardImage(dir, path.clone()))));
+        assert!(app.attach.is_empty());
+        app.set_focus(0);
+        assert_eq!(app.input, "Look at this");
+        assert_eq!(app.attach, [path.clone()]);
+        app.threads[0].busy = true;
+        app.submit();
+        assert_eq!(app.threads[0].queue, [("Look at this".to_string(), vec![path.clone()])]);
+        assert!(Path::new(&path).is_file());
+        app.click(Hit::Unqueue(0), 0, 0);
+        assert_eq!(app.attach, [path.clone()]);
+        app.click(Hit::Unattach(0), 0, 0);
+        assert!(app.attach.is_empty());
+        assert_eq!(app.input, "Look at this");
+        drop(app);
+        assert!(!Path::new(&path).exists());
     }
 
     #[test]
@@ -11511,6 +11851,52 @@ index 000..333
     }
 
     #[tokio::test]
+    async fn changes_row_stages_and_unstages_only_the_clicked_file_without_opening_a_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let git_cmd = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git_cmd(&["init", "-q"]);
+        std::fs::write(cwd.join("a.txt"), "first").unwrap();
+        std::fs::write(cwd.join("b.txt"), "second").unwrap();
+        let (mut app, mut rx) = test_app(cwd.to_path_buf());
+        let mut meta = test_meta(1, "Changes", None, None);
+        meta.cwd = cwd.to_path_buf();
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let view = |mode, text| View::Diff { tid: 1, text, scroll: 0, cache: None, mode, sel: 0, preview: false, confirm: false, nav: false };
+
+        async fn finished(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = rx.recv().await {
+                    if let Msg::GitDone(1, result) = msg {
+                        result.unwrap();
+                        return;
+                    }
+                }
+                panic!("git result channel closed");
+            }).await.expect("git result");
+        }
+
+        app.view = view(DiffMode::Unstaged, git::diff_unstaged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Unstaged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert_eq!(git_cmd(&["diff", "--cached", "--name-only"]), "b.txt\n");
+        assert!(matches!(app.view, View::Diff { preview: false, sel: 0, .. }));
+        assert_eq!(git_cmd(&["ls-files", "--others", "--exclude-standard"]), "a.txt\n");
+
+        app.view = view(DiffMode::Staged, git::diff_staged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Staged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert!(git_cmd(&["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("b.txt")).unwrap(), "second");
+        assert!(matches!(app.view, View::Diff { preview: false, .. }));
+    }
+
+    #[tokio::test]
     async fn diff_key_navigates_confirms_and_quotes_into_composer() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Pal::night(), PathBuf::from("."), tx, None);
@@ -11532,6 +11918,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: false,
         };
@@ -11599,6 +11986,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: true,
         };

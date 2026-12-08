@@ -119,6 +119,8 @@ pub enum Cmd {
 
 /// Everything the main loop can receive besides terminal input.
 pub enum Msg {
+    Explorer(crate::explorer::Update),
+    Attachment(anyhow::Result<crate::attachment::Input>),
     Connection(u64, String, crate::connect::Status),
     Routed(ThreadId, u64, AgentEvent),
     Catalog(String, Vec<ModelInfo>),

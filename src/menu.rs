@@ -27,6 +27,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("open", "", "", "side chat, fork, changes beside the room"),
     ("copy", "", "", "copy the last reply"),
     ("diff", "d", "", "review this room's changes"),
+    ("files", "", "", "browse files in the current workspace"),
     ("cost", "usage", "", "spend by project, agent and model"),
     ("welcome", "start", "", "pick an agent and start fresh"),
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),

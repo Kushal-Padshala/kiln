@@ -5,6 +5,7 @@
 //! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
 
 mod app;
+mod attachment;
 mod connect;
 mod doc;
 mod docpdf;
@@ -17,6 +18,7 @@ mod pic;
 mod pix;
 mod scene;
 mod event;
+mod explorer;
 mod git;
 mod harness;
 mod headless;

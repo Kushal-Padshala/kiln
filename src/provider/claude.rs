@@ -117,17 +117,13 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 seq += 1;
                 match cmd {
                     Cmd::Prompt { text, images } => {
-                        let content = if images.is_empty() {
-                            json!(text)
-                        } else {
-                            let mut parts: Vec<Value> = images.iter().filter_map(|p| super::image_b64(p))
-                                .map(|(mime, data)| json!({"type":"image","source":{
-                                    "type":"base64","media_type":mime,"data":data}}))
-                                .collect();
-                            parts.push(json!({"type":"text","text":text}));
-                            Value::Array(parts)
-                        };
-                        p.send(&json!({"type":"user","message":{"role":"user","content":content}})).await?;
+                        match user_message(&text, &images) {
+                            Ok(message) => p.send(&message).await?,
+                            Err(e) => {
+                                emit.send(AgentEvent::Error(e.to_string()));
+                                emit.send(AgentEvent::TurnDone { usage: None });
+                            }
+                        }
                     }
                     Cmd::Interrupt => {
                         p.send(&json!({"type":"control_request","request_id":format!("kiln-{seq}"),
@@ -174,6 +170,22 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
             }
         }
     }
+}
+
+fn user_message(text: &str, images: &[String]) -> anyhow::Result<Value> {
+    let mut parts = Vec::new();
+    for path in images.iter().filter(|p| crate::app::is_image(p)) {
+        let (mime, data) = super::image_b64(path)
+            .ok_or_else(|| anyhow!("Could not read attached image: {}", path.rsplit('/').next().unwrap_or(path)))?;
+        parts.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+    }
+    let content = if parts.is_empty() {
+        json!(text)
+    } else {
+        parts.push(json!({"type":"text","text":text}));
+        Value::Array(parts)
+    };
+    Ok(json!({"type":"user","message":{"role":"user","content":content}}))
 }
 
 /// Translate one stdout line. Returns a message to write back, if any.
@@ -473,6 +485,25 @@ fn approval_detail(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_message_embeds_clipboard_image_with_the_prompt() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Clipboard image 1.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([4, 5, 6])).save(&path).unwrap();
+        let images = vec![path.to_str().unwrap().to_string(), "/tmp/notes.pdf".into()];
+        let message = user_message("Look at this", &images).unwrap();
+        let parts = message["message"]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "image");
+        assert_eq!(parts[0]["source"]["media_type"], "image/png");
+        let data = base64::engine::general_purpose::STANDARD.decode(parts[0]["source"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data, std::fs::read(path).unwrap());
+        assert_eq!(parts[1], json!({"type":"text","text":"Look at this"}));
+        assert!(user_message("Look at this", &["/no/such/image.png".into()]).is_err());
+        assert_eq!(user_message("Only text", &[]).unwrap()["message"]["content"], "Only text");
+    }
 
     fn run(lines: &[&str]) -> Vec<AgentEvent> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
