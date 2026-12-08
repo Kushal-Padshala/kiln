@@ -2592,6 +2592,7 @@ impl App {
         let root = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
         if root != self.docs.root {
             self.docs.open = None;
+            self.docs.entries = None;
         }
         self.docs.root = root.clone();
         let out = self.out.clone();
@@ -5253,18 +5254,21 @@ impl App {
         if !self.threads.is_empty() {
             self.ensure_loaded(self.focus);
             self.unstash(self.focus);
+            self.sync_side_panel(None);
         }
     }
 
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
             let changed = i != self.focus;
-            let old_root_id = if changed {
-                self.threads
-                    .get(self.focus)
-                    .map(|_| self.threads[self.root_of(self.focus)].meta.id)
+            let (old_root_id, old_cwd) = if changed {
+                self.threads.get(self.focus).map_or((None, None), |t| {
+                    let r = self.root_of(self.focus);
+                    let _ = t;
+                    (Some(self.threads[r].meta.id), Some(self.threads[r].meta.cwd.clone()))
+                })
             } else {
-                None
+                (None, None)
             };
             if changed {
                 self.clear_selection();
@@ -5278,7 +5282,9 @@ impl App {
                 self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) && !self.launcher {
+            } else if self.launcher {
+                self.left = Some(id);
+            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) {
                 // Another room, and the panel was a chat beside the one we left.
                 // A todo, diff or other view stays where it is.
                 self.close_panel();
@@ -5307,11 +5313,109 @@ impl App {
             let root_now = self.root_of(i);
             if !(i == root_now && !matches!(self.view, View::Chat)) {
                 self.view = View::Chat;
+            } else if changed && old_root_id != Some(self.threads[root_now].meta.id) {
+                self.sync_side_panel(old_cwd.as_deref());
             }
             if i != root_now {
                 let lane = self.threads[i].meta.id;
                 self.note_dock(DockTab::Lane(lane));
             }
+        }
+    }
+
+    fn sync_side_panel(&mut self, old_cwd: Option<&Path>) {
+        let r = self.root_of(self.focus);
+        let Some(t) = self.threads.get(r) else { return };
+        let new_id = t.meta.id;
+        let new_cwd = t.meta.cwd.clone();
+        let dir_changed = old_cwd != Some(new_cwd.as_path());
+        let proj_changed = if dir_changed {
+            let new_proj = self.project_for(&new_cwd);
+            old_cwd.map(|d| self.project_for(d)).as_deref() != Some(new_proj.as_str())
+        } else {
+            false
+        };
+        enum Action {
+            None,
+            Files,
+            Diff,
+            Docs,
+            Todo,
+            Worktrees,
+        }
+        let action = match &mut self.view {
+            View::Chat => Action::None,
+            View::Files => {
+                if self.explorer.root != new_cwd {
+                    Action::Files
+                } else {
+                    Action::None
+                }
+            }
+            View::Diff { tid, text, scroll, cache, mode, sel, preview, confirm, nav } => {
+                if *tid != new_id {
+                    let has_turn = self.threads[r].base.is_some() && !self.rail_all;
+                    if *mode == DiffMode::Turn && !has_turn {
+                        *mode = DiffMode::All;
+                    }
+                    *tid = new_id;
+                    *text = "looking at changes…".into();
+                    *scroll = 0;
+                    *cache = None;
+                    *sel = 0;
+                    *preview = false;
+                    *confirm = false;
+                    *nav = false;
+                    Action::Diff
+                } else {
+                    Action::None
+                }
+            }
+            View::Docs { sel, scroll } => {
+                if self.docs.root != new_cwd {
+                    *sel = 0;
+                    *scroll = 0;
+                    Action::Docs
+                } else {
+                    Action::None
+                }
+            }
+            View::Todo { all, sel, scroll } => {
+                if !*all && proj_changed {
+                    *sel = 0;
+                    *scroll = 0;
+                }
+                Action::Todo
+            }
+            View::Worktrees { repo, .. } => {
+                let next_repo = git::root(&new_cwd);
+                if *repo != next_repo {
+                    Action::Worktrees
+                } else {
+                    Action::None
+                }
+            }
+            View::Usage { all, scroll, .. } => {
+                if !*all && proj_changed {
+                    *scroll = 0;
+                }
+                Action::None
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Files => {
+                self.explorer.close_preview();
+                self.explorer.load(new_cwd, &self.out);
+            }
+            Action::Diff => {
+                self.diff_list_top = None;
+                self.diff_jump = None;
+                self.refresh_live(new_id);
+            }
+            Action::Docs => self.open_docs(),
+            Action::Todo => self.reload_todos(),
+            Action::Worktrees => self.open_worktrees(),
         }
     }
 
@@ -13955,6 +14059,73 @@ index 111..222 100644
         let up_right = selection_text(&screen, (9, 2), (13, 0), Some(bounds));
         assert_eq!(down_left, "beta\ngamma delta\neps");
         assert_eq!(up_right, down_left);
+    }
+
+    #[tokio::test]
+    async fn switching_chats_updates_open_right_panels_for_new_room_or_project() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let file_a = dir_a.path().join("a.txt");
+        std::fs::write(&file_a, "alpha").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir_a.path().to_path_buf(), tx, None);
+
+        let mut meta_a = test_meta(1, "Room A", None, None);
+        meta_a.cwd = dir_a.path().to_path_buf();
+        let mut meta_a2 = test_meta(2, "Room A2", None, None);
+        meta_a2.cwd = dir_a.path().to_path_buf();
+        let mut meta_b = test_meta(3, "Room B", None, None);
+        meta_b.cwd = dir_b.path().to_path_buf();
+
+        app.threads.push(Thread::new(meta_a, vec![Block::User("a".into())], true));
+        app.threads.push(Thread::new(meta_a2, vec![Block::User("a2".into())], true));
+        app.threads.push(Thread::new(meta_b, vec![Block::User("b".into())], true));
+        app.focus = 0;
+
+        app.open_files();
+        app.explorer.preview_path = Some(file_a.clone());
+        app.set_focus(1);
+        assert_eq!(app.explorer.root, dir_a.path());
+        assert_eq!(app.explorer.preview_path, Some(file_a));
+
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Files));
+        assert_eq!(app.explorer.root, dir_b.path());
+        assert_eq!(app.explorer.preview_path, None);
+
+        app.set_focus(0);
+        app.open_changes();
+        assert!(matches!(app.view, View::Diff { tid: 1, .. }));
+        app.set_focus(1);
+        assert!(matches!(app.view, View::Diff { tid: 2, .. }));
+
+        app.view = View::Docs { sel: 2, scroll: 4 };
+        app.docs.root = dir_a.path().to_path_buf();
+        app.docs.entries = Some(Vec::new());
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Docs { sel: 0, scroll: 0 }));
+        assert_eq!(app.docs.root, dir_b.path());
+        assert!(app.docs.entries.is_none());
+        assert!(app.docs.open.is_none());
+
+        app.view = View::Todo { all: false, sel: 3, scroll: 2 };
+        app.set_focus(0);
+        assert!(matches!(app.view, View::Todo { all: false, sel: 0, scroll: 0 }));
+
+        app.view = View::Worktrees {
+            repo: Some(dir_a.path().to_path_buf()),
+            items: Some(Vec::new()),
+            sel: 1,
+            scroll: 1,
+            main_dirty: true,
+            confirm_merge: None,
+            confirm_remove: None,
+            busy: false,
+            error: None,
+        };
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Worktrees { repo: None, sel: 0, scroll: 0, .. }));
     }
 }
 
