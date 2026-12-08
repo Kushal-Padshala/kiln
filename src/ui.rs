@@ -377,6 +377,8 @@ fn paint_selection(buf: &mut Buffer, app: &App) {
         let to = if y == end.1 { end.0 } else { right };
         for x in from..=to {
             if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_fg(app.pal.ink);
+                cell.set_bg(app.pal.ground);
                 cell.modifier.insert(Modifier::REVERSED);
             }
         }
@@ -1290,7 +1292,9 @@ fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: cr
     // A fresh room shows the whole sky; it settles to glass as the talk starts.
     let glass = 0.34 + 0.66 * open;
     let fade = 12.0f32;
-    crate::scene::paint(buf, r, pal, look, 0.5, Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top)), |x, y| {
+    let region = Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top));
+    let prose = (open < 0.5).then(|| Rect::new(x0, top, x1.saturating_sub(x0), region.height));
+    crate::scene::paint_prose(buf, r, pal, look, 0.5, region, prose, |x, y| {
         let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
         let v = ((y - top) as f32 / 3.0).min(1.0);
         let t = (d / fade).clamp(0.0, 1.0);
@@ -6250,6 +6254,86 @@ new file mode 100644
         app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), (fx2 + 3, fy2)));
         let file_copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
         assert_eq!(file_copied, "alpha = 1;\nlet beta");
+    }
+
+    #[tokio::test]
+    async fn drag_selection_with_scenery_has_uniform_colors_and_clean_spaces() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Scenery".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+        };
+        let blocks = vec![
+            Block::User("hi".into()),
+            Block::Assistant("1. Check `pal.wall` in prose and `draw_side` here.".into()),
+        ];
+        app.threads.push(Thread::new(meta, blocks, true));
+        app.welcome = false;
+        app.scenery = true;
+        app.side_hidden = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let col_of = |row: &str, needle: &str| -> u16 {
+            let byte = row.find(needle).unwrap();
+            row[..byte].chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum::<usize>() as u16
+        };
+        let row_y = app.screen.iter().position(|r| r.contains("Check")).unwrap() as u16;
+        let x1 = col_of(&app.screen[row_y as usize], "1.");
+        let x2 = col_of(&app.screen[row_y as usize], "here.") + 4;
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x1,
+            row: row_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: x2,
+            row: row_y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        for x in x1..=x2 {
+            let cell = &buf[(x, row_y)];
+            assert!(cell.modifier.contains(Modifier::REVERSED));
+            assert_eq!(cell.fg, pal.ink);
+            assert_eq!(cell.bg, pal.ground);
+            assert_ne!(cell.symbol(), "▀");
+        }
+        let copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
+        assert_eq!(copied, "1. Check pal.wall in prose and draw_side here.");
     }
 }
 

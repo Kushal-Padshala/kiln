@@ -571,6 +571,10 @@ thread_local! {
 /// camera is still, so a resting screen costs nothing; while it moves (scroll,
 /// drift) it re-renders in the smallest steps that show.
 pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, alpha: impl Fn(u16, u16) -> f32) {
+    paint_prose(buf, frame, pal, look, horizon, region, None, alpha);
+}
+
+pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, prose: Option<Rect>, alpha: impl Fn(u16, u16) -> f32) {
     // The clouds drift about a pixel a second while an agent works, and warmth eases
     // over half a second: rendering them at frame rate (up to 120 times a second,
     // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
@@ -672,7 +676,7 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                     low = lerp(low, pix::rgb(0xDCE6FF), f);
                 }
             }
-            if cell.symbol() != " " {
+            if cell.symbol() != " " || prose.is_some_and(|p| p.contains(ratatui::layout::Position::new(x, y))) {
                 cell.set_bg(pix::to_color(lerp(top, low, 0.5)));
                 continue;
             }
@@ -836,5 +840,20 @@ mod tests {
         assert_ne!(d.cell((25, 4)).unwrap().bg, n.cell((25, 4)).unwrap().bg);
         assert_ne!(d.cell((25, 4)).unwrap().bg, r.cell((25, 4)).unwrap().bg);
         assert_ne!(r.cell((25, 4)).unwrap().bg, s.cell((25, 4)).unwrap().bg);
+    }
+
+    #[test]
+    fn paint_prose_keeps_spaces_clean_inside_prose_rect() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 60, 24);
+        let prose = Rect::new(10, 4, 40, 16);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, ratatui::style::Style::new().bg(pal.ground).fg(pal.ink));
+        paint_prose(&mut buf, area, &pal, Look::default(), 0.5, area, Some(prose), |_, _| 0.6);
+        for y in prose.top()..prose.bottom() {
+            for x in prose.left()..prose.right() {
+                assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
+            }
+        }
     }
 }
