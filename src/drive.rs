@@ -273,6 +273,17 @@ In case you're asked: you are running in kiln as {model}. No need to mention thi
         model = model, cwd = cwd.display(), git = if git { "yes" } else { "no" }, os = std::env::consts::OS, date = date, tools = tools);
 
     let mut prompt = base + &project;
+    // Learning is the harness, not a mode. Every kiln-harnessed room keeps
+    // Hermes notes during the turn; Harness² revises the project instructions after one.
+    prompt.push_str(
+        "\n\n# How this room learns\n\
+This is how kiln works, not a command and not a mode.\n\
+- Harness: after a substantive turn, kiln reflects and may revise this project's instructions, tool guidance, guardrails, and subagent policy. A full-access room adopts that; otherwise the person gets a card.\n\
+- Hermes: while you work, keep what should outlive this turn.\n\
+  - `memory_manage`: `upsert` or `remove` a verified fact or pitfall (`scope`: `\"project\"` or `\"user\"`).\n\
+  - `skill_manage`: `list`, `read`, `create`, or `patch` a playbook when the same multi-step workflow will be reused. Read a skill before you follow it.\n\
+Save only what this work proved. Skip one-off noise.",
+    );
     if let Some(h) = ctx {
         let sections: [(&str, Option<&str>, usize); 4] = [
             ("Evolved harness instructions", h.instructions, HARNESS_INSTRUCTIONS_CAP),
@@ -297,11 +308,6 @@ In case you're asked: you are running in kiln as {model}. No need to mention thi
                 Reusable playbooks available in this workspace or user config (call `skill_manage` with `action: \"read\"` to inspect one before following it):\n{skills}"
             ));
         }
-        prompt.push_str(
-            "\n\n# Memory & skill tools\n\
-            - `memory_manage`: `read`, `list`, `upsert`, or `remove` durable entries (`scope: \"project\"` default, or `\"user\"`). Save only verified, reusable facts or pitfalls.\n\
-            - `skill_manage`: `list`, `read`, `create`, `patch`, or `delete` `SKILL.md` playbooks (`scope: \"project\"` default, or `\"user\"`). Read skills on demand and refine playbooks when a reusable workflow emerges."
-        );
     }
     prompt
 }
@@ -509,6 +515,9 @@ mod tests {
             system_with_harness(dir.path(), "codex", false, None),
             system(dir.path(), "codex", false)
         );
+        let bare = system(dir.path(), "claude", true);
+        assert!(bare.contains("# How this room learns"));
+        assert!(bare.contains("`memory_manage`") && bare.contains("`skill_manage`"));
     }
 
     #[test]

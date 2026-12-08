@@ -231,6 +231,8 @@ pub const EVOLVE_TOOLS: [&str; 2] = ["memory_manage", "skill_manage"];
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
 /// (unless the room has full access).
 pub const PY_TOOLS: [&str; 1] = ["python"];
+/// This room's octopus board. Pre-allowed at the agent: kiln asks before a change.
+pub const OCTOPUS_TOOLS: [&str; 1] = ["octopus"];
 /// Shows a document in kiln's Docs panel (forwarded over `KILN_SOCK`).
 pub const DOC_SOCK_TOOLS: [&str; 1] = ["doc_open"];
 
@@ -241,6 +243,7 @@ pub fn allowed() -> impl Iterator<Item = &'static str> {
         .chain(AGENT_TOOLS.iter())
         .chain(EVOLVE_TOOLS.iter())
         .chain(PY_TOOLS.iter())
+        .chain(OCTOPUS_TOOLS.iter())
         .chain(crate::doc::TOOLS.iter())
         .chain(DOC_SOCK_TOOLS.iter())
         .chain(crate::tools::NAMES.iter())
@@ -256,7 +259,8 @@ fn agent_tools() -> Value {
             "task":{"type":"string","description":"Everything the other agent needs: it starts with no context from this conversation. It works in the same folder."},
             "model":{"type":"string","description":"Optional model for it to run on, as the user named it (e.g. 'sonnet 5.5', 'opus', 'gpt-5.5-codex', 'gemini 3 pro'). kiln matches it to that agent's models and starts it on that model; if it doesn't match, the error lists the models to pick from. Always pass it when the user asked for a particular model. Omit for the agent's default."},
             "effort":{"type":"string","description":"Optional reasoning level for that model (e.g. low, medium, high, xhigh), when the user asked for one."},
-            "title":{"type":"string","description":"Short name for the side chat. Pass one whenever you can: the name the user gave, or a few words for the task."}},
+            "title":{"type":"string","description":"Short name for the side chat. Pass one whenever you can: the name the user gave, or a few words for the task."},
+            "worker":{"type":"string","description":"Octopus worker id, such as w1. Required when this room has workers. kiln refuses the handoff without it, and that worker's later tool calls stay inside its policy."}},
           "required":["agent","task"]}},
         {"name":"agent_wait","description":"Wait for a task handed on with agent_start. Returns its status (waiting for approval, declined, working, done, failed) and, when done, the other agent's final reply. If it says still working, call agent_wait again, or end your turn: kiln sends the reply when it's ready. Optional.",
          "inputSchema":{"type":"object","properties":{
@@ -335,10 +339,11 @@ fn tools() -> Value {
         std::env::var_os("KILN_AGENTS").is_some(),
         std::env::var_os("KILN_TOOLS").is_some(),
         std::env::var_os("KILN_PY").is_some(),
+        std::env::var_os("KILN_OCTOPUS").is_some(),
     )
 }
 
-fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool) -> Value {
+fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool, has_oct: bool) -> Value {
     let mut t = base_tools();
     if let (Some(a), Some(b)) = (t.as_array_mut(), crate::doc::schemas().as_array()) {
         a.extend(b.iter().cloned());
@@ -365,6 +370,11 @@ fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool) -> Value {
     if sock && has_py {
         if let Some(a) = t.as_array_mut() {
             a.push(python_tool());
+        }
+    }
+    if sock && has_oct {
+        if let Some(a) = t.as_array_mut() {
+            a.push(crate::octopus::schema());
         }
     }
     t
@@ -405,6 +415,7 @@ fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Resu
     if AGENT_TOOLS.contains(&name)
         || EVOLVE_TOOLS.contains(&name)
         || PY_TOOLS.contains(&name)
+        || OCTOPUS_TOOLS.contains(&name)
         || DOC_SOCK_TOOLS.contains(&name)
         || crate::tools::NAMES.contains(&name)
         || crate::integrations::NAMES.contains(&name)
@@ -604,15 +615,19 @@ mod tests {
         let names = |v: Value| -> Vec<String> {
             v.as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
         };
-        let no_sock = names(tools_for(false, true, true, true));
+        let no_sock = names(tools_for(false, true, true, true, true));
         assert!(!no_sock.contains(&"memory_manage".to_string()));
         assert!(!no_sock.contains(&"skill_manage".to_string()));
 
-        let agents_only = names(tools_for(true, true, false, false));
+        let agents_only = names(tools_for(true, true, false, false, false));
         assert!(agents_only.contains(&"memory_manage".to_string()));
         assert!(agents_only.contains(&"skill_manage".to_string()));
 
-        let tools_only = names(tools_for(true, false, true, false));
+        let tools_only = names(tools_for(true, false, true, false, false));
+        let octopus_on = names(tools_for(true, false, true, false, true));
+        assert!(octopus_on.contains(&"octopus".to_string()));
+        assert!(!tools_only.contains(&"octopus".to_string()));
+        assert!(allowed().collect::<Vec<_>>().contains(&"octopus"));
         assert!(tools_only.contains(&"memory_manage".to_string()));
         assert!(tools_only.contains(&"skill_manage".to_string()));
     }

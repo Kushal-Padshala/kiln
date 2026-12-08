@@ -15,6 +15,56 @@ use ratatui::style::Color;
 use crate::pix::{self, ease, lerp, Rgb};
 use crate::theme::Pal;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Weather {
+    pub cloud_cover: f32,
+    pub rain_intensity: f32,
+    pub snow_intensity: f32,
+    pub fog: f32,
+    pub storm: bool,
+    pub wind_vx: f32,
+    pub wind_kmh: f32,
+    pub temp_c: f32,
+    pub day_frac: f32,
+    pub is_evening: bool,
+    pub sun_x: f32,
+    pub moon_x: f32,
+    pub moon_elev: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WeatherKey {
+    cloud: u8,
+    rain: u8,
+    snow: u8,
+    fog: u8,
+    storm: bool,
+    temp: i8,
+    day: i8,
+    evening: bool,
+    sun_x: u8,
+    moon_x: u8,
+    moon_elev: u8,
+}
+
+impl Weather {
+    fn key(self) -> WeatherKey {
+        WeatherKey {
+            cloud: (self.cloud_cover * 40.0).round() as u8,
+            rain: (self.rain_intensity * 20.0).round() as u8,
+            snow: (self.snow_intensity * 20.0).round() as u8,
+            fog: (self.fog * 20.0).round() as u8,
+            storm: self.storm,
+            temp: self.temp_c.round().clamp(-60.0, 60.0) as i8,
+            day: (self.day_frac * 32.0).round().clamp(-32.0, 32.0) as i8,
+            evening: self.is_evening,
+            sun_x: (self.sun_x * 40.0).round() as u8,
+            moon_x: (self.moon_x * 40.0).round() as u8,
+            moon_elev: (self.moon_elev * 24.0).round() as u8,
+        }
+    }
+}
+
 /// Camera for one paint.
 #[derive(Clone, Copy, Default)]
 pub struct Look {
@@ -30,6 +80,7 @@ pub struct Look {
     pub seed: i32,
     /// Seconds for the stars' twinkle (held still unless something animates).
     pub twinkle: f32,
+    pub weather: Option<Weather>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +150,86 @@ pub fn preview_color(v: u8) -> Color {
     pix::to_color(pix::rgb(PRESETS[v as usize % PRESETS.len()].sky[2]))
 }
 
+pub fn weather_preview_color(w: Weather) -> Color {
+    let (sky, _, _, _) = weather_palette(w);
+    pix::to_color(sky[2])
+}
+
+fn lerp_pal(a: [Rgb; 6], b: [Rgb; 6], t: f32) -> [Rgb; 6] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+        lerp(a[3], b[3], t),
+        lerp(a[4], b[4], t),
+        lerp(a[5], b[5], t),
+    ]
+}
+
+fn hex_pal(h: [u32; 6]) -> [Rgb; 6] {
+    h.map(pix::rgb)
+}
+
+fn weather_palette(w: Weather) -> ([Rgb; 6], f32, (f32, f32), bool) {
+    let night_pal = hex_pal([0x080C1C, 0x131F44, 0x2F3B68, 0x17203E, 0x7E8EC2, 0x9BB0E2]);
+    let dawn_pal = hex_pal([0x1A2856, 0x5272AE, 0xF0B298, 0x4A5484, 0xFFE2BE, 0xF59FB0]);
+    let dusk_pal = hex_pal([0x241F4C, 0x6A4E94, 0xEE8E64, 0x46366E, 0xFFD086, 0xF47F6A]);
+    let day_pal = hex_pal([0x10346A, 0x2460A4, 0x6AAAE0, 0x3A5884, 0xEDF4FF, 0xFFEBC8]);
+    let twilight = if w.is_evening { dusk_pal } else { dawn_pal };
+    let mut sky = if w.day_frac < 0.0 {
+        lerp_pal(night_pal, twilight, ease((w.day_frac + 1.0).clamp(0.0, 1.0)))
+    } else {
+        lerp_pal(twilight, day_pal, ease((w.day_frac / 0.38).clamp(0.0, 1.0)))
+    };
+
+    let day_vis = ((w.day_frac + 0.35) / 0.7).clamp(0.0, 1.0);
+    if w.temp_c <= 2.0 {
+        let cold = ((2.0 - w.temp_c) / 16.0).clamp(0.0, 0.32) * day_vis;
+        sky[2] = lerp(sky[2], pix::rgb(0x9BC2E8), cold);
+        sky[5] = lerp(sky[5], pix::rgb(0xDAF0FF), cold);
+    } else if w.temp_c >= 26.0 {
+        let hot = ((w.temp_c - 26.0) / 14.0).clamp(0.0, 0.28) * day_vis;
+        sky[2] = lerp(sky[2], pix::rgb(0xF0AE74), hot);
+        sky[5] = lerp(sky[5], pix::rgb(0xFFD998), hot);
+    }
+
+    let overcast_k = ((w.cloud_cover - 0.30) / 0.70).clamp(0.0, 1.0);
+    if overcast_k > 0.0 {
+        let oc_day = hex_pal([0x1E293A, 0x394960, 0x728094, 0x2F3B4D, 0xAEBAC9, 0xC8D2DE]);
+        let oc_night = hex_pal([0x0B0F1A, 0x182032, 0x323D52, 0x171E2C, 0x4E5B74, 0x67758E]);
+        sky = lerp_pal(sky, lerp_pal(oc_night, oc_day, day_vis), overcast_k * 0.78);
+    }
+
+    if w.rain_intensity > 0.0 || w.storm {
+        let r_day = hex_pal([0x131B2A, 0x2B3952, 0x647490, 0x212B3E, 0x99A8C2, 0xB4C2DA]);
+        let r_night = hex_pal([0x090D18, 0x151D30, 0x2E3B56, 0x141B2B, 0x4E5C78, 0x667694]);
+        let k = (w.rain_intensity * 0.75 + if w.storm { 0.35 } else { 0.0 }).clamp(0.0, 0.92);
+        sky = lerp_pal(sky, lerp_pal(r_night, r_day, day_vis), k);
+    }
+
+    if w.snow_intensity > 0.0 {
+        let s_day = hex_pal([0x17243A, 0x354B6B, 0x8BA2C0, 0x2C3D57, 0xD8E6F8, 0xEEF6FF]);
+        let s_night = hex_pal([0x0C1324, 0x1A2742, 0x3E5070, 0x192338, 0x7488AA, 0x94A8CA]);
+        sky = lerp_pal(sky, lerp_pal(s_night, s_day, day_vis), (w.snow_intensity * 0.85).clamp(0.0, 0.9));
+    }
+
+    if w.fog > 0.0 {
+        let f_day = hex_pal([0x24303E, 0x4A5A6C, 0x95A4B2, 0x425162, 0xC2CED9, 0xD8E2EA]);
+        let f_night = hex_pal([0x101622, 0x1E2838, 0x3D4B5E, 0x1D2635, 0x58687C, 0x708094]);
+        sky = lerp_pal(sky, lerp_pal(f_night, f_day, day_vis), (w.fog * 0.74).clamp(0.0, 0.85));
+    }
+
+    let cover = (if w.cloud_cover <= 0.04 { 0.06 } else { 0.14 + w.cloud_cover * 0.80 } + w.fog * 0.14).clamp(0.05, 0.94);
+    let sun_pos = if w.day_frac >= -0.15 {
+        (w.sun_x.clamp(0.08, 0.92), (0.98 - 0.70 * w.day_frac.max(0.0)).clamp(0.22, 1.0))
+    } else {
+        (w.moon_x.clamp(0.12, 0.88), (0.90 - 0.56 * w.moon_elev).clamp(0.26, 0.95))
+    };
+    let stars = w.day_frac < -0.15 && !w.storm && w.fog < 0.75;
+    (sky, cover, sun_pos, stars)
+}
+
 /// The sky a room gets: picked from its id so each new chat differs from the
 /// last, with a seed so two rooms on the same sky still differ.
 pub fn for_room(id: u64) -> (u8, i32) {
@@ -159,6 +290,7 @@ pub struct Scene {
     pan: f32,
     drift: f32,
     seed: i32,
+    weather: Option<Weather>,
     layers: [Layer; 2],
     /// Full colour: a fine grain for texture. Otherwise ordered dither so the
     /// 256-colour palette doesn't band.
@@ -170,7 +302,12 @@ impl Scene {
         let (w, h) = (frame.width as f32, frame.height as f32 * 2.0);
         let night = is_night(pal.ground);
         let pr = &PRESETS[look.variant as usize % PRESETS.len()];
-        let mut sky = pr.sky.map(pix::rgb);
+        let (mut sky, cover, sun_norm, mood) = if let Some(wx) = look.weather {
+            let (sky, cover, sun_norm, _) = weather_palette(wx);
+            (sky, cover, sun_norm, Mood::Dusk)
+        } else {
+            (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, 0.98), pr.mood)
+        };
         if !night {
             // By day the same sky, lifted and softened.
             for c in &mut sky {
@@ -185,15 +322,16 @@ impl Scene {
             w,
             h,
             horizon: hz,
-            sun: (w * pr.sun_x, hz * 0.98),
+            sun: (w * sun_norm.0, hz * sun_norm.1),
             sky,
             ground: pix::of(pal.ground),
-            cover: pr.cover,
+            cover,
             warm: look.warm,
-            mood: pr.mood,
+            mood,
             pan: look.pan,
             drift: look.drift,
             seed: s,
+            weather: look.weather,
             layers: [
                 // Far: smaller, higher, slower.
                 Layer { sx: 24.0 * k, sy: 12.0 * k, off: look.pan * 0.05 + look.drift * 0.35, seed: 11 + s, band: (0.0, 0.85), shade: 0.0 },
@@ -240,8 +378,43 @@ impl Scene {
         let (dx, dy) = ((x - self.sun.0) / self.w, (y - self.sun.1) / self.h);
         let d2 = dx * dx * 3.0 + dy * dy * 9.0;
         let glow = (-d2 * 9.0).exp() * (0.55 + 0.45 * self.warm) + (-d2 * 1.6).exp() * 0.25;
-        let glow_k = if matches!(self.mood, Mood::Night | Mood::Aurora) { 0.18 } else { 0.60 };
+        let glow_k = if let Some(wx) = self.weather {
+            let sun_vis = (1.0 - wx.cloud_cover * 0.65) * (1.0 - wx.fog * 0.65);
+            let day_k = ((wx.day_frac + 0.35) / 0.7).clamp(0.0, 1.0);
+            (0.18 + 0.48 * day_k) * sun_vis
+        } else if matches!(self.mood, Mood::Night | Mood::Aurora) {
+            0.18
+        } else {
+            0.60
+        };
         col = lerp(col, lerp(low, rim, 0.4), glow.min(1.0) * glow_k);
+        if let Some(wx) = self.weather {
+            if wx.day_frac > -0.04 && wx.cloud_cover < 0.74 && wx.fog < 0.65 && !wx.storm {
+                let vis = ((wx.day_frac + 0.04) / 0.25).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover / 0.74) * (1.0 - wx.fog / 0.65);
+                let sr = (self.h * 0.068).max(2.6);
+                let dist = ((x - self.sun.0).powi(2) + ((y - self.sun.1) * 0.95).powi(2)).sqrt();
+                let corona = (-((dist / sr) * 0.48).powi(2)).exp() * 0.34 * vis;
+                col = lerp(col, rim, corona);
+                if dist < sr {
+                    let edge = ((sr - dist) / 1.1).clamp(0.0, 1.0);
+                    let disc = lerp(rim, [1.0, 0.97, 0.88], 0.75);
+                    col = lerp(col, disc, ease(edge) * 0.82 * vis);
+                }
+            } else if wx.day_frac < -0.05 && wx.fog < 0.75 {
+                let vis = ((-wx.day_frac - 0.05) / 0.45).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover * 0.72) * (1.0 - wx.fog / 0.75);
+                let mx = self.w * wx.moon_x.clamp(0.12, 0.88);
+                let my = self.horizon * (0.90 - 0.56 * wx.moon_elev).clamp(0.26, 0.95);
+                let mr = (self.h * 0.082).max(3.0);
+                let d_main = ((x - mx).powi(2) + ((y - my) * 0.95).powi(2)).sqrt();
+                let d_cut = ((x - (mx - mr * 0.42)).powi(2) + ((y - (my - mr * 0.22)) * 0.95).powi(2)).sqrt();
+                let halo = (-((d_main / mr) * 0.55).powi(2)).exp() * 0.24 * vis;
+                col = lerp(col, lit, halo);
+                if d_main < mr && d_cut > mr * 0.82 {
+                    let edge = ((mr - d_main) / 1.2).clamp(0.0, 1.0) * ((d_cut - mr * 0.82) / 1.2).clamp(0.0, 1.0);
+                    col = lerp(col, [0.95, 0.96, 1.0], ease(edge) * 0.90 * vis);
+                }
+            }
+        } else {
         match self.mood {
             Mood::Aurora => {
                 let v = y / self.h;
@@ -277,8 +450,9 @@ impl Scene {
             }
             _ => {}
         }
+        }
         for l in &self.layers {
-            if self.mood == Mood::Sea && y > self.horizon * 0.98 {
+            if self.weather.is_none() && self.mood == Mood::Sea && y > self.horizon * 0.98 {
                 continue;
             }
             let d = self.density(l, x, y);
@@ -305,6 +479,14 @@ impl Scene {
             // Soft edges: thin cloud lets the sky through.
             col = lerp(col, c, ease(d));
         }
+        if let Some(wx) = self.weather {
+            if wx.fog > 0.05 {
+                let mist = (-((y - self.horizon * 0.92) / (self.h * 0.24).max(1.0)).powi(2)).exp();
+                let wisp = 0.72 + 0.28 * pix::noise((x + self.drift * 0.6) / (self.w * 0.22).max(1.0), y / (self.h * 0.14).max(1.0), self.seed + 53);
+                col = lerp(col, lit, (mist * wisp * wx.fog * 0.56).clamp(0.0, 0.65));
+            }
+        }
+        if self.weather.is_none() {
         // Landscape foregrounds and coastal ocean below horizon.
         match self.mood {
             Mood::Peaks => {
@@ -360,9 +542,10 @@ impl Scene {
             }
             _ => {}
         }
+        }
         // Sink into the ground toward the bottom, so text sits on dark.
         let v = y / self.h;
-        let sink_start = if matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea) { 0.56 } else { 0.48 };
+        let sink_start = if self.weather.is_none() && matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea) { 0.56 } else { 0.48 };
         lerp(col, self.ground, ease(((v - sink_start) / (1.0 - sink_start)).clamp(0.0, 1.0)).powf(0.85) * 0.94)
     }
 
@@ -374,7 +557,7 @@ impl Scene {
     }
 }
 
-type Key = (Rect, u32, u32, u32, u32, Color, u8, i32);
+type Key = (Rect, u32, u32, u32, u32, Color, u8, i32, Option<WeatherKey>);
 
 /// Seconds of drift between sky renders: the near layer moves ~0.3 px a step.
 const DRIFT_STEP: f32 = 0.25;
@@ -388,6 +571,10 @@ thread_local! {
 /// camera is still, so a resting screen costs nothing; while it moves (scroll,
 /// drift) it re-renders in the smallest steps that show.
 pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, alpha: impl Fn(u16, u16) -> f32) {
+    paint_prose(buf, frame, pal, look, horizon, region, None, alpha);
+}
+
+pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, prose: Option<Rect>, alpha: impl Fn(u16, u16) -> f32) {
     // The clouds drift about a pixel a second while an agent works, and warmth eases
     // over half a second: rendering them at frame rate (up to 120 times a second,
     // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
@@ -398,7 +585,8 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
     // Scrolling glides through fractional lines, but a line moves the near layer
     // only ~0.2 px: whole lines look the same and render once per line, not per frame.
     look.pan = look.pan.round();
-    let key: Key = (frame, horizon.to_bits(), look.pan.to_bits(), look.drift.to_bits(), look.warm.to_bits(), pal.ground, look.variant, look.seed);
+    let wkey = look.weather.map(Weather::key);
+    let key: Key = (frame, horizon.to_bits(), look.pan.to_bits(), look.drift.to_bits(), look.warm.to_bits(), pal.ground, look.variant, look.seed, wkey);
     let data = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(i) = c.iter().position(|(k, _)| *k == key) {
@@ -406,7 +594,11 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
         }
         let scene = Scene::new(frame, pal, look, horizon);
         let rows = frame.height * 2;
-        let stars = PRESETS[look.variant as usize % PRESETS.len()].stars && is_night(pal.ground);
+        let stars = if let Some(wx) = look.weather {
+            weather_palette(wx).3 && is_night(pal.ground)
+        } else {
+            PRESETS[look.variant as usize % PRESETS.len()].stars && is_night(pal.ground)
+        };
         // The same sky a moment earlier (only drift, warmth or pan moved). A pixel
         // keeps its old colour unless it moved by more than a grain step: otherwise
         // the grain flickers across the whole sky on every drift step, and every flip
@@ -414,7 +606,7 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
         let prev = c
             .iter()
             .rev()
-            .find(|(k, _)| k.0 == key.0 && k.1 == key.1 && k.5 == key.5 && k.6 == key.6 && k.7 == key.7)
+            .find(|(k, _)| k.0 == key.0 && k.1 == key.1 && k.5 == key.5 && k.6 == key.6 && k.7 == key.7 && k.8 == key.8)
             .map(|(_, d)| d.clone());
         let step = if scene.tc { 1.5 / 28.0 } else { 0.0 };
         let mut v = Vec::with_capacity(frame.width as usize * rows as usize);
@@ -445,9 +637,15 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
     let ground = pix::of(pal.ground);
     let pr = &PRESETS[look.variant as usize % PRESETS.len()];
     let night_pal = is_night(pal.ground);
-    let stars = pr.stars && night_pal;
+    let weather = look.weather;
+    let stars = if let Some(w) = weather {
+        weather_palette(w).3 && night_pal
+    } else {
+        pr.stars && night_pal
+    };
     let pan_far = look.pan * 0.03 + look.drift * 0.08;
-    let storm_flash = if pr.mood == Mood::Storm && night_pal {
+    let is_storm = weather.map_or(pr.mood == Mood::Storm && night_pal, |w| w.storm);
+    let storm_flash = if is_storm {
         let wave = (look.twinkle * 0.7).sin() * (look.twinkle * 2.9 + 1.3).cos();
         if wave > 0.86 { ((wave - 0.86) / 0.14).powi(2) * 0.55 } else { 0.0 }
     } else {
@@ -478,7 +676,7 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                     low = lerp(low, pix::rgb(0xDCE6FF), f);
                 }
             }
-            if cell.symbol() != " " {
+            if cell.symbol() != " " || prose.is_some_and(|p| p.contains(ratatui::layout::Position::new(x, y))) {
                 cell.set_bg(pix::to_color(lerp(top, low, 0.5)));
                 continue;
             }
@@ -491,7 +689,7 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                 let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a;
                 let bg = lerp(top, low, 0.5);
                 cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(lerp(bg, pix::rgb(0xDDE4FF), b))).set_bg(pix::to_color(bg));
-            } else if pr.mood == Mood::Ember && night_pal && y + 1 >= hz_cell.saturating_sub(4) && y < frame.bottom().saturating_sub(2) {
+            } else if weather.is_none() && pr.mood == Mood::Ember && night_pal && y + 1 >= hz_cell.saturating_sub(4) && y < frame.bottom().saturating_sub(2) {
                 let drift_y = y as i32 + (look.twinkle * 2.2) as i32;
                 let e = pix::hash(x as i32 * 3 + 5, drift_y * 5 + 11);
                 if e > 0.986 {
@@ -505,20 +703,41 @@ pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32,
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if pr.mood == Mood::Storm && night_pal && y < frame.bottom().saturating_sub(2) {
-                let fall = (y as i32 - (look.twinkle * 11.0) as i32).rem_euclid(19);
-                let col_r = (x as i32 + y as i32 / 2).rem_euclid(17);
-                let r = pix::hash(col_r * 7 + x as i32 / 17, fall + 19);
-                if r > 0.982 {
+            } else if (weather.is_some_and(|w| w.rain_intensity > 0.0) || (weather.is_none() && pr.mood == Mood::Storm && night_pal)) && y < frame.bottom().saturating_sub(2) {
+                let (intensity, slant) = weather.map_or((0.65, 0.5), |w| (w.rain_intensity, w.wind_vx * 0.7));
+                let fall = (y as i32 - (look.twinkle * (9.0 + 5.0 * intensity)) as i32).rem_euclid(19);
+                let shift = ((y as f32) * slant).round() as i32;
+                let col_r = (x as i32 - shift).rem_euclid(17);
+                let r = pix::hash(col_r * 7 + (x as i32 - shift) / 17, fall + 19);
+                let thresh = 0.993 - 0.025 * intensity;
+                if r > thresh {
                     let bg = lerp(top, low, 0.5);
-                    let fg = lerp(bg, pix::rgb(0x9FB2D6), 0.35 * a);
-                    cell.set_char(if r > 0.991 { '⡇' } else { '⠇' }).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
+                    let fg = lerp(bg, pix::rgb(0xA4B8DC), (0.28 + 0.22 * intensity) * a);
+                    let ch = if slant > 0.35 { '⢇' } else if slant < -0.35 { '⡎' } else if r > thresh + 0.008 { '⡇' } else { '⠇' };
+                    cell.set_char(ch).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
                 } else if pix::to_color(top) == pix::to_color(low) {
                     cell.set_bg(pix::to_color(top));
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
+            } else if let Some(w) = weather.filter(|w| w.snow_intensity > 0.0) && y < frame.bottom().saturating_sub(2) {
+                let speed = 2.6 + 1.4 * w.snow_intensity;
+                let fall = (y as i32 - (look.twinkle * speed) as i32).rem_euclid(23);
+                let drift = ((look.twinkle * 1.4 + y as f32 * 0.35).sin() * 1.2 + look.twinkle * w.wind_vx * 2.2).round() as i32;
+                let sx = (x as i32 - drift).rem_euclid(19);
+                let r = pix::hash(sx * 11 + (x as i32 - drift) / 19, fall + 43);
+                let thresh = 0.992 - 0.022 * w.snow_intensity;
+                if r > thresh {
+                    let bit = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20][(r * 599.0) as usize % 6];
+                    let bg = lerp(top, low, 0.5);
+                    let fg = lerp(bg, pix::rgb(0xEAF2FF), (0.55 + 0.30 * w.snow_intensity) * a);
+                    cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
+                } else if pix::to_color(top) == pix::to_color(low) {
+                    cell.set_bg(pix::to_color(top));
+                } else {
+                    cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
+                }
+            } else if weather.is_none() && pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
                 let glint = pix::hash(x as i32 * 5 + (look.twinkle * 3.0) as i32, y as i32 * 13);
                 if glint > 0.988 {
                     let sun_col = (frame.x as f32 + frame.width as f32 * pr.sun_x - x as f32).abs();
@@ -597,6 +816,44 @@ mod tests {
             let variant = by_name(preset).unwrap();
             paint(&mut buf, area, &pal, Look { variant, drift: 1.5, twinkle: 2.3, ..Look::default() }, 0.55, area, |_, _| 1.0);
             assert_ne!(buf.cell((20, 4)).unwrap().bg, pal.ground, "preset {preset} upper sky did not paint");
+        }
+    }
+
+    #[test]
+    fn weather_skies_render_day_night_rain_and_snow() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 64, 24);
+        let clear_day = Weather { cloud_cover: 0.0, day_frac: 0.85, sun_x: 0.4, temp_c: 18.0, ..Weather::default() };
+        let clear_night = Weather { cloud_cover: 0.0, day_frac: -0.9, moon_x: 0.7, moon_elev: 0.8, ..Weather::default() };
+        let rainy = Weather { cloud_cover: 0.9, rain_intensity: 0.8, wind_vx: 0.7, day_frac: 0.4, ..Weather::default() };
+        let snowy = Weather { cloud_cover: 0.85, snow_intensity: 0.8, wind_vx: -0.4, temp_c: -3.0, day_frac: 0.3, ..Weather::default() };
+        let render = |weather| {
+            let mut buf = Buffer::empty(area);
+            buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+            paint(&mut buf, area, &pal, Look { weather: Some(weather), drift: 1.2, twinkle: 3.1, ..Look::default() }, 0.55, area, |_, _| 1.0);
+            buf
+        };
+        let d = render(clear_day);
+        let n = render(clear_night);
+        let r = render(rainy);
+        let s = render(snowy);
+        assert_ne!(d.cell((25, 4)).unwrap().bg, n.cell((25, 4)).unwrap().bg);
+        assert_ne!(d.cell((25, 4)).unwrap().bg, r.cell((25, 4)).unwrap().bg);
+        assert_ne!(r.cell((25, 4)).unwrap().bg, s.cell((25, 4)).unwrap().bg);
+    }
+
+    #[test]
+    fn paint_prose_keeps_spaces_clean_inside_prose_rect() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 60, 24);
+        let prose = Rect::new(10, 4, 40, 16);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, ratatui::style::Style::new().bg(pal.ground).fg(pal.ink));
+        paint_prose(&mut buf, area, &pal, Look::default(), 0.5, area, Some(prose), |_, _| 0.6);
+        for y in prose.top()..prose.bottom() {
+            for x in prose.left()..prose.right() {
+                assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
+            }
         }
     }
 }

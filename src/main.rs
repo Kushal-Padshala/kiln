@@ -5,6 +5,7 @@
 //! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
 
 mod app;
+mod attachment;
 mod connect;
 mod doc;
 mod docpdf;
@@ -14,9 +15,13 @@ mod drive;
 mod integrations;
 mod entrance;
 mod pic;
+mod video;
+mod chrome;
+mod octopus;
 mod pix;
 mod scene;
 mod event;
+mod explorer;
 mod git;
 mod harness;
 mod headless;
@@ -33,10 +38,12 @@ mod store;
 mod theme;
 mod todo;
 mod kernel;
+mod kern;
 mod tools;
 mod ui;
 mod update;
 mod usage;
+mod weather;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -289,7 +296,7 @@ async fn run() -> anyhow::Result<()> {
             let reap_in = app.reap();
             let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
             // One timer for the earliest reminder; nothing ticks while none is due.
-            let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing()].into_iter().flatten().min();
+            let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing(), app.next_kernel()].into_iter().flatten().min();
             let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
             tokio::select! {
                 ev = events.next() => match ev {
@@ -325,6 +332,7 @@ async fn run() -> anyhow::Result<()> {
                     app.fire_reminders();
                     app.fire_loops();
                     app.fire_standing();
+                    app.fire_kernel();
                     ring(&mut app.notify);
                 }
                 _ = hup.recv() => app.quit = true,

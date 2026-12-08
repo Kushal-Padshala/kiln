@@ -1233,6 +1233,27 @@ fn safe_read_page(document: &PdfDocument, i: usize) -> Vec<Block> {
     read_page(document, i).unwrap_or_else(|e| vec![Block::Note(format!("Page {} could not be read ({e}).", i + 1))])
 }
 
+/// Render one original PDF page for the Files preview without reflowing its text.
+pub fn preview_page(path: &Path, index: usize) -> Result<(usize, usize, crate::pic::Pic), String> {
+    let engine = crate::pdfium::engine()?;
+    let document = engine.load_pdf_from_file(path, None)
+        .map_err(|e| format!("Can't open PDF ({e}); it may be encrypted or damaged"))?;
+    let pages = document.pages().len().max(0) as usize;
+    if pages == 0 {
+        return Err("This PDF has no pages".into());
+    }
+    let index = index.min(pages - 1);
+    let page = document.pages().get(index as PdfPageIndex).map_err(|e| e.to_string())?;
+    let side = page.width().value.max(page.height().value);
+    let scale = (crate::pic::max_side() as f32 / side.max(1.0)).min(6.0);
+    let config = PdfRenderConfig::new().scale_page_by_factor(scale)
+        .render_form_data(true).set_clear_color(PdfColor::WHITE);
+    let bitmap = page.render_with_config(&config).map_err(|e| format!("Can't render page {} ({e})", index + 1))?;
+    let pic = crate::pic::Pic::from_rgba(bitmap.width() as u32, bitmap.height() as u32, &bitmap.as_rgba_bytes(), [255; 3])
+        .ok_or_else(|| format!("Page {} returned an empty image", index + 1))?;
+    Ok((index, pages, pic.for_terminal()))
+}
+
 /// An open PDF: its typography is learned up front, pages are read on demand.
 pub struct Pdf {
     document: PdfDocument<'static>,

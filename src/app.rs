@@ -39,6 +39,16 @@ struct SceneFade {
 pub enum Hit {
     /// A document in the Docs list, by index.
     Doc(usize),
+    FileEntry(PathBuf),
+    FileRefresh,
+    FileClosePreview,
+    FilePdfPage(isize),
+    FilePdfInstall,
+    OpenChanges,
+    RefreshChanges,
+    DiffFile(usize),
+    DiffClosePreview,
+    DiffIndex { tid: ThreadId, mode: DiffMode, path: String },
     /// The reader's scroll track: (top, height, max scroll).
     DocBar { y: u16, h: u16, max: usize },
     /// The reader's title: open the file in its own app.
@@ -64,7 +74,7 @@ pub enum Hit {
     DockTab(usize),
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
-    ResizePane { x: u16, width: u16 },
+    ResizePane { x: u16, width: u16, compact: bool },
     Compare,
     CancelCompare,
     /// Act as if this key was pressed.
@@ -195,6 +205,8 @@ pub struct ThreadMeta {
     /// Started by another agent's hand-off (shows as a helper after relaunch).
     pub helper: bool,
     pub folder: Option<i64>,
+    /// Opt-in octopus mode: a board of goals, triggers, workers and notes the next turn sees.
+    pub octopus: crate::octopus::State,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +313,11 @@ pub struct Thread {
     /// Orchestrator mode the running process was started with.
     orch_proc: bool,
     py_proc: bool,
+    /// Octopus mode, and the board generation, the running process was started with.
+    oct_proc: bool,
+    oct_gen_proc: u64,
+    /// Bumped when the board changes, so the next message restarts onto the saved board.
+    octopus_gen: u64,
     /// kiln tools the person allowed for the rest of this room's life (y/a/n "a").
     allow_tools: std::collections::HashSet<String>,
     /// Process stopped after sitting idle; the next message wakes it with resume.
@@ -429,6 +446,9 @@ impl Thread {
             full_proc: false,
             orch_proc: false,
             py_proc: false,
+            oct_proc: false,
+            oct_gen_proc: 0,
+            octopus_gen: 0,
             allow_tools: Default::default(),
             asleep: false,
             sent_at: None,
@@ -697,15 +717,6 @@ impl DiffMode {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Turn => "turn",
-            Self::Unstaged => "unstaged",
-            Self::Staged => "staged",
-            Self::All => "all",
-        }
-    }
-
     pub fn cycle(self, has_turn: bool) -> Self {
         match self {
             Self::Turn => Self::Unstaged,
@@ -718,6 +729,7 @@ impl DiffMode {
 
 pub enum View {
     Chat,
+    Files,
     /// Changes in a room, live. `mode`: turn / unstaged / staged / all uncommitted.
     Diff {
         tid: ThreadId,
@@ -726,6 +738,7 @@ pub enum View {
         cache: Option<(u16, Vec<Line<'static>>)>,
         mode: DiffMode,
         sel: usize,
+        preview: bool,
         confirm: bool,
         nav: bool,
     },
@@ -755,6 +768,7 @@ pub enum DockTab {
     Lane(ThreadId),
     Todo,
     Docs,
+    Files,
     Diff,
     Usage,
     Worktrees,
@@ -782,7 +796,8 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
 ];
 
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
-pub const DOCK_ITEMS: [(&str, &str, char); 9] = [
+pub const DOCK_ITEMS: [(&str, &str, char); 10] = [
+    ("▤", "Files", 'f'),
     ("Δ", "Changes", 'c'),
     ("◇", "Side chat", 's'),
     ("⑂", "Fork chat", 'k'),
@@ -877,7 +892,6 @@ struct SearchCache {
 pub struct App {
     pub comparisons: HashMap<ThreadId, Comparison>,
     comparison_serial: u64,
-    pub auto_evolve: bool,
     pub evolve_mode: crate::harness::Mode,
     pub evolve_k: usize,
     evolve_jobs: HashMap<ThreadId, (u64, tokio::task::AbortHandle)>,
@@ -952,7 +966,10 @@ pub struct App {
     /// Drag-to-copy: the two ends of the selection, whether the pointer moved, and the last frame's text.
     pub sel_anchor: Option<(u16, u16)>,
     pub sel_at: Option<(u16, u16)>,
+    pub sel_bounds: Option<Rect>,
+    pub sel_regions: Vec<Rect>,
     pub sel_moved: bool,
+    pub pending_click: Option<(Hit, u16, u16)>,
     pub screen: Vec<String>,
     pub folders: Vec<Folder>,
     /// Archived rooms, read when the Archived list opens.
@@ -977,6 +994,7 @@ pub struct App {
     /// Todos and reminders for every project (small; reloaded after agents touch them).
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
+    pub explorer: crate::explorer::Explorer,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -999,10 +1017,11 @@ pub struct App {
     pub sheet_clock: bool,
     /// The changes rail shows everything uncommitted rather than this turn.
     pub rail_all: bool,
-    /// The rail was drawn this frame (the toolbar then drops its Changes button).
-    pub rail_on: bool,
     /// The diff view should scroll to this file once its text is in.
     pub diff_jump: Option<String>,
+    pub diff_list: Option<(Rect, usize)>,
+    pub diff_list_top: Option<usize>,
+    diff_write: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub connection: Option<usize>,
     pub connection_cursor: usize,
     pub connection_action: usize,
@@ -1011,8 +1030,10 @@ pub struct App {
     pending_connection: Option<String>,
     auth_serial: u64,
     pub welcome_at: Instant,
-    /// Images waiting to go with the next message.
+    /// Files waiting to go with the next message.
     pub attach: Vec<String>,
+    attachment_room: Option<Option<ThreadId>>,
+    clipboard_images: Vec<tempfile::TempDir>,
     /// The side panel's thread (a lane, or another room), shown right of `left`.
     /// Sides stay put; focus only decides which composer is live.
     pub split: Option<ThreadId>,
@@ -1043,11 +1064,20 @@ pub struct App {
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
     pub scene_pin: Option<u8>,
+    pub weather_sync: bool,
+    pub weather: Option<crate::weather::LiveWeather>,
+    pub weather_loc: Option<String>,
+    weather_at: Option<Instant>,
+    weather_in_flight: bool,
+    weather_announce: bool,
     pub look: crate::scene::Look,
     look_at: Instant,
     scene_fade: Option<SceneFade>,
+    /// A video playing over the room. Esc stops it.
+    pub video: Option<crate::video::Play>,
     pub split_percent: u16,
-    resizing: Option<(u16, u16)>,
+    pub workspace_list_width: Option<u16>,
+    resizing: Option<(u16, u16, bool)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
     /// A document picked up from the Docs list (dropped on the composer, it attaches).
@@ -1120,7 +1150,6 @@ impl App {
         };
         let mut app = App {
             comparisons: HashMap::new(), comparison_serial: 0,
-            auto_evolve: false,
             evolve_mode: crate::harness::Mode::Sequential,
             evolve_k: 1,
             evolve_jobs: HashMap::new(),
@@ -1161,9 +1190,11 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: no_rooms, sheet_clock: false, rail_all: false, rail_on: false, diff_jump: None, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, sheet_clock: false, rail_all: false, diff_jump: None, diff_list: None, diff_list_top: None, diff_write: Default::default(), connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -1180,10 +1211,20 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
+            weather_sync: std::env::var("KILN_WEATHER_LOC").ok().is_some_and(|s| !s.trim().is_empty())
+                && std::env::var("KILN_SCENE").map_or(true, |v| {
+                    v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
+                }),
+            weather: None,
+            weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
             scene_fade: None,
-            split_percent: 50, resizing: None,
+            video: None,
+            split_percent: 50, workspace_list_width: None, resizing: None,
             drag: None,
             doc_drag: None,
             doc_bar: None,
@@ -1195,6 +1236,7 @@ impl App {
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -1227,7 +1269,10 @@ impl App {
             todo_caret: None,
             sel_anchor: None,
             sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
             sel_moved: false,
+            pending_click: None,
             screen: Vec::new(),
             folders: folders.unwrap_or_default(),
             archived: Vec::new(),
@@ -1254,6 +1299,7 @@ impl App {
         app.refresh_connections();
         app.refresh_linked();
         app.check_updates_background(false);
+        app.refresh_weather(false);
         app.ensure_loaded(app.focus);
         app.refresh_prompts();
         app.reload_todos();
@@ -1393,10 +1439,20 @@ impl App {
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
         let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
+        let weather_active = self.weather_sync && self.scene_pin.is_none();
+        let wind_step = if weather_active {
+            self.weather.as_ref().map_or(1.0, |w| {
+                let sw = w.to_scene_weather(unix_now());
+                let dir = if sw.wind_vx < -0.05 { -1.0 } else { 1.0 };
+                dir * (0.4 + w.wind_kmh / 18.0).clamp(0.35, 2.6)
+            })
+        } else {
+            1.0
+        };
         if working {
-            self.look.drift += dt;
+            self.look.drift += dt * wind_step;
         } else if live_scene {
-            self.look.drift += dt * 0.35;
+            self.look.drift += dt * 0.35 * wind_step;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1416,6 +1472,20 @@ impl App {
         let (v, seed) = crate::scene::for_room(id);
         self.look.variant = self.scene_pin.unwrap_or(v);
         self.look.seed = seed;
+        self.look.weather = if weather_active {
+            self.weather.as_ref().map(|w| w.to_scene_weather(unix_now()))
+        } else {
+            None
+        };
+        if !cfg!(test)
+            && self.scenery
+            && self.weather_sync
+            && self.scene_pin.is_none()
+            && !self.weather_in_flight
+            && self.weather_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
+        {
+            self.refresh_weather(false);
+        }
         if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
             self.scene_fade = None;
         }
@@ -1449,9 +1519,33 @@ impl App {
         self.scenery = scenery;
         self.scene_pin = pin;
         self.tick_look();
-        if self.motion_ok && (prev_scenery != self.scenery || prev_look.variant != self.look.variant || prev_look.seed != self.look.seed) {
+        if self.motion_ok
+            && (prev_scenery != self.scenery
+                || prev_look.variant != self.look.variant
+                || prev_look.seed != self.look.seed
+                || prev_look.weather != self.look.weather)
+        {
             self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
         }
+    }
+
+    pub fn refresh_weather(&mut self, announce: bool) {
+        self.weather_announce |= announce;
+        if cfg!(test) || !self.scenery || !self.weather_sync || self.weather_in_flight {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.weather_in_flight = true;
+        self.weather_at = Some(Instant::now());
+        let out = self.out.clone();
+        let query = self.weather_loc.clone();
+        let cached = self.weather.as_ref().filter(|_| query.is_none()).map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
+        handle.spawn(async move {
+            let res = crate::weather::fetch(query, cached).await;
+            let _ = out.send(Msg::Weather(res));
+        });
     }
 
     pub fn animating(&self) -> bool {
@@ -1559,6 +1653,7 @@ impl App {
             || (self.motion_ok && self.update_stage.is_some())
             || (self.motion_ok && self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() < SCENE_FADE_S))
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
+            || self.video.as_ref().is_some_and(|v| !v.ended && v.err.is_none())
     }
 
     /// Restarting into your rooms: the fire is rekindled while the room comes up.
@@ -1930,9 +2025,8 @@ impl App {
                 crate::harness::Mode::Parallel => "parallel",
             };
             let status = format!(
-                "evolve: auto={} · mode={mode} · k={} · harness v{rev}\n\
-                usage: /evolve [on|off|now|k=N|parallel|sequential|history|rollback <rev>]",
-                if self.auto_evolve { "on" } else { "off" },
+                "harness v{rev} · learns after each substantive turn · {mode} k={}\n\
+                /evolve history · /evolve rollback <rev>",
                 self.evolve_k,
             );
             if let Some(t) = self.threads.get_mut(self.focus) {
@@ -1943,13 +2037,8 @@ impl App {
             }
             return;
         }
-        if tokens == ["on"] {
-            self.auto_evolve = true;
-            return self.say("auto-evolve on: rooms reflect after errors or multi-tool turns");
-        }
-        if tokens == ["off"] {
-            self.auto_evolve = false;
-            return self.say("auto-evolve off");
+        if tokens == ["on"] || tokens == ["off"] || tokens == ["now"] {
+            return self.say("The harness already learns. After a substantive turn it revises this project's instructions, and the agent keeps memory and skills as it works. /evolve history · /evolve rollback <rev>");
         }
         if tokens == ["history"] {
             let (kind, dir) = match self.focused() {
@@ -2040,7 +2129,7 @@ impl App {
                 } else if let Some(n) = parse_k_flag(tok) {
                     self.evolve_k = n;
                 } else {
-                    return self.say("usage: /evolve [on|off|now|k=N|parallel|sequential|history|rollback <rev>]");
+                    return self.say("usage: /evolve [history|rollback <rev>]");
                 }
             }
             let mode = match self.evolve_mode {
@@ -2214,9 +2303,6 @@ impl App {
     }
 
     fn maybe_auto_evolve(&mut self, i: usize, check_failure: Option<String>) {
-        if !self.auto_evolve {
-            return;
-        }
         let Some(t) = self.threads.get(i) else { return };
         if t.meta.parent.is_some()
             || t.meta.lane.is_some()
@@ -2403,6 +2489,103 @@ impl App {
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
     }
 
+    pub(crate) fn workspace_preview(&self) -> Option<bool> {
+        match self.view {
+            View::Files => Some(self.explorer.preview_path.is_some()),
+            View::Diff { preview, .. } => Some(preview),
+            _ => None,
+        }
+    }
+
+    fn open_files(&mut self) {
+        self.launcher = false;
+        self.view = View::Files;
+        self.explorer.close_preview();
+        self.note_dock(DockTab::Files);
+        let root = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).clone();
+        if self.explorer.root != root || self.explorer.folders.is_empty() {
+            self.explorer.load(root, &self.out);
+        }
+    }
+
+    fn open_file_preview(&mut self, path: PathBuf) {
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0; 3],
+        };
+        self.explorer.activate(path, under, &self.out);
+    }
+
+    fn files_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Files)
+            || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return false;
+        }
+        if k.code == KeyCode::Esc {
+            if self.explorer.preview_path.is_some() {
+                self.explorer.close_preview();
+            } else {
+                self.view = View::Chat;
+            }
+            return true;
+        }
+        if !self.input.is_empty() {
+            return false;
+        }
+        if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
+        {
+            self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
+            return true;
+        }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
+            let scroll = if self.explorer.preview_path.is_some() { &mut self.explorer.preview_top } else { &mut self.explorer.top };
+            let delta = if k.code == KeyCode::PageUp { -(page as isize) } else { page as isize };
+            *scroll = scroll.saturating_add_signed(delta);
+            return true;
+        }
+        let rows = self.explorer.rows();
+        let current = rows.iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path));
+        let last = rows.len().saturating_sub(1);
+        let index = current.unwrap_or(0);
+        match k.code {
+            KeyCode::Enter | KeyCode::Right => {
+                if let Some((entry, _)) = rows.get(index) {
+                    let path = entry.path.clone();
+                    if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
+                        self.open_file_preview(path);
+                    } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
+                        self.explorer.selected = Some(rows[index + 1].0.path.clone());
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(path) = self.explorer.selected.clone() {
+                    if !self.explorer.expanded.remove(&path) {
+                        self.explorer.selected = path.parent().filter(|p| *p != self.explorer.root).map(Path::to_path_buf);
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+                let next = match k.code {
+                    KeyCode::Up => index.saturating_sub(1),
+                    KeyCode::Down if current.is_some() => (index + 1).min(last),
+                    KeyCode::End => last,
+                    _ => 0,
+                };
+                self.explorer.selected = rows.get(next).map(|(e, _)| e.path.clone());
+            }
+            _ => return false,
+        }
+        if let Some(index) = self.explorer.rows().iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path)) {
+            let height = self.explorer.tree_area.map_or(1, |r| r.height.max(1)) as usize;
+            self.explorer.top = self.explorer.top.clamp((index + 1).saturating_sub(height), index);
+        }
+        true
+    }
+
     /// The Docs panel: the project's documents, then a reader.
     pub fn open_docs(&mut self) {
         self.launcher = false;
@@ -2413,6 +2596,7 @@ impl App {
         let root = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
         if root != self.docs.root {
             self.docs.open = None;
+            self.docs.entries = None;
         }
         self.docs.root = root.clone();
         let out = self.out.clone();
@@ -3028,6 +3212,71 @@ impl App {
         }
     }
 
+    /// The soonest kernel trigger across rooms that opted into octopus mode.
+    pub fn next_kernel(&self) -> Option<i64> {
+        let now = crate::todo::now();
+        self.threads
+            .iter()
+            .filter(|t| t.meta.octopus.on && t.meta.parent.is_none() && t.delegated.is_none())
+            .filter_map(|t| crate::kern::next_due(&self.kernel_dir(t.meta.id), now))
+            .min()
+    }
+
+    /// Wake every due trigger. A free room starts a turn; a busy one queues the action.
+    pub fn fire_kernel(&mut self) {
+        let now = crate::todo::now();
+        let rooms: Vec<usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.meta.octopus.on && t.meta.parent.is_none() && t.delegated.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        for i in rooms {
+            let home = self.kernel_dir(self.threads[i].meta.id);
+            let Ok(fired) = crate::kern::take_due(&home, now) else { continue };
+            if fired.is_empty() {
+                continue;
+            }
+            for f in fired {
+                if !f.repeating {
+                    crate::octopus::set_trigger_done(&mut self.threads[i].meta.octopus, &f.id, true);
+                }
+                let notice = format!("trigger {}", f.id);
+                let busy = self.threads[i].busy || self.threads[i].starting || !self.threads[i].approvals.is_empty();
+                if busy {
+                    self.threads[i].queue.push((f.action, Vec::new()));
+                } else {
+                    self.send_kiln(i, notice, f.action);
+                }
+            }
+            self.save(i);
+        }
+    }
+
+    /// On-message triggers are admitted into the next thing the person sends.
+    fn take_message_triggers(&mut self, i: usize) -> Option<String> {
+        if i >= self.threads.len() {
+            return None;
+        }
+        let root = self.root_of(i);
+        if !self.threads[root].meta.octopus.on || self.threads[i].meta.id != self.threads[root].meta.id {
+            return None;
+        }
+        let home = self.kernel_dir(self.threads[root].meta.id);
+        let fired = crate::kern::take_message(&home).ok()?;
+        if fired.is_empty() {
+            return None;
+        }
+        let mut out = String::from("Kernel trigger, admitted on this message:\n");
+        for f in &fired {
+            crate::octopus::set_trigger_done(&mut self.threads[root].meta.octopus, &f.id, true);
+            out.push_str(&format!("- {}: {}\n", f.id, f.action));
+        }
+        self.save(root);
+        Some(out)
+    }
+
     fn run_standing(&mut self, i: usize) {
         let now = crate::todo::now();
         let off = crate::usage::utc_offset();
@@ -3399,6 +3648,113 @@ impl App {
         });
     }
 
+    fn octopus_cmd(&mut self, rest: &str) {
+        if self.threads.is_empty() {
+            return self.say("Start a room first");
+        }
+        let i = self.root_of(self.focus);
+        let rest = rest.trim();
+        if rest == "ceiling" || rest.starts_with("ceiling ") {
+            let list = rest.trim_start_matches("ceiling").trim();
+            return match self.narrow_kernel(i, list) {
+                Ok(s) => self.say(s),
+                Err(e) => self.say(e),
+            };
+        }
+        if let Some(id) = rest.strip_prefix("done").map(str::trim).filter(|s| !s.is_empty()) {
+            return match self.finish_goal(i, id, true) {
+                Ok(s) => self.say(s),
+                Err(e) => self.say(e),
+            };
+        }
+        match rest {
+            "" => self.set_octopus(i, !self.threads[i].meta.octopus.on),
+            "on" => self.set_octopus(i, true),
+            "off" => self.set_octopus(i, false),
+            "show" => {
+                let text = self.octopus_view(i);
+                self.threads[i].push(Block::Notice(text));
+                self.save(i);
+            }
+            _ => self.say("usage: /octopus [on|off|show|done <id>|ceiling <tools>]"),
+        }
+    }
+
+    fn set_octopus(&mut self, i: usize, on: bool) {
+        if on {
+            let home = self.kernel_dir(self.threads[i].meta.id);
+            if let Err(e) = crate::kern::ensure(&home) {
+                return self.say(e);
+            }
+        }
+        let t = &mut self.threads[i];
+        t.meta.octopus.on = on;
+        t.octopus_gen = t.octopus_gen.saturating_add(1);
+        if t.tx.is_some() && !t.busy {
+            t.tx = None;
+            t.starting = false;
+            t.asleep = t.resumable;
+        }
+        self.save(i);
+        self.say(if on {
+            "octopus mode on: kiln's kernel admits every tool call here. Triggers fire on their own. A goal is marked only after its check passes, and a worker's calls stay inside its policy."
+        } else {
+            "octopus mode off: the records stay saved, and tool calls skip the kernel again"
+        });
+    }
+
+    fn kernel_dir(&self, id: u64) -> std::path::PathBuf {
+        let base = self
+            .store
+            .as_ref()
+            .and_then(|s| s.path().parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| self.cwd.clone());
+        base.join("kernel").join(id.to_string())
+    }
+
+    fn octopus_view(&self, i: usize) -> String {
+        let mut text = crate::octopus::render(&self.threads[i].meta.octopus);
+        text.push('\n');
+        text.push_str(&crate::kern::tail(&self.kernel_dir(self.threads[i].meta.id), 8));
+        text
+    }
+
+    /// `reset` is the person's slash only. Any other list must be a subset of the current grant.
+    fn narrow_kernel(&mut self, i: usize, list: &str) -> Result<String, String> {
+        if !self.threads[i].meta.octopus.on {
+            return Err("octopus mode is off in this room".into());
+        }
+        let home = self.kernel_dir(self.threads[i].meta.id);
+        let python = self.threads[i].meta.python;
+        let catalog = crate::kern::catalog(python);
+        let grant = if list == "reset" {
+            crate::kern::reset(&home)?;
+            catalog.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            let names: Vec<String> = list.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+            crate::kern::narrow(&home, &catalog, &names)?
+        };
+        self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+        self.save(i);
+        Ok(format!("grant: {}", grant.join(", ")))
+    }
+
+    fn kernel_admit(&self, i: usize, name: &str, args: &serde_json::Value) -> Result<Option<crate::kern::Admission>, String> {
+        let root = self.root_of(i);
+        if !self.threads[root].meta.octopus.on {
+            return Ok(None);
+        }
+        let home = self.kernel_dir(self.threads[root].meta.id);
+        let caller = self.threads[i].meta.id;
+        let catalog = crate::kern::catalog(self.threads[root].meta.python);
+        let payload = serde_json::to_vec(args).unwrap_or_default();
+        let a = crate::kern::admit(&home, caller, name, &payload, &catalog)?;
+        if !a.admitted {
+            return Err(a.reason);
+        }
+        Ok(Some(a))
+    }
+
     /// The agent asked to run a Python cell: run it (full access) or ask the person first.
     fn python_cell(&mut self, req: &serde_json::Value, reply: crate::kernel::Reply) {
         use serde_json::json;
@@ -3457,6 +3813,7 @@ impl App {
         }
         let integ = crate::integrations::NAMES.contains(&name.as_str());
         let evolve = crate::todo::EVOLVE_TOOLS.contains(&name.as_str());
+        let octopus = name == "octopus";
         let read_only = crate::tools::is_read_only_call(&name, &args, &self.threads[i].meta.cwd)
             || crate::integrations::read_only(&name)
             || evolve_read_only(&name, &args);
@@ -3498,6 +3855,7 @@ impl App {
                 "delete" => "delete a skill playbook",
                 _ => "modify a skill playbook",
             },
+            "octopus" => "update the octopus board",
             "bash" => "run a command",
             "write" => "write a file",
             "edit" => "edit a file",
@@ -3511,6 +3869,8 @@ impl App {
         };
         let detail = if evolve {
             evolve_preview(&name, &args)
+        } else if octopus {
+            crate::octopus::preview(&args)
         } else if integ {
             let f = |k: &str| args[k].as_str().unwrap_or("").to_string();
             [f("title"), f("text"), f("body"), f("description")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n").chars().take(1500).collect()
@@ -3616,12 +3976,30 @@ impl App {
         };
         let cwd = self.threads[i].meta.cwd.clone();
         let standing = self.threads[self.root_of(i)].meta.standing.is_some();
+        let admission = match self.kernel_admit(i, &name, &args) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = reply.send(serde_json::json!({"error": e}));
+                self.dirty = true;
+                return;
+            }
+        };
         if crate::todo::EVOLVE_TOOLS.contains(&name.as_str()) {
             let r = match self.run_evolve_tool(i, &name, &args) {
                 Ok(text) => serde_json::json!({"text": text}),
                 Err(e) => serde_json::json!({"error": e}),
             };
-            let _ = reply.send(r);
+            finish_tool(admission, &name, r, reply);
+            self.dirty = true;
+            return;
+        }
+        if name == "octopus" {
+            let root = self.root_of(i);
+            let r = match self.run_octopus(root, &args) {
+                Ok(text) => serde_json::json!({"text": text}),
+                Err(e) => serde_json::json!({"error": e}),
+            };
+            finish_tool(admission, &name, r, reply);
             self.dirty = true;
             return;
         }
@@ -3640,6 +4018,8 @@ impl App {
             self.resolve_bash_block(room, &key, &detail);
             self.dirty = true;
             let out_tx = self.out.clone();
+            let admission_bg = admission.clone();
+            let name_bg = name.clone();
             tokio::task::spawn_blocking(move || {
                 let res = crate::tools::bash_streaming(
                     &cmd,
@@ -3660,10 +4040,12 @@ impl App {
                     Ok(text) => serde_json::json!({"text": text}),
                     Err(e) => serde_json::json!({"error": e}),
                 };
-                let _ = reply.send(r);
+                finish_tool(admission_bg, &name_bg, r, reply);
             });
             return;
         }
+        let admission_bg = admission.clone();
+        let name_bg = name.clone();
         tokio::task::spawn_blocking(move || {
             let out = if crate::integrations::NAMES.contains(&name.as_str()) {
                 crate::integrations::call(&name, &args, &cwd, standing)
@@ -3674,8 +4056,92 @@ impl App {
                 Ok(text) => serde_json::json!({"text": text}),
                 Err(e) => serde_json::json!({"error": e}),
             };
-            let _ = reply.send(r);
+            finish_tool(admission_bg, &name_bg, r, reply);
         });
+    }
+
+    fn run_octopus(&mut self, i: usize, args: &serde_json::Value) -> Result<String, String> {
+        if !self.threads[i].meta.octopus.on {
+            return Err("octopus mode is off in this room; the person turns it on with /octopus".into());
+        }
+        let action = args["action"].as_str().unwrap_or("show").trim().to_ascii_lowercase();
+        if action == "ceiling" {
+            return self.narrow_kernel(i, args["text"].as_str().unwrap_or(""));
+        }
+        let home = self.kernel_dir(self.threads[i].meta.id);
+        let catalog = crate::kern::catalog(self.threads[i].meta.python);
+        match action.as_str() {
+            "add" => {
+                let kind = args["kind"].as_str().unwrap_or("").trim();
+                let text = args["text"].as_str().unwrap_or("");
+                let detail = args["detail"].as_str().unwrap_or("");
+                let rec = crate::kern::add_record(&home, kind, text, detail, &catalog)?;
+                crate::octopus::push(&mut self.threads[i].meta.octopus, &rec.kind, &rec.id, &rec.text, &rec.detail)?;
+                self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+                self.save(i);
+                Ok(format!("added {}\n{}", rec.id, crate::octopus::render(&self.threads[i].meta.octopus)))
+            }
+            "done" => {
+                let id = args["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return Err("id is required".into());
+                }
+                let msg = self.finish_goal(i, id, false)?;
+                Ok(format!("{msg}\n{}", crate::octopus::render(&self.threads[i].meta.octopus)))
+            }
+            "drop" => {
+                let id = args["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return Err("id is required".into());
+                }
+                let removed = crate::kern::remove(&home, id);
+                let dropped = crate::octopus::drop_id(&mut self.threads[i].meta.octopus, id);
+                if removed.is_err() && !dropped {
+                    return Err(removed.err().unwrap_or_else(|| format!("no record {id}")));
+                }
+                self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+                self.save(i);
+                Ok(format!("dropped {id}\n{}", crate::octopus::render(&self.threads[i].meta.octopus)))
+            }
+            "focus" => {
+                let id = args["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    crate::kern::unfocus(&home)?;
+                } else {
+                    crate::kern::focus(&home, id)?;
+                }
+                self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+                self.save(i);
+                Ok(crate::kern::grant_line(&home))
+            }
+            "" | "show" | "note" => {
+                let mut text = crate::octopus::apply(&mut self.threads[i].meta.octopus, args)?;
+                if matches!(action.as_str(), "" | "show") {
+                    text.push('\n');
+                    text.push_str(&crate::kern::tail(&home, 8));
+                } else {
+                    self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+                    self.save(i);
+                }
+                Ok(text)
+            }
+            other => Err(format!("unknown octopus action {other}; use show, add, done, drop, note, focus, or ceiling")),
+        }
+    }
+
+    /// Close or reopen a goal. The model path runs the check; the person's slash does not.
+    fn finish_goal(&mut self, i: usize, id: &str, operator: bool) -> Result<String, String> {
+        if !self.threads[i].meta.octopus.on {
+            return Err("octopus mode is off in this room".into());
+        }
+        let cwd = self.threads[i].meta.cwd.clone();
+        let home = self.kernel_dir(self.threads[i].meta.id);
+        let msg = crate::kern::close_goal(&home, id, &cwd, operator)?;
+        let open = msg.ends_with(" open");
+        let _ = crate::octopus::set_done(&mut self.threads[i].meta.octopus, id, !open);
+        self.threads[i].octopus_gen = self.threads[i].octopus_gen.saturating_add(1);
+        self.save(i);
+        Ok(msg)
     }
 
     fn run_evolve_tool(&mut self, i: usize, name: &str, args: &serde_json::Value) -> Result<String, String> {
@@ -3842,9 +4308,23 @@ impl App {
     }
 
     fn run_cell(&mut self, room: ThreadId, code: String, reply: crate::kernel::Reply) {
-        let cwd = match self.idx(room) {
-            Some(i) => self.threads[i].meta.cwd.clone(),
+        let (cwd, admission) = match self.idx(room) {
+            Some(i) => match self.kernel_admit(i, "python", &serde_json::json!({"code": &code})) {
+                Ok(a) => (self.threads[i].meta.cwd.clone(), a),
+                Err(e) => return drop(reply.send(serde_json::json!({"error": e}))),
+            },
             None => return drop(reply.send(serde_json::json!({"error": "this room is gone"}))),
+        };
+        let reply = if let Some(a) = admission {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok(v) = rx.await {
+                    finish_tool(Some(a), "python", v, reply);
+                }
+            });
+            tx
+        } else {
+            reply
         };
         if !self.kernels.get(&room).is_some_and(|k| k.alive()) {
             match crate::kernel::Kernel::start(&cwd) {
@@ -3882,6 +4362,23 @@ impl App {
 
     fn say(&mut self, s: impl Into<String>) {
         self.flash = Some((s.into(), Instant::now()));
+    }
+
+    fn open_video(&mut self, raw: &str) {
+        let raw = raw.trim().trim_matches('"');
+        let path = if let Some(rest) = raw.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_default().join(rest)
+        } else {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { self.cwd.join(p) }
+        };
+        match crate::video::Play::open(&path) {
+            Ok(play) => {
+                self.say(format!("playing {} \u{00b7} esc stops", play.title));
+                self.video = Some(play);
+            }
+            Err(e) => self.say(e),
+        }
     }
 
     /// Persist thread `i`: its row, plus only the blocks changed since the last save.
@@ -3980,6 +4477,8 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
+            Msg::Attachment(result) => self.finish_attachment(result),
+            Msg::Explorer(update) => self.explorer.update(update),
             Msg::Connection(serial, name, status) => {
                 if serial == self.auth_serial {
                     let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
@@ -4149,13 +4648,25 @@ impl App {
                     t.files = file_stats(&text);
                 }
                 let again = std::mem::take(&mut t.diff_again);
-                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, confirm, .. } = &mut self.view {
+                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, scroll, preview, confirm, .. } = &mut self.view {
                     if *tid == id && *view_mode == mode && *shown != text {
+                        let old = diff_targets(shown);
+                        let path = old.get(*sel).map(|t| &t.path);
+                        let offset = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p))
+                            .map_or(0, |file| scroll.saturating_sub(file.line));
+                        let next = diff_targets(&text);
+                        if let Some((i, file)) = next.iter().enumerate().find(|(_, t)| t.kind == DiffKind::File && path == Some(&t.path)) {
+                            *sel = i;
+                            *scroll = file.line + offset;
+                        } else {
+                            *sel = 0;
+                            *scroll = 0;
+                            *preview = false;
+                            self.diff_list_top = None;
+                        }
                         *shown = text;
                         *cache = None;
                         *confirm = false;
-                        let n = diff_targets(shown).len();
-                        *sel = (*sel).min(n.saturating_sub(1));
                     }
                 }
                 if again {
@@ -4170,7 +4681,7 @@ impl App {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
-            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::todo::EVOLVE_TOOLS.contains(&o)) => {
+            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::todo::EVOLVE_TOOLS.contains(&o) || o == "octopus") => {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
@@ -4179,7 +4690,18 @@ impl App {
                 self.dirty = true;
             }
             Msg::Delegate(req, reply) => {
-                let _ = reply.send(self.delegate(&req));
+                let name = req["op"].as_str().unwrap_or("").to_string();
+                let room: ThreadId = req["room"].as_str().and_then(|s| s.parse().ok()).or_else(|| req["room"].as_u64()).unwrap_or(0);
+                if let Some(i) = self.idx(room) {
+                    match self.kernel_admit(i, &name, &req) {
+                        Ok(a) => finish_tool(a, &name, self.delegate(&req), reply),
+                        Err(e) => {
+                            let _ = reply.send(serde_json::json!({"error": e}));
+                        }
+                    }
+                } else {
+                    let _ = reply.send(self.delegate(&req));
+                }
                 self.dirty = true;
             }
             Msg::ToolChunk { room, key, detail, chunk } => {
@@ -4261,6 +4783,34 @@ impl App {
                 }
                 self.update_stage = Some(st);
                 self.dirty = true;
+            }
+            Msg::Weather(res) => {
+                self.weather_in_flight = false;
+                let announce = std::mem::take(&mut self.weather_announce);
+                match res {
+                    Ok(w) => {
+                        let summary = w.summary();
+                        let prev = self.look.weather;
+                        self.weather = Some(w);
+                        self.tick_look();
+                        if self.motion_ok && self.scenery && prev != self.look.weather {
+                            self.scene_fade = Some(SceneFade {
+                                at: Instant::now(),
+                                from_scenery: true,
+                                from_look: crate::scene::Look { weather: prev, ..self.look },
+                            });
+                        }
+                        if announce {
+                            self.say(format!("weather: {summary}"));
+                        }
+                        self.dirty = true;
+                    }
+                    Err(e) => {
+                        if announce {
+                            self.say(format!("weather unavailable: {e}"));
+                        }
+                    }
+                }
             }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
@@ -4390,7 +4940,7 @@ impl App {
             AgentEvent::TurnDone { usage } => {
                 crate::perf::mark("done", id);
                 // Full access changed mid-turn: codex restarts (resuming) with the new sandbox next time.
-                if t.resumable && ((matches!(t.meta.kind, Kind::Codex) && t.full_proc != auto_now) || (t.tx.is_some() && (t.orch_proc != t.meta.orchestrate || t.py_proc != t.meta.python))) {
+                if t.resumable && ((matches!(t.meta.kind, Kind::Codex) && t.full_proc != auto_now) || (t.tx.is_some() && (t.orch_proc != t.meta.orchestrate || t.py_proc != t.meta.python || t.oct_proc != t.meta.octopus.on || t.oct_gen_proc != t.octopus_gen))) {
                     t.tx = None;
                     t.asleep = true;
                 }
@@ -4558,6 +5108,7 @@ impl App {
                     standing: None,
                     helper: false,
                     folder: None,
+                    octopus: Default::default(),
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
                 if !prompt.is_empty() {
@@ -4736,6 +5287,13 @@ impl App {
             instructions.push('\n');
             instructions.push_str(crate::drive::PYTHON);
         }
+        let oct = t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        if oct {
+            instructions.push('\n');
+            instructions.push_str(&crate::octopus::prompt(&t.meta.octopus));
+            instructions.push('\n');
+            instructions.push_str(&crate::kern::grant_line(&self.kernel_dir(t.meta.id)));
+        }
         if t.meta.session.is_none() {
             if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
                 instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
@@ -4769,6 +5327,8 @@ impl App {
         self.threads[i].full_proc = spec.full;
         self.threads[i].orch_proc = spec.orchestrate;
         self.threads[i].py_proc = py;
+        self.threads[i].oct_proc = oct;
+        self.threads[i].oct_gen_proc = self.threads[i].octopus_gen;
         // kiln is the harness: its own tools replace the CLI's (python mode has just the kernel).
         let own_tools = !spec.native && !py && !orchestrate;
         if !delegated || py_here || own_tools {
@@ -4779,6 +5339,9 @@ impl App {
                 }
                 if own_tools {
                     spec.link.push(("KILN_TOOLS".into(), "1".into()));
+                }
+                if oct {
+                    spec.link.push(("KILN_OCTOPUS".into(), "1".into()));
                 }
                 if !delegated {
                     spec.link.push(("KILN_AGENTS".into(), "1".into()));
@@ -4824,14 +5387,23 @@ impl App {
         self.send_as(i, text, Vec::new(), Some(notice));
     }
 
-    fn send_as(&mut self, i: usize, text: String, images: Vec<String>, notice: Option<String>) {
+    fn send_as(&mut self, i: usize, mut text: String, images: Vec<String>, notice: Option<String>) {
+        if notice.is_none() {
+            if let Some(extra) = self.take_message_triggers(i) {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&extra);
+            }
+        }
         // Orchestrator mode is fixed at spawn: a process started under the other mode
         // (for example before the room's first message) restarts first.
         let t = &mut self.threads[i];
         let want = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         let py_want = self.python_of(i) && crate::kernel::available();
         let t = &mut self.threads[i];
-        if t.tx.is_some() && !t.busy && (t.orch_proc != want || t.py_proc != py_want) {
+        let oct_want = t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        if t.tx.is_some() && !t.busy && (t.orch_proc != want || t.py_proc != py_want || t.oct_proc != oct_want || t.oct_gen_proc != t.octopus_gen) {
             t.tx = None;
             t.starting = false;
             t.asleep = t.resumable;
@@ -4943,6 +5515,7 @@ impl App {
             standing: None,
             helper: false,
             folder,
+            octopus: Default::default(),
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -4981,7 +5554,7 @@ impl App {
             return false;
         }
         let live_draft = i == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty());
-        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() {
+        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() || self.attachment_room == Some(Some(t.meta.id)) {
             return false;
         }
         !t.blocks.iter().any(|b| !matches!(b, Block::Notice(_)))
@@ -5032,20 +5605,24 @@ impl App {
         if !self.threads.is_empty() {
             self.ensure_loaded(self.focus);
             self.unstash(self.focus);
+            self.sync_side_panel(None);
         }
     }
 
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
             let changed = i != self.focus;
-            let old_root_id = if changed {
-                self.threads
-                    .get(self.focus)
-                    .map(|_| self.threads[self.root_of(self.focus)].meta.id)
+            let (old_root_id, old_cwd) = if changed {
+                self.threads.get(self.focus).map_or((None, None), |t| {
+                    let r = self.root_of(self.focus);
+                    let _ = t;
+                    (Some(self.threads[r].meta.id), Some(self.threads[r].meta.cwd.clone()))
+                })
             } else {
-                None
+                (None, None)
             };
             if changed {
+                self.clear_selection();
                 self.stash();
             }
             let id = self.threads[i].meta.id;
@@ -5056,7 +5633,9 @@ impl App {
                 self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) && !self.launcher {
+            } else if self.launcher {
+                self.left = Some(id);
+            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) {
                 // Another room, and the panel was a chat beside the one we left.
                 // A todo, diff or other view stays where it is.
                 self.close_panel();
@@ -5085,11 +5664,109 @@ impl App {
             let root_now = self.root_of(i);
             if !(i == root_now && !matches!(self.view, View::Chat)) {
                 self.view = View::Chat;
+            } else if changed && old_root_id != Some(self.threads[root_now].meta.id) {
+                self.sync_side_panel(old_cwd.as_deref());
             }
             if i != root_now {
                 let lane = self.threads[i].meta.id;
                 self.note_dock(DockTab::Lane(lane));
             }
+        }
+    }
+
+    fn sync_side_panel(&mut self, old_cwd: Option<&Path>) {
+        let r = self.root_of(self.focus);
+        let Some(t) = self.threads.get(r) else { return };
+        let new_id = t.meta.id;
+        let new_cwd = t.meta.cwd.clone();
+        let dir_changed = old_cwd != Some(new_cwd.as_path());
+        let proj_changed = if dir_changed {
+            let new_proj = self.project_for(&new_cwd);
+            old_cwd.map(|d| self.project_for(d)).as_deref() != Some(new_proj.as_str())
+        } else {
+            false
+        };
+        enum Action {
+            None,
+            Files,
+            Diff,
+            Docs,
+            Todo,
+            Worktrees,
+        }
+        let action = match &mut self.view {
+            View::Chat => Action::None,
+            View::Files => {
+                if self.explorer.root != new_cwd {
+                    Action::Files
+                } else {
+                    Action::None
+                }
+            }
+            View::Diff { tid, text, scroll, cache, mode, sel, preview, confirm, nav } => {
+                if *tid != new_id {
+                    let has_turn = self.threads[r].base.is_some() && !self.rail_all;
+                    if *mode == DiffMode::Turn && !has_turn {
+                        *mode = DiffMode::All;
+                    }
+                    *tid = new_id;
+                    *text = "looking at changes…".into();
+                    *scroll = 0;
+                    *cache = None;
+                    *sel = 0;
+                    *preview = false;
+                    *confirm = false;
+                    *nav = false;
+                    Action::Diff
+                } else {
+                    Action::None
+                }
+            }
+            View::Docs { sel, scroll } => {
+                if self.docs.root != new_cwd {
+                    *sel = 0;
+                    *scroll = 0;
+                    Action::Docs
+                } else {
+                    Action::None
+                }
+            }
+            View::Todo { all, sel, scroll } => {
+                if !*all && proj_changed {
+                    *sel = 0;
+                    *scroll = 0;
+                }
+                Action::Todo
+            }
+            View::Worktrees { repo, .. } => {
+                let next_repo = git::root(&new_cwd);
+                if *repo != next_repo {
+                    Action::Worktrees
+                } else {
+                    Action::None
+                }
+            }
+            View::Usage { all, scroll, .. } => {
+                if !*all && proj_changed {
+                    *scroll = 0;
+                }
+                Action::None
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Files => {
+                self.explorer.close_preview();
+                self.explorer.load(new_cwd, &self.out);
+            }
+            Action::Diff => {
+                self.diff_list_top = None;
+                self.diff_jump = None;
+                self.refresh_live(new_id);
+            }
+            Action::Docs => self.open_docs(),
+            Action::Todo => self.reload_todos(),
+            Action::Worktrees => self.open_worktrees(),
         }
     }
 
@@ -5158,14 +5835,15 @@ impl App {
         };
         // Plain letters are always typing. Shortcuts need alt (the panel's buttons
         // send alt+letter when clicked), so a message never turns into an action.
-        if k.modifiers != KeyModifiers::ALT || !"skcuhrtid".contains(c) {
+        if k.modifiers != KeyModifiers::ALT || !DOCK_ITEMS.iter().any(|item| item.2 == c) {
             return false;
         }
         self.launcher = false;
         match c {
             's' => self.open_lane(false, None, None),
             'k' => self.open_lane(true, None, None),
-            'c' => self.open_diff(),
+            'c' => self.open_changes(),
+            'f' => self.open_files(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
             'r' => self.pair_room(),
@@ -5216,10 +5894,13 @@ impl App {
         self.set_focus(ring[(k + 1) % ring.len()]);
     }
 
-    /// A side chat (`fork`: false), or a fork that starts as a copy of this conversation.
-    /// Take room `i` and its lanes off the list. Archived keeps everything for
-    /// /archived to bring back; otherwise it is deleted for good.
+    /// Take a room off the list, or just the side chat in focus.
+    /// Archived keeps it for /archived; otherwise it is deleted for good.
     pub fn remove_room(&mut self, i: usize, archive: bool) {
+        if self.threads.get(i).is_some_and(|t| t.meta.parent.is_some()) {
+            self.remove_lane(i, archive);
+            return;
+        }
         let root = self.root_of(i);
         let archive = archive && !self.is_unused_room(root);
         let id = self.threads[root].meta.id;
@@ -5269,12 +5950,55 @@ impl App {
         self.say(if archive { format!("archived {title} · /archived brings it back") } else { format!("deleted {title}") });
     }
 
-    /// Bring an archived room back to the list and open it.
+    /// Archive or delete one side chat. The room it hangs off stays open.
+    fn remove_lane(&mut self, i: usize, archive: bool) {
+        let Some(t) = self.threads.get(i) else { return };
+        let id = t.meta.id;
+        let parent = t.meta.parent;
+        let title = t.meta.title.clone();
+        if archive {
+            self.save(i);
+        }
+        self.cancel_comparison(i);
+        let t = self.threads.remove(i);
+        self.kernels.remove(&t.meta.id);
+        self.cancel_bash_for(t.meta.id);
+        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
+            check.abort();
+        }
+        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
+            job.abort();
+        }
+        if let Some(s) = self.store.as_mut() {
+            let _ = if archive { s.set_archived(id, true) } else { s.delete(id) };
+        }
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
+        if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
+            self.room_menu = None;
+        }
+        if self.split == Some(id) || self.left == Some(id) {
+            self.close_panel();
+        }
+        self.focus = parent.and_then(|p| self.idx(p)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.view = View::Chat;
+        if self.threads.is_empty() {
+            self.welcome = true;
+            self.connection = None;
+            self.welcome_at = Instant::now();
+        } else {
+            self.ensure_loaded(self.focus);
+            self.unstash(self.focus);
+        }
+        self.say(if archive { format!("archived {title} \u{00b7} /archived brings it back") } else { format!("deleted {title}") });
+    }
+
+    /// Bring an archived room or side chat back and open it.
     pub fn restore_room(&mut self, id: ThreadId) {
+        let parent = self.store.as_ref().and_then(|s| s.parent_of(id));
         let Some(s) = self.store.as_ref() else { return };
         let _ = s.set_archived(id, false);
         self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
-        self.load_room_into_memory(id);
+        self.load_room_into_memory(parent.unwrap_or(id));
         if let Some(i) = self.idx(id) {
             self.welcome = false;
             self.view = View::Chat;
@@ -5444,6 +6168,7 @@ impl App {
             DockTab::Todo => matches!(self.view, View::Todo { .. }),
             DockTab::Docs => matches!(self.view, View::Docs { .. }),
             DockTab::Diff => matches!(self.view, View::Diff { .. }),
+            DockTab::Files => matches!(self.view, View::Files),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
         }
@@ -5467,7 +6192,8 @@ impl App {
             }
             DockTab::Todo => self.open_todo(),
             DockTab::Docs => self.open_docs(),
-            DockTab::Diff => self.open_diff(),
+            DockTab::Diff => self.open_changes(),
+            DockTab::Files => self.open_files(),
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
         }
@@ -5680,6 +6406,7 @@ impl App {
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -5787,6 +6514,14 @@ impl App {
         let a = req; // tool arguments arrive flat, beside op and room
         match req["op"].as_str().unwrap_or("") {
             "agent_start" => {
+                let root = self.root_of(i);
+                let worker = a["worker"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                if self.threads[root].meta.octopus.on {
+                    let home = self.kernel_dir(self.threads[root].meta.id);
+                    if let Err(e) = crate::kern::check_handoff(&home, worker.as_deref()) {
+                        return json!({"error": e});
+                    }
+                }
                 let name = a["agent"].as_str().unwrap_or("").trim().to_lowercase();
                 let task = a["task"].as_str().unwrap_or("").trim().to_string();
                 if task.is_empty() {
@@ -5823,7 +6558,7 @@ impl App {
                     Some(m) => format!("{} on {m}", kind.name()),
                     None => kind.name().to_string(),
                 };
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false });
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false, worker: worker.clone() });
                 // Choosing orchestrator mode is the person's consent to delegation.
                 if orch || self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {who}: {}", provider::one_line(&task, 80))));
@@ -6085,9 +6820,11 @@ impl App {
             self.wake(room);
             return;
         }
-        let (room, kind, task, model, effort, title) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone());
+        let (room, kind, task, model, effort, title, worker) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone(), d.worker.clone());
         let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
         let root = self.root_of(src);
+        let root_id = self.threads[root].meta.id;
+        let octopus_on = self.threads[root].meta.octopus.on;
         let s = &self.threads[root];
         let asker = self.threads[src].meta.kind.name().to_string();
         let id = self.next_id;
@@ -6119,6 +6856,7 @@ impl App {
                 standing: None,
                 helper: true,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -6133,7 +6871,16 @@ impl App {
             d.state = DState::Running;
             d.thread = Some(id);
         }
-        let prompt = format!("{task}\n\n(Another agent, {asker}, asked you for this. End with a short, complete answer it can use.)");
+        if octopus_on {
+            if let Some(w) = &worker {
+                let _ = crate::kern::bind(&self.kernel_dir(root_id), id, w);
+            }
+        }
+        let ceiling = worker
+            .as_ref()
+            .map(|w| format!("\n\nYou are worker {w}. kiln's kernel refuses any tool outside that worker's policy."))
+            .unwrap_or_default();
+        let prompt = format!("{task}\n\n(Another agent, {asker}, asked you for this. End with a short, complete answer it can use.){ceiling}");
         self.send_prompt(i, prompt, Vec::new());
         self.threads[i].unread = true;
         self.save(i);
@@ -6175,10 +6922,23 @@ impl App {
                 text.push_str(&format!("\n\n… cut here; the whole reply is in {}", path.display()));
             }
         }
-        d.text = text;
-        d.state = if how == "done" { DState::Done } else { DState::Failed };
+        let worker = d.worker.clone();
         let room = d.room;
+        d.text = text.clone();
+        d.state = if how == "done" { DState::Done } else { DState::Failed };
         self.threads[i].meta.done = None;
+        if how == "done" {
+            if let Some(w) = worker {
+                if let Some(ai) = self.idx(room) {
+                    let root = self.root_of(ai);
+                    if self.threads[root].meta.octopus.on {
+                        let home = self.kernel_dir(self.threads[root].meta.id);
+                        let body = format!("worker {w}\n{text}");
+                        let _ = crate::kern::mark_delivery(&home, "worker", body.as_bytes());
+                    }
+                }
+            }
+        }
         self.wake(room);
     }
 
@@ -6283,6 +7043,31 @@ impl App {
         true
     }
 
+    fn open_changes(&mut self) {
+        self.launcher = false;
+        if let View::Diff { tid, .. } = self.view {
+            self.diff_close_preview();
+            self.refresh_live(tid);
+        } else {
+            self.show_diff(Some(DiffMode::Unstaged));
+        }
+    }
+
+    pub(crate) fn resolve_diff_jump(&mut self) {
+        let View::Diff { text, sel, scroll, preview, .. } = &mut self.view else { return };
+        if text == "looking at changes…" {
+            return;
+        }
+        let Some(path) = self.diff_jump.take() else { return };
+        if let Some((idx, file)) = diff_targets(text).iter().enumerate().find(|(_, t)| {
+            t.kind == DiffKind::File && (t.path == path || t.rename_from.as_deref() == Some(path.as_str()))
+        }) {
+            *sel = idx;
+            *scroll = file.line;
+            *preview = true;
+        }
+    }
+
     /// Open or cycle `View::Diff`: this turn → unstaged → staged → all uncommitted → chat.
     fn open_diff(&mut self) {
         let r = self.root_of(self.focus);
@@ -6305,6 +7090,7 @@ impl App {
         let r = self.root_of(self.focus);
         let Some(t) = self.threads.get(r) else { return };
         let id = t.meta.id;
+        self.diff_list_top = None;
         self.view = View::Diff {
             tid: id,
             text: "looking at changes…".into(),
@@ -6312,6 +7098,7 @@ impl App {
             cache: None,
             mode,
             sel: 0,
+            preview: false,
             confirm: false,
             nav: false,
         };
@@ -6321,7 +7108,7 @@ impl App {
 
     fn diff_set_mode(&mut self, next: DiffMode) {
         let tid = match &mut self.view {
-            View::Diff { tid, mode, text, scroll, cache, sel, confirm, .. } => {
+            View::Diff { tid, mode, text, scroll, cache, sel, preview, confirm, .. } => {
                 if *mode == next {
                     return;
                 }
@@ -6330,11 +7117,13 @@ impl App {
                 *scroll = 0;
                 *cache = None;
                 *sel = 0;
+                *preview = false;
                 *confirm = false;
                 *tid
             }
             _ => return,
         };
+        self.diff_list_top = None;
         self.refresh_live(tid);
     }
 
@@ -6383,8 +7172,14 @@ impl App {
         let Some(i) = self.idx(tid) else { return };
         let dir = self.threads[i].meta.cwd.clone();
         let out = self.out.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = out.send(Msg::GitDone(tid, f(&dir)));
+        let queue = self.diff_write.clone();
+        tokio::spawn(async move {
+            let guard = queue.lock_owned().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                f(&dir)
+            }).await.unwrap_or_else(|e| Err(format!("Git job failed: {e}")));
+            let _ = out.send(Msg::GitDone(tid, result));
         });
     }
 
@@ -6392,6 +7187,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.stage_diff_target(tid, target);
+    }
+
+    fn stage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -6435,6 +7234,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.unstage_diff_target(tid, target);
+    }
+
+    fn unstage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -6546,14 +7349,47 @@ impl App {
         self.say(format!("quoted {}", target.path));
     }
 
+    fn diff_file_preview(&mut self, k: usize) {
+        if let View::Diff { text, sel, scroll, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(file) = targets.get(k).filter(|t| t.kind == DiffKind::File) {
+                *preview = !(*preview && targets.get(*sel).is_some_and(|t| t.path == file.path));
+                *sel = k;
+                *scroll = file.line;
+                *confirm = false;
+            }
+        }
+    }
+
+    fn diff_close_preview(&mut self) {
+        if let View::Diff { text, sel, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(k) = (0..=(*sel).min(targets.len().saturating_sub(1))).rev()
+                .find(|&k| targets.get(k).is_some_and(|t| t.kind == DiffKind::File))
+            {
+                *sel = k;
+            }
+            *preview = false;
+            *confirm = false;
+        }
+    }
+
     fn diff_step(&mut self, delta: isize, targets: &[DiffTarget], view_h: usize) {
         if targets.is_empty() {
             self.scroll(if delta < 0 { 3 } else { -3 });
             return;
         }
-        if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
-            if delta < 0 {
-                *sel = sel.saturating_sub(1).min(targets.len() - 1);
+        self.diff_list_top = None;
+        if let View::Diff { sel, scroll, preview, confirm, .. } = &mut self.view {
+            *sel = (*sel).min(targets.len() - 1);
+            if !*preview {
+                let is_file = |k: &usize| targets[*k].kind == DiffKind::File;
+                let next = if delta < 0 { (0..*sel).rev().find(is_file) } else { (*sel + 1..targets.len()).find(is_file) };
+                if let Some(next) = next {
+                    *sel = next;
+                }
+            } else if delta < 0 {
+                *sel = sel.saturating_sub(1);
             } else {
                 *sel = (*sel + 1).min(targets.len() - 1);
             }
@@ -6570,8 +7406,8 @@ impl App {
     }
 
     fn diff_key(&mut self, k: KeyEvent) -> bool {
-        let (targets, confirm, nav) = match &self.view {
-            View::Diff { text, confirm, nav, .. } => (diff_targets(text), *confirm, *nav),
+        let (targets, sel, preview, confirm, nav) = match &self.view {
+            View::Diff { text, sel, preview, confirm, nav, .. } => (diff_targets(text), *sel, *preview, *confirm, *nav),
             _ => return false,
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -6613,6 +7449,14 @@ impl App {
         }
         let view_h = self.body_h.saturating_sub(1) as usize;
         match k.code {
+            KeyCode::Enter | KeyCode::Right if !preview && self.input.is_empty() && !targets.is_empty() => {
+                self.diff_file_preview(sel);
+                return true;
+            }
+            KeyCode::Left if preview && self.input.is_empty() => {
+                self.diff_close_preview();
+                return true;
+            }
             KeyCode::Up if self.input.is_empty() && self.hist.is_none() => {
                 self.diff_step(-1, &targets, view_h);
                 return true;
@@ -6621,12 +7465,13 @@ impl App {
                 self.diff_step(1, &targets, view_h);
                 return true;
             }
-            KeyCode::PageUp => {
-                self.scroll(view_h.max(1) as isize);
-                return true;
-            }
-            KeyCode::PageDown => {
-                self.scroll(-(view_h.max(1) as isize));
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let d = if k.code == KeyCode::PageUp { -(view_h.max(1) as isize) } else { view_h.max(1) as isize };
+                if preview {
+                    self.scroll(-d);
+                } else if let Some((_, top)) = self.diff_list {
+                    self.diff_list_top = Some(top.saturating_add_signed(d));
+                }
                 return true;
             }
             KeyCode::Delete if self.input.is_empty() => {
@@ -6639,6 +7484,10 @@ impl App {
                         *confirm = false;
                     }
                     self.say("discard cancelled");
+                    return true;
+                }
+                if preview {
+                    self.diff_close_preview();
                     return true;
                 }
                 if nav {
@@ -6697,6 +7546,12 @@ impl App {
         };
         let t = &mut self.threads[r];
         if crate::git::root(&t.meta.cwd).is_none() {
+            if let View::Diff { tid, text, cache, .. } = &mut self.view
+                && *tid == t.meta.id
+            {
+                *text = "This workspace is not a Git repository.".into();
+                *cache = None;
+            }
             return;
         }
         if t.diffing {
@@ -6799,6 +7654,7 @@ impl App {
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         };
         let mut t = Thread::new(meta, blocks, true);
         if f.when > 0 {
@@ -7249,7 +8105,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_))).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_))).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -7278,14 +8134,8 @@ impl App {
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
             }
-            Event::Paste(s) => {
-                let s = s.replace("\r\n", "\n").replace('\r', "\n");
-                // Dragging files into the terminal pastes their paths: they attach.
-                if !self.drop_files(&s) {
-                    self.input.insert_str(self.cursor, &s);
-                    self.cursor += s.len();
-                }
-            }
+            Event::Paste(s) if s.is_empty() && crate::attachment::NATIVE => self.request_attachment(true),
+            Event::Paste(s) => self.paste_text(&s),
             Event::Mouse(m) => {
                 if self.welcome && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                     let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
@@ -7340,13 +8190,32 @@ impl App {
                 }
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        self.clear_selection();
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
                         if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
                             self.scroll_sidebar(-d);
                             return;
                         }
+                        if matches!(self.view, View::Diff { .. })
+                            && let Some((_, top)) = self.diff_list.filter(|(r, _)| hit(r))
+                        {
+                            self.diff_list_top = Some(top.saturating_add_signed(-d));
+                            return;
+                        }
+                        if matches!(self.view, View::Files) {
+                            let files = &mut self.explorer;
+                            if files.tree_area.as_ref().is_some_and(hit) {
+                                files.top = files.top.saturating_add_signed(-d);
+                                return;
+                            }
+                            if files.preview_area.as_ref().is_some_and(hit) {
+                                files.preview_top = files.preview_top.saturating_add_signed(-d);
+                                return;
+                            }
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat) || self.panel().is_some_and(|p| p.0 != i) => {
+                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files)
+                                || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                                 }
@@ -7368,15 +8237,23 @@ impl App {
                             self.dirty = true;
                             return;
                         }
-                        if let Some((x,width)) = self.resizing {
-                            self.split_percent = ((m.column.saturating_sub(x) as u32 * 100 / width.max(1) as u32) as u16).clamp(30,70);
+                        if let Some((x, width, compact)) = self.resizing {
+                            let left = m.column.saturating_sub(x);
+                            if compact {
+                                self.workspace_list_width = Some(width.saturating_sub(left.saturating_add(1)).clamp(26, (width / 2).max(26)));
+                            } else {
+                                self.split_percent = ((left as u32 * 100 / width.max(1) as u32) as u16).clamp(30, 70);
+                            }
                             self.dirty = true;
                             return;
                         }
                         let Some((room, y, h, max)) = self.drag else {
-                            if self.sel_anchor.is_some() {
+                            if let Some(anchor) = self.sel_anchor {
                                 self.sel_at = Some((m.column, m.row));
-                                self.sel_moved |= self.sel_at != self.sel_anchor;
+                                self.sel_moved |= selection_range(anchor, (m.column, m.row), self.sel_bounds).is_some();
+                                if self.sel_moved {
+                                    self.pending_click = None;
+                                }
                                 self.dirty = true;
                             }
                             return;
@@ -7403,9 +8280,17 @@ impl App {
                             }
                             self.dirty = true;
                         }
+                        let pending = self.pending_click.take();
                         if self.sel_moved {
                             self.copy_selection();
                             self.sel_moved = false;
+                            self.dirty = true;
+                        } else {
+                            self.clear_selection();
+                            if let Some((h, col, row)) = pending {
+                                self.click(h, col, row);
+                                self.dirty = true;
+                            }
                         }
                         return;
                     }
@@ -7434,6 +8319,7 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
+                        let had_sel = self.sel_anchor.is_some();
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                         if matches!(target, Some(Hit::Composer { .. })) {
                             self.dock_keys = false;
@@ -7442,15 +8328,17 @@ impl App {
                         if matches!(target, Some(Hit::TodoBox)) {
                             self.todo_box = true;
                         }
-                        let selecting = !matches!(target, Some(Hit::Bar { .. } | Hit::DocBar { .. } | Hit::ResizePane { .. }));
+                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_)));
+                        let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
                         if selecting {
+                            let pos = ratatui::layout::Position::new(m.column, m.row);
                             self.sel_anchor = Some((m.column, m.row));
                             self.sel_at = Some((m.column, m.row));
+                            self.sel_bounds = self.sel_regions.iter().rev().find(|r| r.contains(pos)).copied();
                             self.sel_moved = false;
+                            self.pending_click = if defer_click { target.clone().map(|h| (h, m.column, m.row)) } else { None };
                         } else {
-                            self.sel_anchor = None;
-                            self.sel_at = None;
-                            self.sel_moved = false;
+                            self.clear_selection();
                         }
                         // A click inside a pane focuses it first, so the action lands there.
                         let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
@@ -7471,15 +8359,16 @@ impl App {
                             return;
                         }
                         match target {
-                            Some(h) => self.click(h, m.column, m.row),
-                            None if pane.is_none() => return,
+                            Some(h) if !defer_click => self.click(h, m.column, m.row),
+                            Some(_) => {}
+                            None if pane.is_none() && !had_sel => return,
                             None => {}
                         }
                     }
                     _ => return,
                 }
             }
-            Event::Resize(..) => {}
+            Event::Resize(..) => self.clear_selection(),
             _ => return,
         }
         self.dirty = true;
@@ -7490,6 +8379,82 @@ impl App {
         let f = (row.saturating_sub(y) as f32 / h.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
         if let Some(o) = self.docs.open.as_mut() {
             o.scroll = (f * max as f32).round() as usize;
+        }
+    }
+
+    fn request_attachment(&mut self, paste: bool) {
+        if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
+            || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
+            || self.focused().is_some_and(|t| t.meta.lane.is_some())
+            || self.threads.is_empty() && !matches!(self.view, View::Chat)
+        {
+            return;
+        }
+        if !crate::attachment::NATIVE {
+            return self.say("Drag an image into the terminal or use /image <path>");
+        }
+        if self.attachment_room.is_some() {
+            return;
+        }
+        self.attachment_room = Some(self.focused().map(|t| t.meta.id));
+        let out = self.out.clone();
+        let number = self.clipboard_images.len() + 1;
+        tokio::spawn(async move {
+            let result = if paste { crate::attachment::paste(number).await } else { crate::attachment::choose().await };
+            let _ = out.send(Msg::Attachment(result));
+        });
+        self.say(if paste { "Reading clipboard…" } else { "Choose images to attach…" });
+    }
+
+    fn finish_attachment(&mut self, result: anyhow::Result<crate::attachment::Input>) {
+        use crate::attachment::Input;
+        let Some(room) = self.attachment_room.take() else { return };
+        self.flash = None;
+        let other = match room {
+            Some(id) => match self.idx(id) {
+                Some(i) if i == self.focus => None,
+                Some(i) => Some(i),
+                None => return,
+            },
+            None if self.threads.is_empty() => None,
+            None => return,
+        };
+        let files = match result {
+            Ok(Input::ClipboardImage(dir, path)) => {
+                self.clipboard_images.push(dir);
+                vec![path]
+            }
+            Ok(Input::Files(files)) => files,
+            Ok(Input::Text(text)) => {
+                if let Some(i) = other {
+                    let t = &mut self.threads[i];
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    t.draft.insert_str(t.draft_cur, &text);
+                    t.draft_cur += text.len();
+                } else {
+                    self.paste_text(&text);
+                }
+                return;
+            }
+            Err(e) => return self.say(format!("{e} · drag an image here or use /image <path>")),
+        };
+        if let Some(i) = other {
+            let t = &mut self.threads[i];
+            for path in files {
+                if !t.draft_attach.contains(&path) {
+                    t.draft_attach.push(path);
+                }
+            }
+        } else {
+            self.attach_files(files);
+        }
+    }
+
+    fn paste_text(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if !self.drop_files(&s) {
+            self.input.insert_str(self.cursor, &s);
+            self.cursor += s.len();
         }
     }
 
@@ -7540,8 +8505,10 @@ impl App {
     }
 
     fn scroll(&mut self, d: isize) {
+        self.clear_selection();
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
@@ -7644,7 +8611,7 @@ impl App {
             if self.todo_key(k) {
                 return;
             }
-            if self.docs_key(k) {
+            if self.files_key(k) || self.docs_key(k) {
                 return;
             }
             if self.diff_key(k) {
@@ -7692,6 +8659,9 @@ impl App {
         if k.code == KeyCode::Esc && self.replying.take().is_some() {
             return self.say("Card left open");
         }
+        if k.code == KeyCode::Esc && self.video.take().is_some() {
+            return self.say("stopped");
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -7699,6 +8669,7 @@ impl App {
             KeyCode::Char('k') if ctrl => self.open_menu(MenuKind::Palette),
             KeyCode::Char('p') if ctrl => self.open_menu(MenuKind::Model),
             KeyCode::Char('f') if ctrl => self.open_search(None),
+            KeyCode::Char('v' | 'V') if ctrl || k.modifiers.contains(KeyModifiers::SUPER) => self.request_attachment(true),
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
                 View::Diff { .. } => self.view = View::Chat,
@@ -7794,6 +8765,10 @@ impl App {
             KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
             KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
             KeyCode::Esc => {
+                if self.sel_anchor.is_some() && matches!(self.view, View::Chat) {
+                    self.clear_selection();
+                    return;
+                }
                 let at_bottom = self.threads.get(self.focus).is_some_and(|t| t.scroll == 0);
                 if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
@@ -7863,6 +8838,7 @@ impl App {
     }
 
     fn scroll_sidebar(&mut self, d: isize) {
+        self.clear_selection();
         let first = self.side_scroll.unwrap_or(self.side_first).min(self.side_max);
         self.side_scroll = Some(first.saturating_add_signed(d).min(self.side_max));
         self.dirty = true;
@@ -8349,17 +9325,14 @@ impl App {
                 ("Compare draft · Harness²", "compare")
             };
             items.push(Item::new(label, "compare execution instructions on one task", Act::Run(command.into())));
-            let evolve_label = if self.auto_evolve { "Auto-evolve: off" } else { "Auto-evolve: on" };
-            let evolve_cmd = if self.auto_evolve { "evolve off" } else { "evolve on" };
-            items.push(Item::new(evolve_label, "toggle automatic self-evolution after turns", Act::Run(evolve_cmd.into())));
         }
-        let acts: [(&str, &str, &str, Act); 26] = [
+        let acts: [(&str, &str, &str, Act); 27] = [
             ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("Reasoning effort…", "set or clear this room's reasoning level", "/effort", Act::Complete("/effort ".into())),
             ("Search transcripts…", "search messages across active and archived rooms", "^f", Act::Run("search".into())),
-            ("Evolve harness now", "run Harness² self-evolution on this room", "/evolve now", Act::Run("evolve now".into())),
             ("Durable memory", "view project and user memory entries", "/memory", Act::Run("memory list".into())),
+            ("Octopus mode", "kiln's kernel: triggers that fire, workers with a ceiling, goals that verify", "/octopus", Act::Run("octopus".into())),
             ("Evolved skills", "list skills available in this project", "/skills", Act::Run("skills list".into())),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
             ("Worktrees…", "inspect, merge, or prune room worktrees", "/wt", Act::Run("worktrees".into())),
@@ -8379,6 +9352,7 @@ impl App {
             ("Close room", "", "", Act::Run("close".into())),
             ("Day theme", "", "", Act::Run("day".into())),
             ("Night theme", "", "", Act::Run("night".into())),
+            ("Landscape\u{2026}", "pick a sky, each with its colour", "/scene", Act::Complete("/scene ".into())),
             ("Quit", "", "^c ^c", Act::Run("quit".into())),
         ];
         for (l, d, h, a) in acts {
@@ -8394,7 +9368,7 @@ impl App {
     }
 
     /// Skies for `/scene`, each with its colour, plus the ways to cycle or hide it.
-    fn scene_choices() -> Vec<Item> {
+    fn scene_choices(&self) -> Vec<Item> {
         let mut v: Vec<Item> = crate::scene::names()
             .enumerate()
             .map(|(i, name)| {
@@ -8402,6 +9376,14 @@ impl App {
                     .dot(crate::scene::preview_color(i as u8))
             })
             .collect();
+        let (weather_desc, weather_dot) = match &self.weather {
+            Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
+            None => (
+                self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to a city".into()),
+                ratatui::style::Color::Rgb(106, 170, 224),
+            ),
+        };
+        v.push(Item::new("weather", weather_desc, Act::Run("scene weather".into())).dot(weather_dot));
         v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
         v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
         v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
@@ -8419,7 +9401,7 @@ impl App {
         let body = &s[1..];
         match body.split_once(' ') {
             None if body == "scene" => {
-                d.items = Self::scene_choices();
+                d.items = self.scene_choices();
             }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
@@ -8488,11 +9470,6 @@ impl App {
                         Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
                     ],
                     ("evolve", 1) => vec![
-                        Item::new("on", "enable background auto-evolution", Act::Run("evolve on".into())),
-                        Item::new("off", "disable background auto-evolution", Act::Run("evolve off".into())),
-                        Item::new("now", "evolve this room's harness now", Act::Run("evolve now".into())),
-                        Item::new("parallel", "use parallel candidate search", Act::Run("evolve parallel".into())),
-                        Item::new("sequential", "use sequential refinement rounds", Act::Run("evolve sequential".into())),
                         Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
                         Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
                     ],
@@ -8505,7 +9482,7 @@ impl App {
                     ("skills", 1) => vec![
                         Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
                     ],
-                    ("scene", 1) => Self::scene_choices(),
+                    ("scene", 1) => self.scene_choices(),
                     ("update", 1) => vec![
                         Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
                         Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
@@ -9242,6 +10219,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.attachment_room == Some(self.focused().map(|t| t.meta.id)) {
+            return self.say("Finish adding the attachment before sending");
+        }
         if !self.input.starts_with('/') && self.focused().is_some_and(|t| self.comparisons.contains_key(&t.meta.id)) {
             return self.say("Comparison running · stop it to send a new message");
         }
@@ -9430,7 +10410,7 @@ impl App {
                     tokio::spawn(async move { let _ = tokio::process::Command::new(opener).arg(url).status().await; });
                 }
             }
-            Hit::ResizePane { x, width } => self.resizing = Some((x,width)),
+            Hit::ResizePane { x, width, compact } => self.resizing = Some((x, width, compact)),
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
                 // Only a running turn can be stopped; never fall through to ctrl-c's
@@ -9565,12 +10545,18 @@ impl App {
                     _ => None,
                 });
                 if let Some(c) = code {
-                    osc52(&c);
+                    copy_text(&c);
                     let n = c.lines().count();
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
+            Hit::FileEntry(path) => self.open_file_preview(path),
+            Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
+            Hit::FileClosePreview => self.explorer.close_preview(),
+            Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
+            Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
+            Hit::FilePdfPage(_) | Hit::FilePdfInstall => {}
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -9637,6 +10623,26 @@ impl App {
                 };
                 if let Some(id) = id {
                     self.begin_todo_edit(id);
+                }
+            }
+            Hit::OpenChanges => self.open_changes(),
+            Hit::RefreshChanges => {
+                if let View::Diff { tid, .. } = self.view {
+                    self.refresh_live(tid);
+                }
+            }
+            Hit::DiffFile(k) => self.diff_file_preview(k),
+            Hit::DiffClosePreview => self.diff_close_preview(),
+            Hit::DiffIndex { tid, mode, path } => {
+                if let View::Diff { tid: active, mode: view, text, .. } = &self.view
+                    && *active == tid && *view == mode
+                    && let Some(target) = diff_targets(text).into_iter().find(|t| t.kind == DiffKind::File && t.path == path)
+                {
+                    if mode == DiffMode::Staged {
+                        self.unstage_diff_target(tid, target);
+                    } else {
+                        self.stage_diff_target(tid, target);
+                    }
                 }
             }
             Hit::DiffSel(k) => {
@@ -9777,8 +10783,16 @@ impl App {
             self.say("nothing to copy yet");
             return;
         };
-        osc52(&text);
+        copy_text(&text);
         self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_at = None;
+        self.sel_bounds = None;
+        self.sel_moved = false;
+        self.pending_click = None;
     }
 
     fn copy_key(&mut self, k: KeyEvent) -> bool {
@@ -9796,11 +10810,11 @@ impl App {
 
     fn copy_selection(&mut self) -> bool {
         let (Some(a), Some(b)) = (self.sel_anchor, self.sel_at) else { return false };
-        let text = selection_text(&self.screen, a, b);
+        let text = selection_text(&self.screen, a, b, self.sel_bounds);
         if text.is_empty() {
             return false;
         }
-        osc52(&text);
+        copy_text(&text);
         self.say(format!("copied {} chars", text.chars().count()));
         true
     }
@@ -9923,6 +10937,9 @@ impl App {
             ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \
             ctrl-g answer a deferred request · pgup/pgdn dig"
             .into());
+        if crate::attachment::NATIVE {
+            help.push("ctrl-v paste an image or text · /image opens the file picker · drag image files to attach them".into());
+        }
         help.push("⌘N new room · ⌘W archive room · ⌘E archived rooms · ⌘B sidebar · ⌘\\ side panel · \
             ⌘D changes · ⌘K everything · ⌘1–9 jump to a room · ⌘[ ⌘] previous/next · right-click a room for more"
             .into());
@@ -10025,6 +11042,7 @@ impl App {
                 self.send_prompt(i, prompt, Vec::new());
             }
             "diff" => self.open_diff(),
+            "files" => self.open_files(),
             "rail" => {
                 self.rail_all = !self.rail_all;
                 let r = self.root_of(self.focus);
@@ -10055,6 +11073,7 @@ impl App {
             "delegate" => self.toggle_delegate(),
             "orchestrate" | "orch" => self.toggle_orchestrate(),
             "python" | "py" => self.toggle_python(),
+            "octopus" => self.octopus_cmd(&rest),
             "native" => self.toggle_native(),
             "auto" => {
                 let on = !self.auto_of(self.focus);
@@ -10068,12 +11087,13 @@ impl App {
                     self.say(format!("saved {name}  ·  {}", p.parent().map(|d| d.display().to_string()).unwrap_or_default()));
                 }
             }
+            "image" if rest.is_empty() && crate::attachment::NATIVE => self.request_attachment(false),
             "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
                     self.say("usage: /image <path.png|jpg|gif|webp>; or drag the file into the terminal");
                 } else {
-                    self.attach.extend(paths);
+                    self.attach_files(paths);
                 }
             }
             "split" => self.pair_room(),
@@ -10120,26 +11140,63 @@ impl App {
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
                     self.set_scene(!self.scenery, self.scene_pin);
+                    if self.scenery && self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
                 } else if arg == "on" {
                     self.set_scene(true, self.scene_pin);
+                    if self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
                     self.say("landscape on");
                 } else if arg == "off" {
                     self.set_scene(false, self.scene_pin);
                     self.say("landscape off");
+                } else if arg == "weather" || arg.starts_with("weather ") {
+                    let loc = arg.strip_prefix("weather").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    if loc.is_none() && self.weather.is_none() && self.weather_loc.is_none() {
+                        self.say("name a place: /scene weather <city>");
+                    } else {
+                        if loc.is_some() && loc != self.weather_loc {
+                            self.weather_loc = loc;
+                            self.weather = None;
+                            self.weather_at = None;
+                        }
+                        self.weather_sync = true;
+                        self.set_scene(true, None);
+                        self.weather_at = None;
+                        self.refresh_weather(true);
+                        if let Some(w) = &self.weather {
+                            self.say(format!("weather: {}", w.summary()));
+                        } else if let Some(place) = &self.weather_loc {
+                            self.say(format!("syncing weather for {place}…"));
+                        }
+                    }
                 } else if arg == "next" {
                     self.tick_look();
                     let next = crate::scene::next_variant(self.look.variant);
+                    self.weather_sync = false;
                     self.set_scene(true, Some(next));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
+                    self.weather_sync = false;
                     self.set_scene(true, None);
                     self.say("each room gets its own landscape");
                 } else if let Some(v) = crate::scene::by_name(arg) {
+                    self.weather_sync = false;
                     self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
-                    self.say(format!("landscapes: {list}, next, mix, on, off"));
+                    self.say(format!("landscapes: weather, {list}, next, mix, on, off"));
+                }
+            }
+            "video" => {
+                if rest.is_empty() {
+                    self.video = None;
+                    self.say("usage: /video <path>  \u{00b7}  esc stops");
+                } else {
+                    self.open_video(&rest);
                 }
             }
             "update" => match rest.as_str() {
@@ -10161,6 +11218,7 @@ impl App {
         }
         // Invalidate every cached render after a palette switch.
         if cmd == "night" || cmd == "day" {
+            self.explorer.preview_layout = None;
             for t in &mut self.threads {
                 t.invalidate();
             }
@@ -10266,6 +11324,9 @@ pub fn dropped_paths(s: &str) -> Option<Vec<String>> {
     if s.is_empty() || s.contains('\n') && !s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with(['/', '~', '\'', '"']) || l.trim().starts_with("file://")) {
         return None;
     }
+    if Path::new(s).is_absolute() && Path::new(s).exists() {
+        return Some(vec![s.to_string()]);
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -10303,7 +11364,7 @@ fn percent_decode_path(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i+1..i+3].iter().all(u8::is_ascii_hexdigit) {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -10739,11 +11800,25 @@ fn evolve_proposal_bullets(
     bullets
 }
 
+fn finish_tool(admission: Option<crate::kern::Admission>, name: &str, mut r: serde_json::Value, reply: crate::kernel::Reply) {
+    if let Some(a) = admission {
+        let ok = r.get("error").is_none();
+        let output = r.get("text").or_else(|| r.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Err(e) = crate::kern::settle(&a.home, a.seq, name, &a.hash, ok, &output) {
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("kernel".into(), serde_json::Value::String(e));
+            }
+        }
+    }
+    let _ = reply.send(r);
+}
+
 fn evolve_read_only(name: &str, args: &serde_json::Value) -> bool {
     let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
     match name {
         "memory_manage" => matches!(action.as_str(), "read" | "list"),
         "skill_manage" => matches!(action.as_str(), "list" | "read"),
+        "octopus" => matches!(action.as_str(), "" | "show"),
         _ => false,
     }
 }
@@ -10818,7 +11893,90 @@ mod tests {
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn octopus_mode_is_opt_in_and_the_board_reaches_the_next_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.slash("octopus");
+        assert_eq!(app.flash.as_ref().map(|f| f.0.as_str()), Some("Start a room first"));
+        app.threads.push(Thread::new(test_meta(1, "room", None, None), vec![], true));
+        app.focus = 0;
+        assert_eq!(menu::command("octopus-mode"), Some("octopus"));
+        app.slash("octopus-mode");
+        assert!(app.threads[0].meta.octopus.on);
+        let spec = app.prepare_spec(0);
+        let ins = spec.instructions.clone().unwrap();
+        assert!(ins.contains("# Octopus mode"), "{ins}");
+        assert!(ins.contains("(none)"));
+        assert!(spec.link.iter().any(|(k, v)| k == "KILN_OCTOPUS" && v == "1"));
+        app.threads[0].meta.auto = true;
+        let before = app.threads[0].octopus_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "add", "kind": "goal", "text": "ship the diff"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["text"].as_str().unwrap().contains("ship the diff"), "{v}");
+        assert!(app.threads[0].octopus_gen > before);
+        let ledger = std::fs::read_to_string(app.kernel_dir(1).join("ledger.jsonl")).unwrap();
+        assert_eq!(ledger.lines().filter(|l| l.contains("\"kind\":\"mark\"")).count(), 1, "{ledger}");
+        assert!(app.kernel_dir(1).join("interfaces").join("chat").join("descriptor.json").is_file());
+        assert!(app.kernel_dir(1).join("goals").join("g1.json").is_file());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "add", "kind": "trigger", "text": "when the build is green", "detail": "look"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("time"), "{v}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "add", "kind": "trigger", "text": "on message", "detail": "check the inbox"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["text"].as_str().unwrap_or("").contains("check the inbox"), "{v}");
+        let trig = std::fs::read_to_string(app.kernel_dir(1).join("triggers").join("t1.json")).unwrap();
+        assert!(trig.contains("\"on_message\":true"), "{trig}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "add", "kind": "worker", "text": "reviewer", "detail": "read only"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("only narrows"), "{v}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "add", "kind": "worker", "text": "reviewer", "detail": "read"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["text"].as_str().unwrap_or("").contains("w1"), "{v}");
+        assert!(std::fs::read_to_string(app.kernel_dir(1).join("workers").join("w1").join("policy.json")).unwrap().contains("read"));
+        let refused_hand = app.delegate(&serde_json::json!({"op": "agent_start", "room": 1, "agent": "claude", "task": "look"}));
+        assert!(refused_hand["error"].as_str().unwrap_or("").contains("worker"), "{refused_hand}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "done", "id": "g1"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("verifier"), "{v}");
+        assert!(!app.threads[0].meta.octopus.goals[0].done);
+        app.slash("octopus ceiling octopus");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "bash", "room": 1, "command": "echo hi"}), tx);
+        let refused = rx.await.unwrap();
+        assert!(refused["error"].as_str().unwrap_or("").contains("DeliveryRefused"), "{refused}");
+        let home = app.kernel_dir(1);
+        std::fs::write(home.join("triggers").join("t9.json"), r#"{"id":"t9","action":"check the inbox","due":1,"fired":false,"on_message":false}"#).unwrap();
+        app.threads[0].meta.octopus.triggers.push(crate::octopus::Rec { id: "t9".into(), text: "1s".into(), detail: "check the inbox".into(), done: false });
+        app.threads[0].busy = true;
+        app.fire_kernel();
+        assert!(app.threads[0].queue.iter().any(|(t, _)| t.contains("check the inbox")));
+        assert!(app.threads[0].meta.octopus.triggers.iter().any(|t| t.id == "t9" && t.done));
+        let fired = std::fs::read_to_string(home.join("triggers").join("t9.json")).unwrap();
+        assert!(fired.contains("\"fired\":true"), "{fired}");
+        let spec = app.prepare_spec(0);
+        assert!(spec.instructions.unwrap().contains("ship the diff"));
+        app.slash("octopus off");
+        assert!(!app.threads[0].meta.octopus.on);
+        assert_eq!(app.threads[0].meta.octopus.goals.len(), 1);
+        let spec = app.prepare_spec(0);
+        assert!(!spec.instructions.unwrap_or_default().contains("# Octopus mode"));
+        app.slash("octopus show");
+        assert!(app.threads[0].blocks.iter().any(|b| matches!(b, Block::Notice(t) if t.contains("ship the diff"))));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.tool_call(&serde_json::json!({"op": "octopus", "room": 1, "action": "show"}), tx);
+        let v = rx.await.unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("off"), "{v}");
     }
 
     #[test]
@@ -10846,7 +12004,6 @@ mod tests {
         let app = App {
             comparisons: HashMap::new(),
             comparison_serial: 0,
-            auto_evolve: false,
             evolve_mode: crate::harness::Mode::Sequential,
             evolve_k: 1,
             evolve_jobs: HashMap::new(),
@@ -10890,8 +12047,10 @@ mod tests {
             welcome: true,
             sheet_clock: false,
             rail_all: false,
-            rail_on: false,
             diff_jump: None,
+            diff_list: None,
+            diff_list_top: None,
+            diff_write: Default::default(),
             connection: None,
             connection_cursor: 0,
             connection_action: 0,
@@ -10901,6 +12060,8 @@ mod tests {
             auth_serial: 0,
             welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -10917,10 +12078,18 @@ mod tests {
             pointer: None,
             scene_pin: None,
             scenery: false,
+            weather_sync: false,
+            weather: None,
+            weather_loc: None,
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
             scene_fade: None,
+            video: None,
             split_percent: 50,
+            workspace_list_width: None,
             resizing: None,
             drag: None,
             doc_drag: None,
@@ -10933,6 +12102,7 @@ mod tests {
             stars: Vec::new(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -10965,7 +12135,10 @@ mod tests {
             todo_caret: None,
             sel_anchor: None,
             sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
             sel_moved: false,
+            pending_click: None,
             screen: Vec::new(),
             folders: Vec::new(),
             archived: Vec::new(),
@@ -11008,7 +12181,9 @@ mod tests {
         // Any dropped file or folder counts as a drop; prose and relative words don't.
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(dropped_paths(&format!("{} {dir}", fs.replace(' ', "\\ "))), Some(vec![fs.clone(), dir.clone()]));
+        assert_eq!(dropped_paths(&fs), Some(vec![fs.clone()]));
         assert_eq!(dropped_paths(&format!("file://{}", fs.replace(' ', "%20"))), Some(vec![fs.clone()]));
+        assert_eq!(dropped_paths("file:///tmp/%あ.png"), None);
         assert_eq!(dropped_paths(&format!("'{fs}'\n'{dir}'")), Some(vec![fs.clone(), dir.clone()]));
         assert_eq!(dropped_paths("see the notes"), None);
         assert_eq!(dropped_paths(&format!("look at {fs}")), None);
@@ -11016,6 +12191,41 @@ mod tests {
         assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
         assert!(image_paths("hello world").is_empty());
         assert!(image_paths(&format!("{fs} and text")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn clipboard_image_follows_its_draft_and_queues_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Clipboard image 1.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3])).save(&path).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(project.path().to_path_buf());
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "first room", None, None), vec![], true));
+        app.threads.push(Thread::new(test_meta(2, "second room", None, None), vec![], true));
+        app.input = "Look at this".into();
+        app.cursor = app.input.len();
+        app.attachment_room = Some(Some(1));
+        app.submit();
+        assert_eq!(app.input, "Look at this");
+        app.set_focus(1);
+        app.on_msg(Msg::Attachment(Ok(crate::attachment::Input::ClipboardImage(dir, path.clone()))));
+        assert!(app.attach.is_empty());
+        app.set_focus(0);
+        assert_eq!(app.input, "Look at this");
+        assert_eq!(app.attach, [path.clone()]);
+        app.threads[0].busy = true;
+        app.submit();
+        assert_eq!(app.threads[0].queue, [("Look at this".to_string(), vec![path.clone()])]);
+        assert!(Path::new(&path).is_file());
+        app.click(Hit::Unqueue(0), 0, 0);
+        assert_eq!(app.attach, [path.clone()]);
+        app.click(Hit::Unattach(0), 0, 0);
+        assert!(app.attach.is_empty());
+        assert_eq!(app.input, "Look at this");
+        drop(app);
+        assert!(!Path::new(&path).exists());
     }
 
     #[test]
@@ -11093,6 +12303,7 @@ mod tests {
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -11174,6 +12385,7 @@ mod tests {
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -11511,6 +12723,52 @@ index 000..333
     }
 
     #[tokio::test]
+    async fn changes_row_stages_and_unstages_only_the_clicked_file_without_opening_a_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let git_cmd = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git_cmd(&["init", "-q"]);
+        std::fs::write(cwd.join("a.txt"), "first").unwrap();
+        std::fs::write(cwd.join("b.txt"), "second").unwrap();
+        let (mut app, mut rx) = test_app(cwd.to_path_buf());
+        let mut meta = test_meta(1, "Changes", None, None);
+        meta.cwd = cwd.to_path_buf();
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let view = |mode, text| View::Diff { tid: 1, text, scroll: 0, cache: None, mode, sel: 0, preview: false, confirm: false, nav: false };
+
+        async fn finished(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = rx.recv().await {
+                    if let Msg::GitDone(1, result) = msg {
+                        result.unwrap();
+                        return;
+                    }
+                }
+                panic!("git result channel closed");
+            }).await.expect("git result");
+        }
+
+        app.view = view(DiffMode::Unstaged, git::diff_unstaged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Unstaged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert_eq!(git_cmd(&["diff", "--cached", "--name-only"]), "b.txt\n");
+        assert!(matches!(app.view, View::Diff { preview: false, sel: 0, .. }));
+        assert_eq!(git_cmd(&["ls-files", "--others", "--exclude-standard"]), "a.txt\n");
+
+        app.view = view(DiffMode::Staged, git::diff_staged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Staged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert!(git_cmd(&["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("b.txt")).unwrap(), "second");
+        assert!(matches!(app.view, View::Diff { preview: false, .. }));
+    }
+
+    #[tokio::test]
     async fn diff_key_navigates_confirms_and_quotes_into_composer() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Pal::night(), PathBuf::from("."), tx, None);
@@ -11532,6 +12790,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: false,
         };
@@ -11599,6 +12858,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: true,
         };
@@ -11645,6 +12905,7 @@ index 111..222 100644
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         };
         store.save(&make_meta(1, "active room", &wt_active, "kiln/t1"), &[], None).unwrap();
         store.save(&make_meta(2, "archived room", &wt_archived, "kiln/t2"), &[], None).unwrap();
@@ -11782,6 +13043,7 @@ index 111..222 100644
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -11838,6 +13100,7 @@ index 111..222 100644
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -11958,6 +13221,7 @@ index 111..222 100644
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             },
             Vec::new(),
             true,
@@ -12103,6 +13367,7 @@ index 111..222 100644
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         };
         let mut t2 = Thread::new(empty_meta, Vec::new(), true);
         t2.tx = Some(tx2);
@@ -12142,6 +13407,7 @@ index 111..222 100644
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         };
         let mut t3 = Thread::new(active_meta, vec![Block::User("earlier turn".into())], true);
         t3.tx = Some(tx3);
@@ -12504,12 +13770,10 @@ index 111..222 100644
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Claude);
 
-        // /evolve on|off|k=N|parallel|sequential
-        assert!(!app.auto_evolve);
+        // Learning is not a switch. /evolve on|off|now only say so.
         app.slash("evolve on");
-        assert!(app.auto_evolve);
-        app.slash("evolve off");
-        assert!(!app.auto_evolve);
+        let said = app.flash.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+        assert!(said.contains("already learns"), "{said}");
         assert_eq!(parse_k_flag("k=0"), None);
         assert_eq!(parse_k_flag("k=1"), Some(1));
         assert_eq!(parse_k_flag("k=16"), Some(16));
@@ -12678,7 +13942,6 @@ index 111..222 100644
         assert_eq!(loaded2.tool_guidance, "Prefer cargo test -q");
 
         // 3. Concurrency guard prevents spawning a duplicate auto-evolve check on the same room.
-        app.auto_evolve = true;
         app.threads[0].failed = true;
         let h3 = tokio::spawn(async {}).abort_handle();
         app.evolve_jobs.insert(1, (99, h3));
@@ -13051,6 +14314,53 @@ index 111..222 100644
         assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn archiving_a_side_chat_leaves_the_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("kiln.db");
+        {
+            let mut s = Store::at(db.clone()).unwrap();
+            s.save(&test_meta(1, "room", None, None), &[Block::User("hello".into())], Some(0)).unwrap();
+            s.save(&test_meta(2, "pricing notes", Some(1), None), &[Block::User("only the side".into())], Some(0)).unwrap();
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), tmp.path().to_path_buf(), tx, Some(Store::at(db.clone()).unwrap()));
+        assert_eq!(app.threads.len(), 2);
+        let lane = app.threads.iter().position(|t| t.meta.id == 2).unwrap();
+        app.remove_room(lane, true);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.id, 1);
+        let archived = app.store.as_ref().unwrap().archived().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].0, 2);
+        assert!(archived[0].1.contains("pricing notes"), "{}", archived[0].1);
+        let loaded = Store::at(db.clone()).unwrap().load().unwrap();
+        assert!(loaded.iter().all(|(m, _)| m.id != 2));
+        assert!(loaded.iter().any(|(m, _)| m.id == 1));
+        app.restore_room(2);
+        assert!(app.threads.iter().any(|t| t.meta.id == 1));
+        let side = app.threads.iter().find(|t| t.meta.id == 2).unwrap();
+        assert_eq!(side.meta.parent, Some(1));
+        // A side chat archived on its own stays archived when the room comes back.
+        let lane = app.threads.iter().position(|t| t.meta.id == 2).unwrap();
+        app.remove_room(lane, true);
+        let room = app.threads.iter().position(|t| t.meta.id == 1).unwrap();
+        app.remove_room(room, true);
+        app.restore_room(1);
+        assert!(app.threads.iter().any(|t| t.meta.id == 1));
+        assert!(app.threads.iter().all(|t| t.meta.id != 2));
+    }
+
+    #[test]
+    fn video_command_reports_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.slash("video /no/such/clip.mp4");
+        let msg = app.flash.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+        assert!(msg.contains("no such video"), "{msg}");
+        assert!(app.video.is_none());
+    }
+
     #[test]
     fn scene_commands_autocomplete_and_animate() {
         let tmp = tempfile::tempdir().unwrap();
@@ -13063,6 +14373,9 @@ index 111..222 100644
             let it = bare.items.iter().find(|it| it.label == name).unwrap_or_else(|| panic!("missing /scene swatch {name}"));
             assert!(it.dot.is_some(), "{name} has no colour");
         }
+        let palette = app.palette_data(&Menu::new(MenuKind::Palette));
+        assert!(palette.items.iter().any(|it| it.label.starts_with("Landscape")), "palette should open the skies");
+
         app.input = "/scene ".into();
         let data = app.slash_data();
         for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
@@ -13097,6 +14410,57 @@ index 111..222 100644
         app.welcome = false;
         app.tick_look();
         assert!(app.animating());
+    }
+
+    #[test]
+    fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.scenery = true;
+        app.weather_sync = true;
+        app.motion_ok = true;
+
+        let live = crate::weather::LiveWeather {
+            city: "Binghamton".into(),
+            region: "New York".into(),
+            lat: 42.1,
+            lon: -75.9,
+            condition: "Rain".into(),
+            weather_code: 63,
+            temp_c: 8.4,
+            apparent_c: 5.0,
+            cloud_cover: 0.9,
+            precip_mm: 3.0,
+            rain_mm: 3.0,
+            snow_cm: 0.0,
+            wind_kmh: 22.0,
+            wind_deg: 270.0,
+            visibility_m: 8000.0,
+            is_day: true,
+            utc_offset_secs: 0,
+            sunrise_secs: 7 * 3600,
+            sunset_secs: 17 * 3600,
+            fetched_at: unix_now(),
+        };
+        app.on_msg(Msg::Weather(Ok(live)));
+        assert!(app.look.weather.is_some());
+        assert!(app.look.weather.unwrap().rain_intensity > 0.5);
+
+        app.input = "/scene ".into();
+        let data = app.slash_data();
+        let weather_item = data.items.iter().find(|it| it.label == "weather").unwrap();
+        assert!(weather_item.detail.contains("Rain"));
+        assert!(weather_item.detail.contains("Binghamton"));
+        assert!(weather_item.dot.is_some());
+
+        app.slash("scene aurora");
+        assert!(!app.weather_sync);
+        assert!(app.look.weather.is_none());
+
+        app.slash("scene weather");
+        assert!(app.weather_sync);
+        assert!(app.scene_pin.is_none());
+        assert!(app.look.weather.is_some());
     }
 
     #[test]
@@ -13268,12 +14632,93 @@ index 111..222 100644
     #[test]
     fn selection_text_keeps_wide_characters_and_joins_rows() {
         let screen = vec!["hello \u{4e16}\u{754c}".into(), "second line".into()];
-        assert_eq!(selection_text(&screen, (0, 0), (4, 0)), "hello");
-        assert_eq!(selection_text(&screen, (6, 0), (7, 0)), "\u{4e16}");
-        let both = selection_text(&screen, (0, 0), (5, 1));
+        assert_eq!(selection_text(&screen, (0, 0), (4, 0), None), "hello");
+        assert_eq!(selection_text(&screen, (6, 0), (7, 0), None), "\u{4e16}");
+        let both = selection_text(&screen, (0, 0), (5, 1), None);
         assert!(both.starts_with("hello"));
         assert!(both.ends_with("second"));
         assert!(both.contains('\n'));
+    }
+
+    #[test]
+    fn selection_text_in_orders_backwards_drag_and_stays_inside_bounds() {
+        let screen = vec![
+            "side|  alpha beta  |panel".into(),
+            "side|  gamma delta |panel".into(),
+            "side|  epsilon     |panel".into(),
+        ];
+        let bounds = Rect::new(7, 0, 11, 3);
+        let down_left = selection_text(&screen, (13, 0), (9, 2), Some(bounds));
+        let up_right = selection_text(&screen, (9, 2), (13, 0), Some(bounds));
+        assert_eq!(down_left, "beta\ngamma delta\neps");
+        assert_eq!(up_right, down_left);
+    }
+
+    #[tokio::test]
+    async fn switching_chats_updates_open_right_panels_for_new_room_or_project() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let file_a = dir_a.path().join("a.txt");
+        std::fs::write(&file_a, "alpha").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir_a.path().to_path_buf(), tx, None);
+
+        let mut meta_a = test_meta(1, "Room A", None, None);
+        meta_a.cwd = dir_a.path().to_path_buf();
+        let mut meta_a2 = test_meta(2, "Room A2", None, None);
+        meta_a2.cwd = dir_a.path().to_path_buf();
+        let mut meta_b = test_meta(3, "Room B", None, None);
+        meta_b.cwd = dir_b.path().to_path_buf();
+
+        app.threads.push(Thread::new(meta_a, vec![Block::User("a".into())], true));
+        app.threads.push(Thread::new(meta_a2, vec![Block::User("a2".into())], true));
+        app.threads.push(Thread::new(meta_b, vec![Block::User("b".into())], true));
+        app.focus = 0;
+
+        app.open_files();
+        app.explorer.preview_path = Some(file_a.clone());
+        app.set_focus(1);
+        assert_eq!(app.explorer.root, dir_a.path());
+        assert_eq!(app.explorer.preview_path, Some(file_a));
+
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Files));
+        assert_eq!(app.explorer.root, dir_b.path());
+        assert_eq!(app.explorer.preview_path, None);
+
+        app.set_focus(0);
+        app.open_changes();
+        assert!(matches!(app.view, View::Diff { tid: 1, .. }));
+        app.set_focus(1);
+        assert!(matches!(app.view, View::Diff { tid: 2, .. }));
+
+        app.view = View::Docs { sel: 2, scroll: 4 };
+        app.docs.root = dir_a.path().to_path_buf();
+        app.docs.entries = Some(Vec::new());
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Docs { sel: 0, scroll: 0 }));
+        assert_eq!(app.docs.root, dir_b.path());
+        assert!(app.docs.entries.is_none());
+        assert!(app.docs.open.is_none());
+
+        app.view = View::Todo { all: false, sel: 3, scroll: 2 };
+        app.set_focus(0);
+        assert!(matches!(app.view, View::Todo { all: false, sel: 0, scroll: 0 }));
+
+        app.view = View::Worktrees {
+            repo: Some(dir_a.path().to_path_buf()),
+            items: Some(Vec::new()),
+            sel: 1,
+            scroll: 1,
+            main_dirty: true,
+            confirm_merge: None,
+            confirm_remove: None,
+            busy: false,
+            error: None,
+        };
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Worktrees { repo: None, sel: 0, scroll: 0, .. }));
     }
 }
 
@@ -13378,25 +14823,36 @@ pub(crate) fn slice_cols(s: &str, start: usize, end: usize) -> String {
     out
 }
 
-/// Text between two cells of a frame, one display row per entry. Columns are terminal columns.
-pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16)) -> String {
+pub(crate) fn selection_range(a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> Option<((u16, u16), (u16, u16), u16, u16)> {
+    let (left, right, top, bottom) = match bounds {
+        Some(r) if r.width > 0 && r.height > 0 => (
+            r.x,
+            r.right().saturating_sub(1),
+            r.y,
+            r.bottom().saturating_sub(1),
+        ),
+        Some(_) => return None,
+        None => (0, u16::MAX, 0, u16::MAX),
+    };
+    let clamp = |p: (u16, u16)| (p.0.clamp(left, right), p.1.clamp(top, bottom));
+    let (a, b) = (clamp(a), clamp(b));
     if a == b {
-        return String::new();
+        return None;
     }
-    let (x0, y0) = (a.0.min(b.0) as usize, a.1.min(b.1) as usize);
-    let (x1, y1) = (a.0.max(b.0) as usize, a.1.max(b.1) as usize);
+    let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+    Some((start, end, left, right))
+}
+
+pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> String {
+    let Some((start, end, left, right)) = selection_range(a, b, bounds) else {
+        return String::new();
+    };
+    let right_excl = (right as usize).saturating_add(1);
     let mut lines = Vec::new();
-    for y in y0..=y1 {
+    for y in start.1 as usize..=end.1 as usize {
         let Some(row) = screen.get(y) else { continue };
-        let (from, to) = if y0 == y1 {
-            (x0, x1.saturating_add(1))
-        } else if y == y0 {
-            (x0, usize::MAX / 4)
-        } else if y == y1 {
-            (0, x1.saturating_add(1))
-        } else {
-            (0, usize::MAX / 4)
-        };
+        let from = if y == start.1 as usize { start.0 as usize } else { left as usize };
+        let to = if y == end.1 as usize { (end.0 as usize).saturating_add(1) } else { right_excl };
         lines.push(slice_cols(row, from, to).trim_end().to_string());
     }
     while lines.last().is_some_and(|l| l.is_empty()) {
@@ -13406,6 +14862,43 @@ pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16)) ->
         lines.remove(0);
     }
     lines.join("\n")
+}
+
+fn copy_text(text: &str) {
+    osc52(text);
+    #[cfg(not(test))]
+    native_clipboard_copy(text);
+}
+
+#[cfg(not(test))]
+fn native_clipboard_copy(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let payload = text.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("/usr/bin/pbcopy", &[])];
+        #[cfg(target_os = "linux")]
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        } else {
+            &[("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let candidates: &[(&str, &[&str])] = &[];
+        for (cmd, args) in candidates {
+            if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
 }
 
 /// Put text on the system clipboard through the terminal (OSC 52).
@@ -13729,6 +15222,8 @@ struct Deleg {
     text: String,
     /// The asking agent has the result (agent_wait got it, or kiln sent it on).
     delivered: bool,
+    /// Octopus worker this handoff is bound to, when the room has workers.
+    worker: Option<String>,
 }
 
 /// One connection from `kiln mcp`: a JSON line in, a JSON line out. agent_wait polls
@@ -13798,6 +15293,7 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "card" => "card",
         "memory_manage" => "memory",
         "skill_manage" => "skill",
+        "octopus" => "octopus",
         _ => return (title, detail),
     };
     let detail = if bare == "agent_wait" { String::new() } else { detail };

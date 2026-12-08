@@ -287,6 +287,10 @@ impl Store {
             }
             tx.commit()?;
         }
+        if v < 13 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN octopus TEXT", []);
+            db.execute_batch("PRAGMA user_version = 13")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
@@ -508,8 +512,8 @@ impl Store {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
         };
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26))",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26),?27)",
             params![
                 m.id as i64,
                 m.title,
@@ -536,7 +540,8 @@ impl Store {
                 m.native as i64,
                 m.standing.as_ref().and_then(|d| serde_json::to_string(d).ok()),
                 m.helper as i64,
-                m.folder
+                m.folder,
+                if m.octopus.is_blank() { None } else { serde_json::to_string(&m.octopus).ok() }
             ],
         )?;
         if let Some(from) = from {
@@ -592,15 +597,36 @@ impl Store {
         self.db.query_row("SELECT COALESCE(MAX(id),0) FROM threads", [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64
     }
 
-    /// Archive or restore a room (its lanes go with it: they hang off it).
+    /// Archive or restore one row. A side chat archived on its own stays out
+    /// when its room is restored; archiving a room does not mark its lanes.
     pub fn set_archived(&self, id: u64, on: bool) -> anyhow::Result<()> {
         self.db.execute("UPDATE threads SET archived=?2 WHERE id=?1", params![id as i64, on as i64])?;
         Ok(())
     }
 
-    /// Archived rooms, newest first: (id, title, agent, last changed).
+    /// Parent room of a side chat, if this row is one.
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.db
+            .query_row("SELECT parent FROM threads WHERE id=?1", [id as i64], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .filter(|p| *p > 0)
+            .map(|p| p as u64)
+    }
+
+    /// Archived rooms and side chats whose room is still open. Newest first: (id, title, agent, last changed).
     pub fn archived(&self) -> anyhow::Result<Vec<(u64, String, String, u64)>> {
-        let mut q = self.db.prepare("SELECT id,title,kind,updated FROM threads WHERE parent IS NULL AND archived=1 ORDER BY updated DESC LIMIT 200")?;
+        let mut q = self.db.prepare(
+            "SELECT t.id,
+                    CASE WHEN t.parent IS NULL THEN COALESCE(t.title,'')
+                         ELSE COALESCE(t.title,'') || ' \u{00b7} ' || COALESCE(p.title,'room') END,
+                    t.kind, t.updated
+             FROM threads t
+             LEFT JOIN threads p ON p.id = t.parent
+             WHERE COALESCE(t.archived,0)=1
+               AND (t.parent IS NULL OR COALESCE(p.archived,0)=0)
+             ORDER BY t.updated DESC LIMIT 200",
+        )?;
         let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -623,8 +649,10 @@ impl Store {
     fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(&format!(
             "WITH top AS ({top})
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder
-             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC, id DESC"
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus
+             FROM threads WHERE (id IN top OR parent IN top)
+               AND NOT (parent IS NOT NULL AND COALESCE(archived,0)=1)
+             ORDER BY updated DESC, id DESC"
         ))?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map(p, |r| {
@@ -660,6 +688,7 @@ impl Store {
                     standing: r.get::<_, Option<String>>(23)?.and_then(|j| serde_json::from_str(&j).ok()),
                     helper: r.get::<_, Option<i64>>(24)?.is_some_and(|a| a != 0),
                     folder: r.get(25)?,
+                    octopus: r.get::<_, Option<String>>(26)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -1058,7 +1087,7 @@ mod tests {
         assert_eq!(obj.tool_guidance, "");
         assert_eq!(store.load_harness("missing").unwrap(), None);
         let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12);
+        assert_eq!(v, 13);
     }
 
     #[test]
@@ -1240,6 +1269,7 @@ mod tests {
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         };
         store.save(&m, &[], None).unwrap();
         assert!(store.archived_worktrees().unwrap().is_empty());
@@ -1283,6 +1313,7 @@ mod tests {
                 standing: None,
                 helper: false,
                 folder: None,
+                octopus: Default::default(),
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -1298,7 +1329,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiln-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Store::at(dir.join("t.db")).unwrap();
-        let m = ThreadMeta {
+        let mut m = ThreadMeta {
             id: 7,
             title: "fix auth".into(),
             kind: Kind::Codex,
@@ -1323,8 +1354,11 @@ mod tests {
             standing: Some(crate::standing::Standing::new("watch CI".into(), 1800, 5)),
             helper: true,
             folder: None,
+            octopus: Default::default(),
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
+        m.octopus.on = true;
+        m.octopus.goals.push(crate::octopus::Rec { id: "g1".into(), text: "ship the diff".into(), detail: String::new(), done: false });
         let blocks = vec![
             Block::User("hi".into()),
             Block::Tool { id: "x".into(), title: "run".into(), detail: "ls".into(), state: ToolState::Ok, output: "a\nb".into() },
@@ -1341,6 +1375,8 @@ mod tests {
         assert_eq!(got[0].0.drive, m.drive);
         assert_eq!(got[0].0.standing, m.standing);
         assert!(got[0].0.helper);
+        assert!(got[0].0.octopus.on);
+        assert_eq!(got[0].0.octopus.goals[0].text, "ship the diff");
         // Cards: saved, answered, and gone from the open list once delivered.
         let mut c = crate::standing::Card { id: 0, room: 7, question: "merge?".into(), bullets: vec!["green".into()], recommend: "yes".into(), at: 9, answer: None, snooze: None, delivered: false };
         c.id = s.save_card(&c).unwrap();
@@ -1406,6 +1442,7 @@ mod tests {
             standing: None,
             helper: false,
             folder: None,
+            octopus: Default::default(),
         }
     }
 
