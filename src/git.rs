@@ -51,6 +51,14 @@ fn safe_repo_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.contains('\0') || rel.is_absolute() {
         return Err(format!("invalid repo path: {path}"));
     }
+    let has_git_component = |p: &Path| {
+        p.components().any(|c| {
+            matches!(
+                c,
+                Component::Normal(s) if s.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+            )
+        })
+    };
     for c in rel.components() {
         match c {
             Component::Normal(s) if !s.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")) => {}
@@ -59,12 +67,32 @@ fn safe_repo_path(root: &Path, path: &str) -> Result<PathBuf, String> {
     }
     let canon_root = root.canonicalize().map_err(|e| format!("repo root: {e}"))?;
     let full = canon_root.join(rel);
+    if let Ok(meta) = std::fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            let canon = full
+                .canonicalize()
+                .map_err(|e| format!("path escapes repository: {path}: {e}"))?;
+            if !canon.starts_with(&canon_root) {
+                return Err(format!("path escapes repository: {path}"));
+            }
+            if let Ok(rel_canon) = canon.strip_prefix(&canon_root) {
+                if has_git_component(rel_canon) {
+                    return Err(format!("invalid repo path: {path}"));
+                }
+            }
+        }
+    }
     let mut ancestor = full.parent();
     while let Some(p) = ancestor {
-        if p.exists() {
+        if std::fs::symlink_metadata(p).is_ok() {
             let canon = p.canonicalize().map_err(|e| format!("{path}: {e}"))?;
             if !canon.starts_with(&canon_root) {
                 return Err(format!("path escapes repository: {path}"));
+            }
+            if let Ok(rel_canon) = canon.strip_prefix(&canon_root) {
+                if has_git_component(rel_canon) {
+                    return Err(format!("invalid repo path: {path}"));
+                }
             }
             break;
         }
@@ -1153,13 +1181,21 @@ mod tests {
         assert!(safe_repo_path(p, "/etc/passwd").is_err());
         assert!(safe_repo_path(p, "").is_err());
 
-        // Symlinked directory pointing outside the repo is rejected even if parent doesn't exist yet.
+        // Symlinked directory or file pointing outside the repo (or into .git / dangling) is rejected.
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.txt");
+            std::fs::write(&secret, "secret").unwrap();
             std::os::unix::fs::symlink(outside.path(), p.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(&secret, p.join("escape_file_link")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("missing.txt"), p.join("dangling_link")).unwrap();
+            std::os::unix::fs::symlink(p.join(".git/HEAD"), p.join("git_link")).unwrap();
             assert!(safe_repo_path(p, "escape_link/secret.txt").is_err());
             assert!(safe_repo_path(p, "escape_link/nested/secret.txt").is_err());
+            assert!(safe_repo_path(p, "escape_file_link").is_err());
+            assert!(safe_repo_path(p, "dangling_link").is_err());
+            assert!(safe_repo_path(p, "git_link").is_err());
         }
 
         // Valid paths succeed and resolve under canonicalized root.

@@ -5,6 +5,7 @@
 //! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
 
 mod app;
+mod attachment;
 mod connect;
 mod doc;
 mod docpdf;
@@ -17,6 +18,7 @@ mod pic;
 mod pix;
 mod scene;
 mod event;
+mod explorer;
 mod git;
 mod harness;
 mod headless;
@@ -35,7 +37,9 @@ mod todo;
 mod kernel;
 mod tools;
 mod ui;
+mod update;
 mod usage;
+mod weather;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -130,6 +134,11 @@ async fn run() -> anyhow::Result<()> {
     if let Some(rest) = headless_args(&args) {
         return headless::cli(rest).await;
     }
+    if args.first().map(String::as_str) == Some("update")
+        && (args.iter().any(|a| matches!(a.as_str(), "--check" | "--demo" | "-h" | "--help")) || !std::path::Path::new("update").is_dir())
+    {
+        return update::cli(&args[1..]).await;
+    }
     let mut night = !std::env::var("KILN_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
@@ -140,7 +149,7 @@ async fn run() -> anyhow::Result<()> {
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln run --help\nkiln run --evolve [--k n] [--mode sequential|parallel] [--check cmd] <task>\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln update [--check|--demo]\nkiln run --help\nkiln run --evolve [--k n] [--mode sequential|parallel] [--check cmd] <task>\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
             "gate" if is_named_subcommand("gate", &args, None, is_dir) => return gate(),
@@ -344,6 +353,14 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     ratatui::restore();
+    if result.is_ok() && app.update_restart {
+        if let Ok(exe) = std::env::current_exe() {
+            use std::os::unix::process::CommandExt;
+            let orig_args: Vec<String> = std::env::args().skip(1).collect();
+            let err = std::process::Command::new(exe).args(orig_args).exec();
+            return Err(err.into());
+        }
+    }
     result
 }
 

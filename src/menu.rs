@@ -14,9 +14,11 @@ use crate::theme::{mix, Pal};
 /// The popup, `/help` and the dispatcher all read this table.
 pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("new", "n", "[agent] [wt] [bili] [model]", "start a new room"),
+    ("folder", "", "[new|move]", "organize chats or open a chat in a project"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
-    ("side", "", "[agent]", "open a side chat, on this agent or another"),
-    ("fork", "", "[agent]", "branch this conversation, on this agent or another"),
+    ("effort", "", "[level|default]", "set reasoning effort for this room"),
+    ("side", "", "[agent] [title]", "open a side chat, on this agent or another"),
+    ("fork", "", "[agent] [title]", "branch this conversation, on this agent or another"),
     ("handoff", "h", "<agent> [note]", "pass this conversation to another agent"),
     ("import", "", "", "open a claude or codex session from this project"),
     ("export", "", "[md|json]", "save this room as Markdown or JSON"),
@@ -25,6 +27,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("open", "", "", "side chat, fork, changes beside the room"),
     ("copy", "", "", "copy the last reply"),
     ("diff", "d", "", "review this room's changes"),
+    ("files", "", "", "browse files in the current workspace"),
     ("cost", "usage", "", "spend by project, agent and model"),
     ("welcome", "start", "", "pick an agent and start fresh"),
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),
@@ -53,7 +56,8 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("search", "find", "[query]", "search active and archived transcripts"),
     ("delete", "", "", "delete this room and its history for good"),
     ("day", "", "", "light theme"),
-    ("scene", "", "[dusk|peaks|dunes|aurora|sea|mix]", "landscape: toggle, pin one, or one per room"),
+    ("scene", "", "[dusk|dawn|ember|storm|night|aurora|peaks|dunes|sea|mix|next]", "landscape: toggle, pin one, or one per room"),
+    ("update", "", "[now|check|preview]", "check for updates, preview forge, or upgrade kiln"),
     ("night", "", "", "dark theme"),
     ("help", "", "", "every command and key"),
     ("quit", "q", "", "leave"),
@@ -72,6 +76,19 @@ pub enum Kind {
     Import,
     Archived,
     Search,
+    Folders(Folders),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Folders {
+    List,
+    New,
+    Open(i64),
+    Agents(i64),
+    Move(u64),
+    Name(Option<i64>),
+    Path(Option<i64>),
+    Remove(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +101,14 @@ pub enum Act {
     Model(String, String),
     Focus(usize),
     OpenModels,
+    Folders(Folders),
+    FolderName(Option<i64>, String),
+    FolderPath(Option<i64>, String),
+    FolderStart(i64, String),
+    FolderCollect(i64),
+    FolderMove(u64, Option<i64>),
+    FolderToggle(i64),
+    FolderRemove(i64),
     /// Open a native session: index into the import list.
     Import(usize),
     /// Bring an archived room back.

@@ -1,10 +1,9 @@
 [package]
 name = "kiln"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "Every coding agent you're signed in to, in one terminal"
 license = "MIT"
-homepage = "https://github.com/ratnam1510/kiln"
 repository = "https://github.com/ratnam1510/kiln"
 readme = "README.md"
 

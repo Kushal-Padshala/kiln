@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
@@ -17,6 +18,11 @@ use anyhow::{Context, bail};
 pub const MAX_MEMORY_BYTES: usize = 8192;
 /// Bound for [`format_for_prompt`]. The full file can be larger; prompts stay compact.
 pub const MAX_PROMPT_BYTES: usize = 2048;
+/// Hard cap on a `SKILL.md` file created or patched via kiln.
+pub const MAX_SKILL_BYTES: usize = 32_768;
+
+const MEMORY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const MEMORY_LOCK_STALE_AGE: Duration = Duration::from_secs(30);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -217,6 +223,129 @@ fn validate_key(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn scope_root<'a>(user_kiln: &'a Path, scope: &'a Scope) -> &'a Path {
+    match scope {
+        Scope::User => user_kiln,
+        Scope::Project { root, .. } => root,
+    }
+}
+
+/// Verify that no existing path component between `root` and `target` is a symlink or
+/// unexpected file type, and that the deepest existing ancestor stays inside canonical `root`.
+fn ensure_safe_subpath(root: &Path, target: &Path, target_is_dir: bool) -> anyhow::Result<()> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("path {} escapes root {}", target.display(), root.display()))?;
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
+        Ok(_) => {
+            let root_meta = std::fs::metadata(root)
+                .with_context(|| format!("resolving {}", root.display()))?;
+            if !root_meta.file_type().is_dir() {
+                bail!("expected directory at {}", root.display());
+            }
+        }
+    }
+    let canon_root = root
+        .canonicalize()
+        .with_context(|| format!("resolving {}", root.display()))?;
+    let mut cur = root.to_path_buf();
+    let mut iter = rel.components().peekable();
+    while let Some(comp) = iter.next() {
+        let std::path::Component::Normal(_) = comp else {
+            bail!("invalid path component in {}", target.display());
+        };
+        cur.push(comp);
+        let is_last = iter.peek().is_none();
+        match std::fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", cur.display())),
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    bail!("refusing symlink at {}", cur.display());
+                }
+                if !is_last || target_is_dir {
+                    if !ft.is_dir() {
+                        bail!("expected directory at {}", cur.display());
+                    }
+                } else if !ft.is_file() {
+                    bail!("expected regular file at {}", cur.display());
+                }
+                let canon_cur = cur
+                    .canonicalize()
+                    .with_context(|| format!("resolving {}", cur.display()))?;
+                if !canon_cur.starts_with(&canon_root) {
+                    bail!("path {} escapes root {}", cur.display(), root.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct MemoryLock {
+    path: PathBuf,
+}
+
+impl MemoryLock {
+    fn acquire(memory_file: &Path) -> anyhow::Result<Self> {
+        let parent = memory_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let name = memory_file.file_name().and_then(|s| s.to_str()).unwrap_or("memory");
+        let lock_path = parent.join(format!(".{name}.lock"));
+        let start = Instant::now();
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                        if meta.file_type().is_symlink() {
+                            bail!("refusing symlink at {}", lock_path.display());
+                        }
+                        if meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age > MEMORY_LOCK_STALE_AGE)
+                        {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                    if start.elapsed() >= MEMORY_LOCK_TIMEOUT {
+                        bail!("timed out waiting for memory lock {}", lock_path.display());
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e).with_context(|| format!("locking {}", memory_file.display())),
+            }
+        }
+    }
+}
+
+impl Drop for MemoryLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Every memory entry in file order. A missing file is an empty list.
 pub fn read_memory(scope: &Scope) -> anyhow::Result<Vec<MemoryEntry>> {
     read_memory_at(&crate::store::data_dir(), scope)
@@ -224,7 +353,9 @@ pub fn read_memory(scope: &Scope) -> anyhow::Result<Vec<MemoryEntry>> {
 
 /// [`read_memory`] against an explicit data directory (tests pass a temp dir).
 pub fn read_memory_at(data_dir: &Path, scope: &Scope) -> anyhow::Result<Vec<MemoryEntry>> {
-    load_entries(&memory_path(data_dir, scope))
+    let path = memory_path(data_dir, scope);
+    ensure_safe_subpath(data_dir, &path, false)?;
+    Ok(load_memory_doc(&path)?.entries)
 }
 
 /// Keys in file order.
@@ -244,14 +375,16 @@ pub fn upsert_memory(scope: &Scope, key: &str, text: &str) -> anyhow::Result<()>
 pub fn upsert_memory_at(data_dir: &Path, scope: &Scope, key: &str, text: &str) -> anyhow::Result<()> {
     validate_key(key)?;
     let path = memory_path(data_dir, scope);
-    let mut entries = load_entries(&path)?;
+    ensure_safe_subpath(data_dir, &path, false)?;
+    let _lock = MemoryLock::acquire(&path)?;
+    let mut doc = load_memory_doc(&path)?;
     let text = text.trim().to_string();
-    if let Some(existing) = entries.iter_mut().find(|e| e.key == key) {
+    if let Some(existing) = doc.entries.iter_mut().find(|e| e.key == key) {
         existing.text = text;
     } else {
-        entries.push(MemoryEntry { key: key.to_string(), text });
+        doc.entries.push(MemoryEntry { key: key.to_string(), text });
     }
-    store_entries(&path, &entries)
+    store_memory_doc(&path, &doc)
 }
 
 /// Drop `key`. Returns whether it was present. The file is removed when nothing remains.
@@ -262,13 +395,15 @@ pub fn remove_memory(scope: &Scope, key: &str) -> anyhow::Result<bool> {
 pub fn remove_memory_at(data_dir: &Path, scope: &Scope, key: &str) -> anyhow::Result<bool> {
     validate_key(key)?;
     let path = memory_path(data_dir, scope);
-    let mut entries = load_entries(&path)?;
-    let before = entries.len();
-    entries.retain(|e| e.key != key);
-    if entries.len() == before {
+    ensure_safe_subpath(data_dir, &path, false)?;
+    let _lock = MemoryLock::acquire(&path)?;
+    let mut doc = load_memory_doc(&path)?;
+    let before = doc.entries.len();
+    doc.entries.retain(|e| e.key != key);
+    if doc.entries.len() == before {
         return Ok(false);
     }
-    store_entries(&path, &entries)?;
+    store_memory_doc(&path, &doc)?;
     Ok(true)
 }
 
@@ -333,27 +468,45 @@ fn truncate_bytes(s: &str, max: usize) -> String {
     out
 }
 
-fn load_entries(path: &Path) -> anyhow::Result<Vec<MemoryEntry>> {
+struct MemoryDoc {
+    preamble: String,
+    entries: Vec<MemoryEntry>,
+}
+
+fn load_memory_doc(path: &Path) -> anyhow::Result<MemoryDoc> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(parse_memory(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(text) => Ok(parse_memory_doc(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MemoryDoc { preamble: String::new(), entries: Vec::new() }),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
-fn store_entries(path: &Path, entries: &[MemoryEntry]) -> anyhow::Result<()> {
-    if entries.is_empty() {
+fn store_memory_doc(path: &Path, doc: &MemoryDoc) -> anyhow::Result<()> {
+    if doc.entries.is_empty() && doc.preamble.trim().is_empty() {
         return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
         };
     }
-    let text = serialize_memory(entries);
+    let text = serialize_memory_doc(doc);
     if text.len() > MAX_MEMORY_BYTES {
         bail!("memory is {} bytes, over the {MAX_MEMORY_BYTES} byte cap", text.len());
     }
     atomic_write(path, text.as_bytes(), 0o600)
+}
+
+fn serialize_memory_doc(doc: &MemoryDoc) -> String {
+    let mut out = String::new();
+    if !doc.preamble.trim().is_empty() {
+        out.push_str(doc.preamble.trim_end_matches(['\n', '\r']));
+        out.push('\n');
+        if !doc.entries.is_empty() {
+            out.push('\n');
+        }
+    }
+    out.push_str(&serialize_memory(&doc.entries));
+    out
 }
 
 fn serialize_memory(entries: &[MemoryEntry]) -> String {
@@ -381,9 +534,11 @@ fn serialize_memory(entries: &[MemoryEntry]) -> String {
     out
 }
 
-fn parse_memory(text: &str) -> Vec<MemoryEntry> {
+fn parse_memory_doc(text: &str) -> MemoryDoc {
+    let mut preamble = String::new();
     let mut entries = Vec::new();
     let mut key: Option<String> = None;
+    let mut seen_heading = false;
     let mut body = String::new();
     let flush = |key: &mut Option<String>, body: &mut String, entries: &mut Vec<MemoryEntry>| {
         if let Some(k) = key.take() {
@@ -394,11 +549,17 @@ fn parse_memory(text: &str) -> Vec<MemoryEntry> {
     for line in text.split_inclusive('\n') {
         let raw = line.trim_end_matches(['\n', '\r']);
         if let Some(rest) = raw.strip_prefix("## ") {
+            seen_heading = true;
             flush(&mut key, &mut body, &mut entries);
             let next = rest.trim();
             if !next.is_empty() {
                 key = Some(next.to_string());
             }
+            continue;
+        }
+        if !seen_heading {
+            preamble.push_str(raw);
+            preamble.push('\n');
             continue;
         }
         if key.is_none() {
@@ -409,7 +570,12 @@ fn parse_memory(text: &str) -> Vec<MemoryEntry> {
         body.push('\n');
     }
     flush(&mut key, &mut body, &mut entries);
-    entries
+    let preamble = if preamble.trim().is_empty() {
+        String::new()
+    } else {
+        preamble.trim_end_matches(['\n', '\r']).to_string()
+    };
+    MemoryDoc { preamble, entries }
 }
 
 pub fn list_skills(scope: &Scope) -> anyhow::Result<Vec<Skill>> {
@@ -419,6 +585,7 @@ pub fn list_skills(scope: &Scope) -> anyhow::Result<Vec<Skill>> {
 /// `user_kiln` is the kiln config directory. Project scope ignores it and uses `scope`'s root.
 pub fn list_skills_at(user_kiln: &Path, scope: &Scope) -> anyhow::Result<Vec<Skill>> {
     let dir = skills_dir(user_kiln, scope);
+    ensure_safe_subpath(scope_root(user_kiln, scope), &dir, true)?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -451,6 +618,7 @@ pub fn read_skill(scope: &Scope, slug: &str) -> anyhow::Result<Skill> {
 
 pub fn read_skill_at(user_kiln: &Path, scope: &Scope, slug: &str) -> anyhow::Result<Skill> {
     let path = skill_file(user_kiln, scope, slug)?;
+    ensure_safe_subpath(scope_root(user_kiln, scope), &path, false)?;
     if !is_regular_file(&path) {
         bail!("skill {slug} not found");
     }
@@ -463,6 +631,7 @@ pub fn create_skill(scope: &Scope, slug: &str, draft: &SkillDraft) -> anyhow::Re
 
 pub fn create_skill_at(user_kiln: &Path, scope: &Scope, slug: &str, draft: &SkillDraft) -> anyhow::Result<Skill> {
     let path = skill_file(user_kiln, scope, slug)?;
+    ensure_safe_subpath(scope_root(user_kiln, scope), &path, false)?;
     write_new_skill(&path, slug, draft)
 }
 
@@ -475,6 +644,7 @@ pub fn patch_skill(scope: &Scope, slug: &str, patch: &SkillPatch) -> anyhow::Res
 
 pub fn patch_skill_at(user_kiln: &Path, scope: &Scope, slug: &str, patch: &SkillPatch) -> anyhow::Result<Skill> {
     let path = skill_file(user_kiln, scope, slug)?;
+    ensure_safe_subpath(scope_root(user_kiln, scope), &path, false)?;
     if !is_regular_file(&path) {
         if matches!(patch.body, BodyPatch::ReplaceExact { .. }) {
             bail!("cannot replace text in missing skill {slug}");
@@ -512,6 +682,7 @@ pub fn delete_skill(scope: &Scope, slug: &str) -> anyhow::Result<bool> {
 
 pub fn delete_skill_at(user_kiln: &Path, scope: &Scope, slug: &str) -> anyhow::Result<bool> {
     let path = skill_file(user_kiln, scope, slug)?;
+    ensure_safe_subpath(scope_root(user_kiln, scope), &path, false)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {
             if let Some(dir) = path.parent() {
@@ -525,13 +696,20 @@ pub fn delete_skill_at(user_kiln: &Path, scope: &Scope, slug: &str) -> anyhow::R
 }
 
 /// `name: description (path)` lines. Bodies stay on disk until a skill is read.
+///
+/// Project skills render relative to `.kiln/skills/...` and paths under `$HOME` render with `~/...`
+/// so absolute home directories / usernames are not exposed into prompts or logs.
 pub fn format_skills_index(skills: &[Skill]) -> String {
+    format_skills_index_with_home(skills, dirs::home_dir().as_deref())
+}
+
+fn format_skills_index_with_home(skills: &[Skill], home: Option<&Path>) -> String {
     skills
         .iter()
         .map(|skill| {
             let name = if skill.name.is_empty() { skill.slug.as_str() } else { skill.name.as_str() };
             let desc = truncate_chars(&collapse_ws(&skill.description), 160);
-            let path = skill.path.display();
+            let path = format_skill_path(&skill.path, home);
             if desc.is_empty() {
                 format!("{name}: ({path})")
             } else {
@@ -540,6 +718,40 @@ pub fn format_skills_index(skills: &[Skill]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn format_skill_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(rel) = relative_project_skill_path(path) {
+        return rel;
+    }
+    tilde_path(path, home)
+}
+
+fn relative_project_skill_path(path: &Path) -> Option<String> {
+    let comps: Vec<_> = path.components().collect();
+    if comps.len() >= 4 {
+        let tail = &comps[comps.len() - 4..];
+        if matches!(tail[0], std::path::Component::Normal(s) if s == ".kiln")
+            && matches!(tail[1], std::path::Component::Normal(s) if s == "skills")
+            && matches!(tail[3], std::path::Component::Normal(s) if s == "SKILL.md")
+        {
+            let rel: PathBuf = tail.iter().collect();
+            return Some(rel.display().to_string());
+        }
+    }
+    None
+}
+
+fn tilde_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home
+        && let Ok(rel) = path.strip_prefix(home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -604,7 +816,7 @@ fn write_new_skill(path: &Path, slug: &str, draft: &SkillDraft) -> anyhow::Resul
     if draft.name.trim().is_empty() {
         bail!("skill name is empty");
     }
-    if path.exists() {
+    if std::fs::symlink_metadata(path).is_ok() {
         bail!("skill {slug} already exists");
     }
     let doc = SkillDoc {
@@ -627,7 +839,11 @@ fn write_new_skill(path: &Path, slug: &str, draft: &SkillDraft) -> anyhow::Resul
 }
 
 fn write_skill_doc(path: &Path, doc: &SkillDoc) -> anyhow::Result<()> {
-    atomic_write(path, serialize_skill_md(doc).as_bytes(), 0o644)
+    let text = serialize_skill_md(doc);
+    if text.len() > MAX_SKILL_BYTES {
+        bail!("skill is {} bytes, over the {MAX_SKILL_BYTES} byte cap", text.len());
+    }
+    atomic_write(path, text.as_bytes(), 0o600)
 }
 
 fn load_skill(path: &Path, slug: &str) -> anyhow::Result<Skill> {
@@ -876,7 +1092,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     let tmp = parent.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let write_tmp = (|| -> anyhow::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -884,16 +1100,16 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
         }
         let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         #[cfg(not(unix))]
         {
             let _ = mode;
         }
+        file.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_tmp {
@@ -903,6 +1119,17 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent)
+            .with_context(|| format!("opening {} for sync", parent.display()))?;
+        if let Err(e) = dir.sync_all()
+            && e.kind() != std::io::ErrorKind::Unsupported
+            && e.raw_os_error() != Some(22)
+        {
+            return Err(e).with_context(|| format!("syncing {}", parent.display()));
+        }
     }
     Ok(())
 }
@@ -1092,8 +1319,16 @@ mod tests {
         let listed = list_skills_at(&config, &scope).unwrap();
         assert_eq!(listed.len(), 1);
         let index = format_skills_index(&listed);
-        assert_eq!(index, format!("Review: Look: carefully ({})", created.path.display()));
+        assert_eq!(index, "Review: Look: carefully (.kiln/skills/review/SKILL.md)");
         assert!(!index.contains("Do the thing"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&created.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let user_mode = std::fs::metadata(&user_skill.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(user_mode, 0o600);
+        }
 
         let block = "\
 ---
@@ -1189,5 +1424,154 @@ Inspect input.
         assert!(err.to_string().contains("2 times"), "{err}");
         assert_eq!(read_skill_at(&config, &scope, "notes").unwrap().body, "alpha alpha");
         assert!(patch_skill_at(&config, &scope, "missing", &SkillPatch::default()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intermediate_symlinks_are_rejected_for_skills_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Intermediate .kiln symlink in project root.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".kiln")).unwrap();
+        let scope = project(&repo);
+        let config = dir.path().join("config");
+
+        assert!(create_skill_at(&config, &scope, "review", &draft("body")).is_err());
+        assert!(patch_skill_at(
+            &config,
+            &scope,
+            "review",
+            &SkillPatch { body: BodyPatch::Overwrite("x".into()), ..SkillPatch::default() }
+        ).is_err());
+        assert!(list_skills_at(&config, &scope).is_err());
+        assert!(read_skill_at(&config, &scope, "review").is_err());
+        assert!(delete_skill_at(&config, &scope, "review").is_err());
+        assert!(!outside.join("skills").exists());
+
+        // Symlinked memory directory and USER.md file.
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("memory")).unwrap();
+        let proj = Scope::Project { id: "kiln".into(), root: repo };
+        assert!(upsert_memory_at(&data, &proj, "k", "v").is_err());
+        assert!(read_memory_at(&data, &proj).is_err());
+        assert!(remove_memory_at(&data, &proj, "k").is_err());
+        assert!(!outside.join("kiln.md").exists());
+
+        std::fs::write(outside.join("secret.md"), "## secret\n\nleak\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), data.join("USER.md")).unwrap();
+        assert!(read_memory_at(&data, &Scope::User).is_err());
+        assert!(upsert_memory_at(&data, &Scope::User, "k", "v").is_err());
+    }
+
+    #[test]
+    fn preamble_is_preserved_across_upserts_and_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let path = memory_path(data, &Scope::User);
+        std::fs::write(&path, "# Hand-written notes\n\nKeep me intact.\n").unwrap();
+
+        upsert_memory_at(data, &Scope::User, "likes", "rust").unwrap();
+        upsert_memory_at(data, &Scope::User, "stack", "ratatui").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("# Hand-written notes\n\nKeep me intact.\n\n## likes\n"));
+        assert_eq!(list_memory_at(data, &Scope::User).unwrap(), vec!["likes", "stack"]);
+
+        // Re-upserting is idempotent on the preamble (no blank line growth).
+        upsert_memory_at(data, &Scope::User, "likes", "rust 2024").unwrap();
+        let content2 = std::fs::read_to_string(&path).unwrap();
+        assert!(content2.starts_with("# Hand-written notes\n\nKeep me intact.\n\n## likes\n\nrust 2024\n"));
+
+        // Removing all structured entries keeps the hand-written preamble file.
+        assert!(remove_memory_at(data, &Scope::User, "likes").unwrap());
+        assert!(remove_memory_at(data, &Scope::User, "stack").unwrap());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Hand-written notes\n\nKeep me intact.\n");
+        assert!(read_memory_at(data, &Scope::User).unwrap().is_empty());
+    }
+
+    #[test]
+    fn skill_byte_cap_is_enforced_on_create_and_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let scope = Scope::User;
+
+        let too_big = "x".repeat(MAX_SKILL_BYTES);
+        let err = create_skill_at(&config, &scope, "huge", &draft(&too_big)).unwrap_err();
+        assert!(err.to_string().contains("32768"), "{err}");
+        assert!(!config.join("skills/huge/SKILL.md").exists());
+
+        create_skill_at(&config, &scope, "small", &draft("ok body")).unwrap();
+        let before = std::fs::read(config.join("skills/small/SKILL.md")).unwrap();
+        let err = patch_skill_at(
+            &config,
+            &scope,
+            "small",
+            &SkillPatch {
+                body: BodyPatch::Overwrite(too_big),
+                ..SkillPatch::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("32768"), "{err}");
+        assert_eq!(std::fs::read(config.join("skills/small/SKILL.md")).unwrap(), before);
+        assert_no_tmp(dir.path());
+    }
+
+    #[test]
+    fn concurrent_upserts_preserve_all_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let threads = 12;
+        std::thread::scope(|s| {
+            for i in 0..threads {
+                let data = &data;
+                s.spawn(move || {
+                    upsert_memory_at(data, &Scope::User, &format!("k{i:02}"), &format!("val{i}")).unwrap();
+                });
+            }
+        });
+        let keys = list_memory_at(&data, &Scope::User).unwrap();
+        assert_eq!(keys.len(), threads);
+        for i in 0..threads {
+            assert!(keys.contains(&format!("k{i:02}")), "missing key k{i:02}");
+        }
+        assert!(!data.join(".USER.md.lock").exists());
+        assert_no_tmp(&data);
+    }
+
+    #[test]
+    fn format_skills_index_hides_home_directory() {
+        let home = Path::new("/Users/secretuser");
+        let skills = vec![
+            Skill {
+                slug: "review".into(),
+                name: "Review".into(),
+                description: "Repo skill".into(),
+                tags: vec![],
+                version: 1,
+                body: String::new(),
+                path: PathBuf::from("/Users/secretuser/work/my-repo/.kiln/skills/review/SKILL.md"),
+            },
+            Skill {
+                slug: "ship".into(),
+                name: "Ship".into(),
+                description: "User skill".into(),
+                tags: vec![],
+                version: 1,
+                body: String::new(),
+                path: PathBuf::from("/Users/secretuser/.config/kiln/skills/ship/SKILL.md"),
+            },
+        ];
+        let rendered = format_skills_index_with_home(&skills, Some(home));
+        assert!(!rendered.contains("secretuser"), "{rendered}");
+        assert_eq!(
+            rendered,
+            "Review: Repo skill (.kiln/skills/review/SKILL.md)\nShip: User skill (~/.config/kiln/skills/ship/SKILL.md)"
+        );
     }
 }

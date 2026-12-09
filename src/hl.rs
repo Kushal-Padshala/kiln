@@ -111,7 +111,7 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
         // Merge with the previous span when the style matches.
         if let Some(last) = out.last_mut() {
             if last.style == st {
-                last.content = format!("{}{}", last.content, s).into();
+                last.content.to_mut().push_str(s);
                 return;
             }
         }

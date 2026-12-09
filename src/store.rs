@@ -10,6 +10,39 @@ use serde::{Deserialize, Serialize};
 use crate::app::{Block, ThreadMeta, ToolState};
 use crate::provider::Kind;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub id: i64,
+    pub name: String,
+    pub cwd: Option<PathBuf>,
+    pub collapsed: bool,
+}
+
+pub(crate) fn project_contains(dir: &Path, cwd: &Path) -> bool {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if cwd.starts_with(&dir) {
+        return !cwd.ancestors().take_while(|p| *p != dir).any(|p| p.join(".git").exists());
+    }
+    // Linked git worktrees (e.g. `wt` rooms) live outside the main checkout.
+    cwd.ancestors().find_map(|p| {
+        let g = p.join(".git");
+        if g.is_dir() {
+            return Some(None);
+        }
+        if !g.is_file() {
+            return None;
+        }
+        let main = std::fs::read_to_string(&g).ok().and_then(|s| {
+            let rel = s.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = p.join(rel);
+            let wt = gitdir.parent()?;
+            (wt.file_name()? == "worktrees").then(|| wt.parent()?.parent().map(Path::to_path_buf)).flatten()
+        });
+        Some(main.map(|m| m.canonicalize().unwrap_or(m)))
+    }).flatten().is_some_and(|main| main == dir)
+}
+
 /// A transcript search match returned from the store or live in-memory threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -72,6 +105,22 @@ pub struct LessonEntry {
     pub at: i64,
 }
 
+/// Maximum UTF-8 byte length kept for any single harness text field on adoption.
+pub const MAX_COMPONENT_BYTES: usize = 16_384;
+/// Maximum number of reflected lessons retained inside a harness bundle (newest kept).
+pub const MAX_LESSONS: usize = 32;
+
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
 /// Multi-component harness for one project. JSON in `recipes.instructions`, snapshotted in `harness_history`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
@@ -83,6 +132,31 @@ pub struct HarnessBundle {
     pub skills_index: String,
     pub meta_prompt: String,
     pub lessons: Vec<LessonEntry>,
+}
+
+impl HarnessBundle {
+    /// Enforce per-field byte caps and retain at most the newest `MAX_LESSONS` entries.
+    pub fn enforce_caps(&mut self) {
+        for field in [
+            &mut self.instructions,
+            &mut self.tool_guidance,
+            &mut self.guardrails,
+            &mut self.subagent_policy,
+            &mut self.skills_index,
+            &mut self.meta_prompt,
+        ] {
+            truncate_utf8_bytes(field, MAX_COMPONENT_BYTES);
+        }
+        if self.lessons.len() > MAX_LESSONS {
+            let drop_count = self.lessons.len() - MAX_LESSONS;
+            self.lessons.drain(..drop_count);
+        }
+        for entry in &mut self.lessons {
+            truncate_utf8_bytes(&mut entry.task, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut entry.verdict, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut entry.lesson, MAX_COMPONENT_BYTES);
+        }
+    }
 }
 
 const HARNESS_HISTORY_SQL: &str = "CREATE TABLE IF NOT EXISTS harness_history(
@@ -133,7 +207,7 @@ impl Store {
     }
 
     pub fn at(path: PathBuf) -> anyhow::Result<Store> {
-        let db = Connection::open(&path)?;
+        let mut db = Connection::open(&path)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -198,6 +272,21 @@ impl Store {
             db.execute_batch(HARNESS_HISTORY_SQL)?;
             db.execute_batch("PRAGMA user_version = 11")?;
         }
+        if v < 12 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < 12 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS folders(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                        cwd TEXT, collapsed INTEGER NOT NULL DEFAULT 0);
+                     ALTER TABLE threads ADD COLUMN folder INTEGER;
+                     CREATE INDEX IF NOT EXISTS threads_folder ON threads(folder) WHERE folder IS NOT NULL;
+                     PRAGMA user_version = 12;",
+                )?;
+            }
+            tx.commit()?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
@@ -207,6 +296,75 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn folders(&self) -> anyhow::Result<Vec<Folder>> {
+        let mut q = self.db.prepare("SELECT id,name,cwd,collapsed FROM folders ORDER BY id")?;
+        let rows = q.query_map([], |r| Ok(Folder {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            cwd: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            collapsed: r.get(3)?,
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn add_folder(&self, name: &str, cwd: Option<&Path>) -> anyhow::Result<i64> {
+        self.db.execute("INSERT INTO folders(name,cwd) VALUES (?1,?2)", params![name, cwd.map(Path::to_string_lossy)])?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn collect_project_chats(&mut self, folder: i64) -> anyhow::Result<Vec<u64>> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dir: String = tx.query_row("SELECT cwd FROM folders WHERE id=?1 AND cwd IS NOT NULL", [folder], |r| r.get(0))?;
+        let dir = Path::new(&dir);
+        let mut ids = Vec::new();
+        {
+            let mut q = tx.prepare(
+                "SELECT id,cwd FROM threads WHERE parent IS NULL AND folder IS NULL AND COALESCE(archived,0)=0 AND cwd IS NOT NULL",
+            )?;
+            for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, cwd) = row?;
+                if project_contains(dir, Path::new(&cwd)) {
+                    ids.push(id);
+                }
+            }
+        }
+        {
+            let mut update = tx.prepare("UPDATE threads SET folder=?1 WHERE id=?2")?;
+            for &id in &ids {
+                update.execute(params![folder, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids.into_iter().map(|id| id as u64).collect())
+    }
+
+    pub fn update_folder(&self, f: &Folder) -> anyhow::Result<()> {
+        let n = self.db.execute(
+            "UPDATE folders SET name=?2,cwd=?3,collapsed=?4 WHERE id=?1",
+            params![f.id, f.name, f.cwd.as_deref().map(Path::to_string_lossy), f.collapsed],
+        )?;
+        anyhow::ensure!(n == 1, "folder no longer exists");
+        Ok(())
+    }
+
+    pub fn remove_folder(&mut self, id: i64) -> anyhow::Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE threads SET folder=NULL WHERE folder=?1", [id])?;
+        tx.execute("DELETE FROM folders WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_room_folder(&self, room: u64, folder: Option<i64>) -> anyhow::Result<()> {
+        let n = self.db.execute(
+            "UPDATE threads SET folder=?2 WHERE id=?1 AND parent IS NULL
+             AND (?2 IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id=?2))",
+            params![room as i64, folder],
+        )?;
+        anyhow::ensure!(n == 1, "room or folder no longer exists");
+        Ok(())
     }
 
     pub fn handoff(&self, id: u64) -> Option<String> {
@@ -258,18 +416,22 @@ impl Store {
         lesson: &str,
         source: &str,
     ) -> anyhow::Result<Option<i64>> {
-        let json = serde_json::to_string(bundle)?;
+        let mut capped = bundle.clone();
+        capped.enforce_caps();
+        let mut capped_lesson = lesson.to_string();
+        truncate_utf8_bytes(&mut capped_lesson, MAX_COMPONENT_BYTES);
+        let json = serde_json::to_string(&capped)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         let tx = self.db.unchecked_transaction()?;
         let changed = if expected_rev == 0 {
             tx.execute(
                 "INSERT OR IGNORE INTO recipes(project,instructions,lesson,revision) VALUES (?1,?2,?3,1)",
-                params![project, json, lesson],
+                params![project, json, capped_lesson],
             )?
         } else {
             tx.execute(
                 "UPDATE recipes SET instructions=?2,lesson=?3,revision=revision+1 WHERE project=?1 AND revision=?4",
-                params![project, json, lesson, expected_rev],
+                params![project, json, capped_lesson, expected_rev],
             )?
         };
         if changed != 1 {
@@ -278,27 +440,36 @@ impl Store {
         let new_rev: i64 = tx.query_row("SELECT revision FROM recipes WHERE project=?1", [project], |r| r.get(0))?;
         tx.execute(
             "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![project, new_rev, json, lesson, source, now],
+            params![project, new_rev, json, capped_lesson, source, now],
         )?;
         tx.commit()?;
         Ok(Some(new_rev))
     }
 
     /// Newest snapshots first: `(revision, bundle, lesson, source, at)`.
+    /// Corrupt JSON rows are skipped so one damaged snapshot does not break history queries.
     pub fn harness_history(&self, project: &str, limit: usize) -> anyhow::Result<Vec<(i64, HarnessBundle, String, String, i64)>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.db.prepare(
-            "SELECT revision,bundle,lesson,source,at FROM harness_history WHERE project=?1 ORDER BY revision DESC LIMIT ?2",
+            "SELECT revision,bundle,lesson,source,at FROM harness_history WHERE project=?1 ORDER BY revision DESC",
         )?;
-        let rows = stmt.query_map(params![project, limit], |r| {
+        let rows = stmt.query_map(params![project], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (revision, raw, lesson, source, at) = row?;
-            let bundle: HarnessBundle = serde_json::from_str(&raw)
-                .with_context(|| format!("harness history {project}@{revision} is corrupt"))?;
+            let Ok((revision, raw, lesson, source, at)) = row else {
+                continue;
+            };
+            let Ok(bundle) = serde_json::from_str::<HarnessBundle>(&raw) else {
+                continue;
+            };
             out.push((revision, bundle, lesson, source, at));
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -321,15 +492,24 @@ impl Store {
 
     /// Write the thread row, and blocks from index `from` on (`None`: row only).
     pub fn save(&mut self, m: &ThreadMeta, blocks: &[Block], from: Option<usize>) -> anyhow::Result<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        self.save_at(m, blocks, from, now)
+    }
+
+    pub fn save_at(&mut self, m: &ThreadMeta, blocks: &[Block], from: Option<usize>, updated: u64) -> anyhow::Result<()> {
         let tx = self.db.transaction()?;
         let acp = match &m.kind {
             Kind::Acp { cmd, .. } => Some(serde_json::to_string(cmd)?),
             _ => None,
         };
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        let ts = if updated > 0 {
+            updated as i64
+        } else {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
+        };
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26))",
             params![
                 m.id as i64,
                 m.title,
@@ -340,7 +520,7 @@ impl Store {
                 m.branch,
                 m.session,
                 m.bili as i64,
-                now,
+                ts,
                 m.effort,
                 m.spend,
                 m.tokens as i64,
@@ -355,7 +535,8 @@ impl Store {
                 m.python as i64,
                 m.native as i64,
                 m.standing.as_ref().and_then(|d| serde_json::to_string(d).ok()),
-                m.helper as i64
+                m.helper as i64,
+                m.folder
             ],
         )?;
         if let Some(from) = from {
@@ -392,10 +573,13 @@ impl Store {
         Ok(())
     }
 
-    /// The 40 most recent rooms and their lanes (metadata and last-changed time;
-    /// blocks load lazily).
+    /// Folder rooms plus the 40 most recent rooms, with their lanes (blocks load lazily).
     pub fn load(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
-        self.load_where("SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 40", [])
+        self.load_where(
+            "SELECT id FROM (SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC, id DESC LIMIT 40)
+             UNION SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0 AND folder IS NOT NULL",
+            [],
+        )
     }
 
     /// One room and its lanes (restoring it from the archive).
@@ -439,8 +623,8 @@ impl Store {
     fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(&format!(
             "WITH top AS ({top})
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper
-             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC"
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder
+             FROM threads WHERE id IN top OR parent IN top ORDER BY updated DESC, id DESC"
         ))?;
         let mut out: Vec<(ThreadMeta, u64)> = q
             .query_map(p, |r| {
@@ -475,6 +659,7 @@ impl Store {
                     native: r.get::<_, Option<i64>>(22)?.is_some_and(|a| a != 0),
                     standing: r.get::<_, Option<String>>(23)?.and_then(|j| serde_json::from_str(&j).ok()),
                     helper: r.get::<_, Option<i64>>(24)?.is_some_and(|a| a != 0),
+                    folder: r.get(25)?,
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
             .collect::<Result<_, _>>()?;
@@ -873,7 +1058,7 @@ mod tests {
         assert_eq!(obj.tool_guidance, "");
         assert_eq!(store.load_harness("missing").unwrap(), None);
         let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 11);
+        assert_eq!(v, 12);
     }
 
     #[test]
@@ -934,6 +1119,97 @@ mod tests {
     }
 
     #[test]
+    fn adopt_harness_enforces_component_and_lesson_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("capped.db")).unwrap();
+
+        // Include multi-byte UTF-8 characters crossing the byte limit boundary.
+        let giant_utf8 = "é".repeat(MAX_COMPONENT_BYTES);
+        let lessons: Vec<LessonEntry> = (1..=45)
+            .map(|i| LessonEntry {
+                revision: i,
+                task: format!("task {i}"),
+                verdict: "ADOPT".into(),
+                lesson: format!("lesson {i}: {}", "x".repeat(MAX_COMPONENT_BYTES + 200)),
+                score: Some(1.0),
+                at: i,
+            })
+            .collect();
+        let big = HarnessBundle {
+            instructions: giant_utf8.clone(),
+            tool_guidance: giant_utf8.clone(),
+            guardrails: giant_utf8.clone(),
+            subagent_policy: giant_utf8.clone(),
+            skills_index: giant_utf8.clone(),
+            meta_prompt: giant_utf8,
+            lessons,
+        };
+
+        assert_eq!(store.adopt_harness("p", 0, &big, &"y".repeat(MAX_COMPONENT_BYTES + 500), "evolve").unwrap(), Some(1));
+        let (loaded, rev) = store.load_harness("p").unwrap().unwrap();
+        assert_eq!(rev, 1);
+        for field in [
+            &loaded.instructions,
+            &loaded.tool_guidance,
+            &loaded.guardrails,
+            &loaded.subagent_policy,
+            &loaded.skills_index,
+            &loaded.meta_prompt,
+        ] {
+            assert!(field.len() <= MAX_COMPONENT_BYTES);
+            assert!(field.len() >= MAX_COMPONENT_BYTES - 2);
+        }
+        assert_eq!(loaded.lessons.len(), MAX_LESSONS);
+        // Oldest 13 dropped; newest 32 (14..=45) retained in order.
+        assert_eq!(loaded.lessons.first().unwrap().revision, 14);
+        assert_eq!(loaded.lessons.last().unwrap().revision, 45);
+        assert_eq!(loaded.lessons.last().unwrap().lesson.len(), MAX_COMPONENT_BYTES);
+
+        let (_, stored_lesson, _) = store.recipe("p").unwrap().unwrap();
+        assert_eq!(stored_lesson.len(), MAX_COMPONENT_BYTES);
+    }
+
+    #[test]
+    fn harness_history_skips_corrupt_json_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("corrupt_history.db")).unwrap();
+
+        let v1 = sample_bundle("rev one");
+        let v4 = sample_bundle("rev four");
+        assert_eq!(store.adopt_harness("p", 0, &v1, "l1", "compare").unwrap(), Some(1));
+
+        // Inject corrupt JSON and wrong-schema JSON rows directly into harness_history.
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        conn.execute(
+            "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params!["p", 2, "{not valid json", "l2", "evolve", 100],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO harness_history(project,revision,bundle,lesson,source,at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params!["p", 3, r#"{"instructions": 12345}"#, "l3", "evolve", 101],
+        ).unwrap();
+        conn.execute(
+            "UPDATE recipes SET revision=3 WHERE project=?1",
+            params!["p"],
+        ).unwrap();
+        assert_eq!(store.adopt_harness("p", 3, &v4, "l4", "compare").unwrap(), Some(4));
+
+        let history = store.harness_history("p", 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].0, 4);
+        assert_eq!(history[0].1, v4);
+        assert_eq!(history[1].0, 1);
+        assert_eq!(history[1].1, v1);
+
+        // Limit still returns up to `limit` valid rows even when corrupt rows appear between them.
+        let limited = store.harness_history("p", 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].0, 4);
+        assert_eq!(limited[1].0, 1);
+        assert!(store.harness_history("p", 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn archived_worktrees_returns_cwd_and_branch() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::at(dir.path().join("arch.db")).unwrap();
@@ -963,6 +1239,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         store.save(&m, &[], None).unwrap();
         assert!(store.archived_worktrees().unwrap().is_empty());
@@ -1005,6 +1282,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -1044,6 +1322,7 @@ mod tests {
             native: false,
             standing: Some(crate::standing::Standing::new("watch CI".into(), 1800, 5)),
             helper: true,
+            folder: None,
             drive: crate::drive::parse_goal("x3 green build check: true").ok(),
         };
         let blocks = vec![
@@ -1126,6 +1405,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         }
     }
 
@@ -1230,5 +1510,98 @@ mod tests {
         let excl = s.search_excluding("oauth", &[1, 4], 20).unwrap();
         assert_eq!(excl.len(), 1);
         assert_eq!(excl[0].thread_id, 3);
+    }
+
+    #[test]
+    fn folder_migration_preserves_legacy_room_and_archived_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kiln.db");
+        let mut store = Store::at(path.clone()).unwrap();
+        let mut meta = test_meta(1, "Existing chat", None, None);
+        meta.cwd = dir.path().to_path_buf();
+        store.save_at(&meta, &[Block::User("keep this".into())], Some(0), 100).unwrap();
+        store.db.execute_batch(
+            "DROP INDEX threads_folder; ALTER TABLE threads DROP COLUMN folder;
+             DROP TABLE folders; PRAGMA user_version = 11;",
+        ).unwrap();
+        drop(store);
+
+        let store = Store::at(path.clone()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].0.folder, None);
+        assert_eq!(loaded[0].1, 100);
+        let id = store.add_folder("Final project", Some(&meta.cwd)).unwrap();
+        let mut folder = store.folders().unwrap().pop().unwrap();
+        folder.name = "Capstone".into();
+        folder.collapsed = true;
+        store.update_folder(&folder).unwrap();
+        store.set_room_folder(meta.id, Some(id)).unwrap();
+        assert_eq!(store.load().unwrap()[0].1, 100);
+        store.set_archived(meta.id, true).unwrap();
+        drop(store);
+
+        let mut store = Store::at(path).unwrap();
+        assert_eq!(store.folders().unwrap(), vec![folder]);
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.folder, Some(id));
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.cwd, meta.cwd);
+        assert!(store.load().unwrap().is_empty());
+        store.remove_folder(id).unwrap();
+        assert!(store.folders().unwrap().is_empty());
+        assert_eq!(store.archived().unwrap()[0].0, meta.id);
+        assert_eq!(store.load_room(meta.id).unwrap()[0].0.folder, None);
+        assert!(matches!(&store.blocks(meta.id).unwrap()[..], [Block::User(s)] if s == "keep this"));
+    }
+
+    #[test]
+    fn grouped_room_and_its_lanes_stay_visible_beyond_recent_room_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("kiln.db")).unwrap();
+        let folder = store.add_folder("Old work", None).unwrap();
+        for id in 1..=43 {
+            store.save_at(&test_meta(id, "Chat", None, None), &[], None, id).unwrap();
+        }
+        store.set_room_folder(1, Some(folder)).unwrap();
+        store.save_at(&test_meta(44, "Side chat", Some(1), None), &[], None, 44).unwrap();
+
+        let saved = store.load().unwrap();
+        assert_eq!(saved.len(), 42);
+        assert_eq!(saved[0].0.id, 1);
+        assert_eq!(saved[0].0.folder, Some(folder));
+        assert_eq!(saved.last().unwrap().0.parent, Some(1));
+        assert!(!saved.iter().any(|(m, _)| m.id == 2));
+    }
+
+    #[test]
+    fn project_contains_matches_linked_worktrees_only_for_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("app");
+        let sub = repo.join("sub");
+        let wt = root.join("worktrees/t1");
+        let wt_sub = wt.join("src");
+        let other = root.join("other");
+        std::fs::create_dir_all(repo.join(".git/worktrees/t1")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/t1").display())).unwrap();
+
+        assert!(project_contains(&repo, &wt));
+        assert!(project_contains(&repo, &wt_sub));
+        assert!(!project_contains(&sub, &wt));
+        assert!(!project_contains(&other, &wt));
+    }
+
+    #[test]
+    fn save_at_preserves_distinct_timestamps_and_orders_oldest_to_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::at(dir.path().join("kiln.db")).unwrap();
+        s.save_at(&test_meta(1, "Oldest", None, None), &[], None, 1_700_000_100).unwrap();
+        s.save_at(&test_meta(2, "Newest", None, None), &[], None, 1_700_000_900).unwrap();
+        s.save_at(&test_meta(3, "Middle", None, None), &[], None, 1_700_000_500).unwrap();
+
+        let loaded = s.load().unwrap();
+        let ids_and_ts: Vec<(u64, u64)> = loaded.into_iter().map(|(m, ts)| (m.id, ts)).collect();
+        assert_eq!(ids_and_ts, vec![(1, 1_700_000_100), (3, 1_700_000_500), (2, 1_700_000_900)]);
     }
 }

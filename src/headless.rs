@@ -181,7 +181,7 @@ pub fn parse_args(args: &[String]) -> Result<RunOpts, String> {
                 if n == 0 {
                     return Err("--k must be at least 1".into());
                 }
-                evolve_k = Some(n);
+                evolve_k = Some(n.clamp(1, 16));
             }
             "--mode" => {
                 let raw = next_val(flag, inline, &mut i)?;
@@ -352,6 +352,28 @@ pub enum ToolPolicy {
     Deny(String),
 }
 
+fn in_worktrees(cwd: &Path, worktrees_dir: &Path) -> bool {
+    let logical = !cwd.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && cwd.starts_with(worktrees_dir)
+        && cwd != worktrees_dir;
+    if !logical {
+        return false;
+    }
+    if let (Ok(c_cwd), Ok(c_wt)) = (std::fs::canonicalize(cwd), std::fs::canonicalize(worktrees_dir)) {
+        return c_cwd.starts_with(&c_wt) && c_cwd != c_wt;
+    }
+    true
+}
+
+fn evolve_read_only(name: &str, args: &Value) -> bool {
+    let action = args["action"].as_str().unwrap_or("").trim();
+    match name {
+        "memory_manage" => matches!(action, "read" | "list"),
+        "skill_manage" => matches!(action, "list" | "read"),
+        _ => false,
+    }
+}
+
 /// Decide whether a `kiln mcp` tool call (`tools.rs` / `integrations.rs`) is permitted in headless mode.
 pub fn check_tool_policy(
     name: &str,
@@ -369,17 +391,25 @@ pub fn check_tool_policy(
             );
         }
     }
-    if crate::tools::read_only(name) || crate::integrations::read_only(name) {
+    if crate::tools::is_read_only_call(name, args, cwd)
+        || crate::integrations::read_only(name)
+        || evolve_read_only(name, args)
+    {
         return ToolPolicy::Allow;
     }
     if let Some(st) = standing {
-        let autopilot = st.autopilot && cwd.starts_with(worktrees_dir);
+        let autopilot = st.autopilot && in_worktrees(cwd, worktrees_dir);
+        let scope_is_user = args["scope"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("user"));
         let pilot_ok = autopilot
             && match name {
                 "write" | "edit" => crate::tools::inside(cwd, args["path"].as_str().unwrap_or("/")),
                 "bash" => crate::integrations::autopilot_bash(args["command"].as_str().unwrap_or("")),
                 "github_issue_create" => !st.public,
                 "github_pr" | "linear_create" | "slack_post" => true,
+                "memory_manage" | "skill_manage" => !scope_is_user,
                 _ => false,
             };
         if pilot_ok {
@@ -671,14 +701,30 @@ fn kiln_dirs() -> (PathBuf, PathBuf) {
     (crate::store::data_dir(), crate::memory::user_kiln_dir())
 }
 
-fn evolve_write_allowed(auto: bool, standing: Option<&Standing>) -> bool {
-    auto || standing.is_some_and(|st| st.autopilot)
+fn evolve_write_allowed(
+    auto: bool,
+    standing: Option<&Standing>,
+    cwd: &Path,
+    worktrees_dir: &Path,
+    scope: Option<&str>,
+) -> Result<(), String> {
+    if auto {
+        return Ok(());
+    }
+    let is_user_scope = scope.map(str::trim).is_some_and(|s| s.eq_ignore_ascii_case("user"));
+    if standing.is_some_and(|st| st.autopilot) && in_worktrees(cwd, worktrees_dir) {
+        if is_user_scope {
+            return Err("on scope \"user\" denied for standing autopilot without --auto".into());
+        }
+        return Ok(());
+    }
+    Err("denied in headless mode without --auto or standing autopilot in worktrees".into())
 }
 
 fn evolve_scope(cwd: &Path, raw: Option<&str>) -> Result<crate::memory::Scope, String> {
     let scope = raw.unwrap_or("project").trim();
     let scope = if scope.is_empty() { "project" } else { scope };
-    match scope {
+    match scope.to_ascii_lowercase().as_str() {
         "user" => Ok(crate::memory::Scope::User),
         "project" => {
             let root = crate::git::root(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -728,7 +774,7 @@ impl HeadlessContext {
         }
 
         if crate::tools::NAMES.contains(&op.as_str()) || crate::integrations::NAMES.contains(&op.as_str()) {
-            let worktrees = crate::store::data_dir().join("worktrees");
+            let worktrees = self.data_dir.join("worktrees");
             match check_tool_policy(
                 &op,
                 &args,
@@ -828,10 +874,19 @@ impl HeadlessContext {
         if !read && !write {
             return json!({"error": format!("unknown {op} action {action:?}")});
         }
-        if write && !evolve_write_allowed(self.auto, self.standing.as_ref()) {
-            let reason = format!("{op} {action} denied in headless mode without --auto or standing autopilot");
-            eprintln!("[mcp] denied {op} {action}: {reason}");
-            return json!({"error": reason});
+        if write {
+            let worktrees = self.data_dir.join("worktrees");
+            if let Err(detail) = evolve_write_allowed(
+                self.auto,
+                self.standing.as_ref(),
+                &self.cwd,
+                &worktrees,
+                args["scope"].as_str(),
+            ) {
+                let reason = format!("{op} {action} {detail}");
+                eprintln!("[mcp] denied {op} {action}: {reason}");
+                return json!({"error": reason});
+            }
         }
         eprintln!("[mcp] {op} {action}");
         match self.run_evolve_action(op, action, args) {
@@ -1091,6 +1146,7 @@ fn build_spec(
         orchestrate,
         python,
         native,
+        discover: false,
     }
 }
 
@@ -1986,6 +2042,68 @@ mod tests {
             check_tool_policy("bash", &json!({"command": "cargo test"}), cwd, false, Some(&st), worktrees),
             ToolPolicy::Deny(_)
         ));
+        // Outside-cwd read/grep/glob/ls are denied without --auto and allowed with --auto.
+        assert!(matches!(
+            check_tool_policy("read", &json!({"path": "/etc/passwd"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("read", &json!({"path": "../secret.txt"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("glob", &json!({"pattern": "/*"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("glob", &json!({"pattern": "../*"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("glob", &json!({"pattern": "~/*"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("grep", &json!({"pattern": "root", "path": "/etc"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("ls", &json!({"path": "/etc"}), cwd, false, None, worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert_eq!(
+            check_tool_policy("read", &json!({"path": "/etc/passwd"}), cwd, true, None, worktrees),
+            ToolPolicy::Allow
+        );
+        assert!(matches!(
+            check_tool_policy("bash", &json!({"command": "cargo test"}), worktrees, false, Some(&st), worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        // Evolve tools: project-scoped writes pass under worktree autopilot, user-scoped and outside-worktree are denied.
+        assert_eq!(
+            check_tool_policy("memory_manage", &json!({"action": "read"}), cwd, false, None, worktrees),
+            ToolPolicy::Allow
+        );
+        assert_eq!(
+            check_tool_policy("memory_manage", &json!({"action": "upsert", "scope": "project"}), wt_cwd, false, Some(&st), worktrees),
+            ToolPolicy::AutopilotAllow
+        );
+        assert_eq!(
+            check_tool_policy("skill_manage", &json!({"action": "create", "scope": "project"}), wt_cwd, false, Some(&st), worktrees),
+            ToolPolicy::AutopilotAllow
+        );
+        assert!(matches!(
+            check_tool_policy("memory_manage", &json!({"action": "upsert", "scope": "user"}), wt_cwd, false, Some(&st), worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("skill_manage", &json!({"action": "create", "scope": "user"}), wt_cwd, false, Some(&st), worktrees),
+            ToolPolicy::Deny(_)
+        ));
+        assert!(matches!(
+            check_tool_policy("memory_manage", &json!({"action": "upsert", "scope": "project"}), cwd, false, Some(&st), worktrees),
+            ToolPolicy::Deny(_)
+        ));
     }
 
     #[test]
@@ -2258,6 +2376,11 @@ mod tests {
             }
         ));
 
+        let o = parse_args(&sv(&["--evolve", "--k", "99", "ship it"])).unwrap();
+        assert!(matches!(o.mode, Mode::Evolve { k: 16, .. }));
+        let o = parse_args(&sv(&["--evolve", "--k=42", "ship it"])).unwrap();
+        assert!(matches!(o.mode, Mode::Evolve { k: 16, .. }));
+
         assert!(parse_args(&sv(&["--evolve"])).is_err());
         assert!(parse_args(&sv(&["--k", "2", "task"])).is_err());
         assert!(parse_args(&sv(&["--mode", "parallel", "task"])).is_err());
@@ -2296,7 +2419,7 @@ mod tests {
             cards: Vec::new(),
             posted_card: false,
             kernel: None,
-            data_dir: data,
+            data_dir: data.clone(),
             user_kiln: config,
         };
 
@@ -2325,12 +2448,61 @@ mod tests {
         let mut st = Standing::new("watch".into(), 1800, 0);
         st.autopilot = true;
         ctx.standing = Some(st);
+        // Outside data_dir()/worktrees: standing autopilot must deny mutating memory/skill/file writes.
+        let denied_outside = ask(
+            &mut ctx,
+            json!({"op": "memory_manage", "action": "upsert", "scope": "project", "key": "pilot", "entry": "on"}),
+        )
+        .await;
+        assert!(denied_outside["error"].as_str().unwrap_or("").contains("--auto"), "{denied_outside}");
+        let denied_skill_outside = ask(
+            &mut ctx,
+            json!({"op": "skill_manage", "action": "create", "scope": "project", "name": "review", "description": "Check", "content": "x"}),
+        )
+        .await;
+        assert!(denied_skill_outside["error"].as_str().unwrap_or("").contains("--auto"), "{denied_skill_outside}");
+        let denied_write_outside = ask(
+            &mut ctx,
+            json!({"op": "write", "path": "out.txt", "content": "nope"}),
+        )
+        .await;
+        assert!(denied_write_outside["error"].as_str().unwrap_or("").contains("--auto"), "{denied_write_outside}");
+
+        // Inside data_dir()/worktrees: standing autopilot allows project-scoped writes, but denies scope: "user".
+        let wt_cwd = data.join("worktrees").join("room-1");
+        std::fs::create_dir_all(&wt_cwd).unwrap();
+        ctx.cwd = wt_cwd.clone();
         let remembered = ask(
             &mut ctx,
             json!({"op": "memory_manage", "action": "upsert", "scope": "project", "key": "pilot", "entry": "on"}),
         )
         .await;
         assert_eq!(remembered["text"].as_str(), Some("remembered pilot"), "{remembered}");
+        let wt_skill = ask(
+            &mut ctx,
+            json!({"op": "skill_manage", "action": "create", "scope": "project", "name": "wt-skill", "description": "Check", "content": "Look."}),
+        )
+        .await;
+        assert!(wt_skill["text"].as_str().unwrap_or("").contains("created skill wt-skill"), "{wt_skill}");
+        let wt_write = ask(
+            &mut ctx,
+            json!({"op": "write", "path": "ok.txt", "content": "inside worktree"}),
+        )
+        .await;
+        assert!(wt_write.get("error").is_none(), "{wt_write}");
+
+        for user_req in [
+            json!({"op": "memory_manage", "action": "upsert", "scope": "user", "key": "global", "entry": "bad"}),
+            json!({"op": "memory_manage", "action": "remove", "scope": "USER", "key": "global"}),
+            json!({"op": "skill_manage", "action": "create", "scope": "user", "name": "g", "description": "d", "content": "c"}),
+            json!({"op": "skill_manage", "action": "delete", "scope": "user", "name": "g"}),
+        ] {
+            let denied_user = ask(&mut ctx, user_req).await;
+            let err = denied_user["error"].as_str().unwrap_or("");
+            assert!(err.contains("user") && err.contains("--auto"), "{denied_user}");
+        }
+
+        ctx.cwd = cwd.clone();
         ctx.standing = None;
         ctx.auto = false;
         let denied = ask(

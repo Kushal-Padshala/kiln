@@ -12,6 +12,7 @@
 //!   harness `Components` and `meta_prompt` + `lesson` summary.
 
 use std::{
+    ffi::{OsStr, OsString},
     future::Future,
     path::{Path, PathBuf},
     process::Stdio,
@@ -33,9 +34,20 @@ use crate::event::{Msg, ThreadId};
 use crate::provider::Kind;
 
 pub const STAGES: [&str; 6] = ["Baseline", "Propose", "Probe", "Compose", "Replay", "Reflect"];
+pub const MAX_K: usize = 16;
 
 const FOCUS_AXES: [&str; 4] = ["instructions", "tool_guidance", "guardrails", "subagent_policy"];
 const MAX_STAGE_LEN: usize = 100_000;
+const SCRUBBED_ENV_KEYS: &[&str] = &[
+    "KILN_DATA",
+    "KILN_SOCK",
+    "KILN_ROOM",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "LINEAR_API_KEY",
+    "SLACK_BOT_TOKEN",
+    "SLACK_WEBHOOK",
+];
 
 pub enum Update {
     Started(usize),
@@ -129,9 +141,14 @@ impl Components {
         }
     }
 
+    /// Serialize all components (including `meta_prompt`) to JSON, returning any serialization error.
+    pub fn try_to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).context("serializing harness components")
+    }
+
     /// Serialize all components (including `meta_prompt`) to JSON.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+        self.try_to_json().expect("serializing harness components")
     }
 }
 
@@ -171,9 +188,12 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// Convert to the `(recipe, lesson)` payload expected by `Update::Finished`.
-    pub fn into_recipe_update(self) -> Option<(String, String)> {
-        self.adopted.then(|| (self.components.to_json(), self.lesson))
+    /// Convert to the `(recipe, lesson)` payload expected by `Update::Finished`, surfacing serialization errors.
+    pub fn try_into_recipe_update(self) -> Result<Option<(String, String)>> {
+        if !self.adopted {
+            return Ok(None);
+        }
+        Ok(Some((self.components.try_to_json()?, self.lesson)))
     }
 }
 
@@ -230,7 +250,7 @@ impl Executor for ProviderExecutor {
             Kind::Claude => call_claude(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Codex => call_codex(&req, self.model.as_deref(), self.effort.as_deref()).await,
             Kind::Agy | Kind::OpenCode | Kind::Acp { .. } => {
-                call_acp(&self.kind, &req, self.model.as_deref()).await
+                call_acp(&self.kind, &req, self.model.as_deref(), self.effort.as_deref()).await
             }
         }
     }
@@ -379,7 +399,10 @@ impl Run {
         let serial = self.serial;
         let res = self.run_with_executor(cfg, exec).await;
         let finished = match &res {
-            Ok(outcome) => Ok(outcome.clone().into_recipe_update()),
+            Ok(outcome) => outcome
+                .clone()
+                .try_into_recipe_update()
+                .map_err(|e| format!("{e:#}")),
             Err(e) => Err(format!("{e:#}")),
         };
         let _ = out.send(Msg::Experiment(id, serial, Update::Finished(finished)));
@@ -392,7 +415,7 @@ impl Run {
         cfg: Config,
         exec: Arc<E>,
     ) -> Result<Outcome> {
-        let k = cfg.k.max(1);
+        let k = cfg.k.clamp(1, MAX_K);
         let timeout = Duration::from_secs(cfg.stage_timeout_secs.max(1));
         let has_verify = cfg.verify_cmd.is_some();
         let requires_git = exec.needs_git_workspace(&self.kind);
@@ -1078,50 +1101,310 @@ fn parse_reflection_output(
     }
 }
 
-async fn call_claude(
-    req: &ExecRequest,
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> Result<ExecOutput> {
-    let mut cmd = Command::new("claude");
-    cmd.args([
-        "-p",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--no-session-persistence",
-        "--output-format",
-        "json",
-        "--system-prompt",
-        &req.instruction,
-    ]);
-    if !req.tools_enabled {
-        cmd.args(["--restricted", "--tools", ""]);
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn pid_alive(pid: i32) -> bool {
+    unsafe { libc_kill(pid, 0) == 0 }
+}
+
+/// Ensures the spawned process group (including grandchildren) is killed on timeout, error, or future drop.
+pub(crate) struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        let pgid = pid.and_then(|id| i32::try_from(id).ok()).filter(|&id| id > 0);
+        Self { pgid }
+    }
+
+    pub(crate) fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe { libc_kill(-pgid, 9) };
+        }
+        #[cfg(not(unix))]
+        {
+            self.pgid = None;
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+fn is_scrubbed_env_key(key: &OsStr) -> bool {
+    let Some(s) = key.to_str() else {
+        return false;
+    };
+    let upper = s.to_ascii_uppercase();
+    upper.starts_with("KILN_") || SCRUBBED_ENV_KEYS.contains(&upper.as_str())
+}
+
+fn scrub_env_vars<I>(vars: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter().filter(|(k, _)| !is_scrubbed_env_key(k)).collect()
+}
+
+fn scrub_env(cmd: &mut Command) {
+    cmd.env_clear();
+    cmd.envs(scrub_env_vars(std::env::vars_os()));
+}
+
+pub(crate) fn sandbox_exec_available() -> bool {
+    cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file()
+}
+
+fn escape_sbpl_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn sandbox_exec_profile(dir: &Path, extra_write_files: &[&Path]) -> Option<String> {
+    let dir_str = dir.to_str()?;
+    let mut rules = String::from(
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n    (subpath \"/tmp\")\n    (subpath \"/private/tmp\")\n    (subpath \"/dev\")",
+    );
+    rules.push_str(&format!("\n    (subpath \"{}\")", escape_sbpl_str(dir_str)));
+    if let Ok(canon) = dir.canonicalize() {
+        if canon != dir {
+            if let Some(canon_str) = canon.to_str() {
+                rules.push_str(&format!("\n    (subpath \"{}\")", escape_sbpl_str(canon_str)));
+            }
+        }
+    }
+    for path in extra_write_files {
+        if let Some(p_str) = path.to_str() {
+            rules.push_str(&format!("\n    (literal \"{}\")", escape_sbpl_str(p_str)));
+        }
+        if let Ok(canon) = path.canonicalize() {
+            if canon != *path {
+                if let Some(canon_str) = canon.to_str() {
+                    rules.push_str(&format!("\n    (literal \"{}\")", escape_sbpl_str(canon_str)));
+                }
+            }
+        }
+    }
+    rules.push(')');
+    Some(rules)
+}
+
+pub(crate) fn build_sandboxed_command<S: AsRef<OsStr>>(
+    program: &str,
+    args: &[S],
+    dir: &Path,
+    use_sandbox: bool,
+    extra_write_files: &[&Path],
+    scrub: bool,
+) -> Command {
+    let profile = if use_sandbox && sandbox_exec_available() {
+        sandbox_exec_profile(dir, extra_write_files)
     } else {
-        cmd.args(["--permission-mode", "bypassPermissions"]);
+        None
+    };
+    let mut cmd = if let Some(ref p) = profile {
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-p").arg(p).arg(program).args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    if scrub {
+        scrub_env(&mut cmd);
     }
-    if let Some(effort) = effort {
-        cmd.arg("--effort").arg(effort);
+    if profile.is_some() {
+        // Redirect TMPDIR into /tmp so sandboxed compilers/scripts do not write to /var/folders outside the workspace.
+        cmd.env("TMPDIR", "/tmp");
     }
-    if let Some(model) = model {
-        cmd.arg("--model").arg(model);
-    }
-    cmd.current_dir(&req.dir)
+    cmd
+}
+
+fn configure_child_command(cmd: &mut Command, dir: &Path) {
+    cmd.current_dir(dir)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
 
+fn combine_prompt(instruction: &str, input: &Value) -> String {
+    if instruction.trim().is_empty() {
+        input.to_string()
+    } else {
+        format!("{instruction}\n\n---\n\n{input}")
+    }
+}
+
+fn build_claude_command(
+    req: &ExecRequest,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Command {
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--strict-mcp-config".into(),
+        "--disable-slash-commands".into(),
+        "--no-session-persistence".into(),
+        "--output-format".into(),
+        "json".into(),
+        // Keep large/sensitive harness instructions off CLI argv (ps / ARG_MAX); actual instructions ride on stdin.
+        "--system-prompt".into(),
+        "Follow the instructions provided in the prompt.".into(),
+    ];
+    if !req.tools_enabled {
+        args.extend(["--restricted".into(), "--tools".into(), String::new()]);
+    } else {
+        args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+    }
+    if let Some(effort) = effort {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
+    if let Some(model) = model {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+
+    let mut cmd = build_sandboxed_command("claude", &args, &req.dir, req.tools_enabled, &[], true);
+    configure_child_command(&mut cmd, &req.dir);
+    cmd
+}
+
+fn build_codex_command(
+    req: &ExecRequest,
+    model: Option<&str>,
+    effort: Option<&str>,
+    reply_path: &Path,
+) -> Result<Command> {
+    let sandbox = if req.tools_enabled { "workspace-write" } else { "read-only" };
+    let mut args: Vec<OsString> = vec![
+        "exec".into(),
+        "--ephemeral".into(),
+        "--sandbox".into(),
+        sandbox.into(),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+        "--output-last-message".into(),
+        reply_path.as_os_str().to_os_string(),
+    ];
+    if let Some(effort) = effort {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort={}", serde_json::to_string(effort)?).into());
+    }
+    if let Some(model) = model {
+        args.push("--model".into());
+        args.push(model.into());
+    }
+    args.push("-".into());
+
+    // Codex applies its own macOS Seatbelt sandbox for `--sandbox read-only`/`workspace-write`;
+    // nesting `sandbox-exec` around `codex` fails with EPERM (`sandbox_apply: Operation not permitted`).
+    let mut cmd = build_sandboxed_command("codex", &args, &req.dir, false, &[reply_path], true);
+    configure_child_command(&mut cmd, &req.dir);
+    Ok(cmd)
+}
+
+fn build_acp_command(kind: &Kind, req: &ExecRequest) -> Result<(String, Command)> {
+    let (program, args): (&str, Vec<&str>) = match kind {
+        Kind::Agy => ("agy", vec!["acp"]),
+        Kind::OpenCode => ("opencode", vec!["acp"]),
+        Kind::Acp { name, cmd } => {
+            let (head, rest) = cmd
+                .split_first()
+                .with_context(|| format!("empty ACP command for {name}"))?;
+            (head.as_str(), rest.iter().map(String::as_str).collect())
+        }
+        _ => anyhow::bail!("not an ACP provider"),
+    };
+
+    let mut cmd = build_sandboxed_command(program, &args, &req.dir, req.tools_enabled, &[], true);
+    configure_child_command(&mut cmd, &req.dir);
+    Ok((program.to_string(), cmd))
+}
+
+async fn run_piped_command(
+    mut cmd: Command,
+    stdin_payload: &[u8],
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output> {
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("starting Claude comparison executor ({})", req.label))?;
-    let output = tokio::time::timeout(req.timeout, async {
-        let mut stdin = child.stdin.take().context("opening input")?;
-        stdin.write_all(req.input.to_string().as_bytes()).await?;
-        drop(stdin);
-        Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        .with_context(|| format!("starting {label}"))?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let mut stdin = child.stdin.take().context("opening input")?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let wait_res = tokio::time::timeout(timeout, async {
+        use tokio::io::AsyncReadExt;
+        let write_in = async {
+            let res = stdin.write_all(stdin_payload).await;
+            drop(stdin);
+            res
+        };
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                err.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (_, stdout, stderr, status) = tokio::try_join!(write_in, read_out, read_err, child.wait())?;
+        Ok::<_, anyhow::Error>(std::process::Output { status, stdout, stderr })
     })
-    .await
-    .context("stage timeout")??;
+    .await;
+
+    let output = match wait_res {
+        Ok(Ok(out)) => {
+            pg_guard.disarm();
+            out
+        }
+        Ok(Err(e)) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("stage timeout");
+        }
+    };
 
     ensure!(
         output.status.success(),
@@ -1129,6 +1412,19 @@ async fn call_claude(
         output.status,
         String::from_utf8_lossy(&output.stderr).chars().take(400).collect::<String>()
     );
+    Ok(output)
+}
+
+async fn call_claude(
+    req: &ExecRequest,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<ExecOutput> {
+    let cmd = build_claude_command(req, model, effort);
+    let payload = combine_prompt(&req.instruction, &req.input);
+    let label = format!("Claude comparison executor ({})", req.label);
+    let output = run_piped_command(cmd, payload.as_bytes(), req.timeout, &label).await?;
+
     let reply: Value = serde_json::from_slice(&output.stdout).context("reading Claude result")?;
     ensure!(reply["is_error"] != true, "Claude reported an error: {}", reply["result"]);
     let text = reply["result"].as_str().context("missing Claude result")?.trim().to_owned();
@@ -1142,51 +1438,11 @@ async fn call_codex(
     effort: Option<&str>,
 ) -> Result<ExecOutput> {
     let reply_file = tempfile::NamedTempFile::new()?;
-    let sandbox = if req.tools_enabled { "workspace-write" } else { "read-only" };
-    let mut cmd = Command::new("codex");
-    cmd.args([
-        "exec",
-        "--ephemeral",
-        "--sandbox",
-        sandbox,
-        "-c",
-        "approval_policy=\"never\"",
-        "-c",
-        &format!("developer_instructions={}", serde_json::to_string(&req.instruction)?),
-        "--output-last-message",
-    ])
-    .arg(reply_file.path());
-    if let Some(effort) = effort {
-        cmd.args(["-c", &format!("model_reasoning_effort={}", serde_json::to_string(effort)?)]);
-    }
-    if let Some(model) = model {
-        cmd.arg("--model").arg(model);
-    }
-    cmd.arg("-")
-        .current_dir(&req.dir)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let cmd = build_codex_command(req, model, effort, reply_file.path())?;
+    let payload = combine_prompt(&req.instruction, &req.input);
+    let label = format!("Codex comparison executor ({})", req.label);
+    let _output = run_piped_command(cmd, payload.as_bytes(), req.timeout, &label).await?;
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("starting Codex comparison executor ({})", req.label))?;
-    let output = tokio::time::timeout(req.timeout, async {
-        let mut stdin = child.stdin.take().context("opening input")?;
-        stdin.write_all(req.input.to_string().as_bytes()).await?;
-        drop(stdin);
-        Ok::<_, anyhow::Error>(child.wait_with_output().await?)
-    })
-    .await
-    .context("stage timeout")??;
-
-    ensure!(
-        output.status.success(),
-        "Executor exited {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).chars().take(400).collect::<String>()
-    );
     let text = tokio::fs::read_to_string(reply_file.path()).await?.trim().to_owned();
     Ok(ExecOutput { text, cost: 0.0 })
 }
@@ -1199,39 +1455,46 @@ async fn send_acp_json(stdin: &mut tokio::process::ChildStdin, val: Value) -> Re
     Ok(())
 }
 
-async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result<ExecOutput> {
-    let (program, args): (&str, Vec<&str>) = match kind {
-        Kind::Agy => ("agy", vec!["acp"]),
-        Kind::OpenCode => ("opencode", vec!["acp"]),
-        Kind::Acp { name, cmd } => {
-            let (head, rest) = cmd
-                .split_first()
-                .with_context(|| format!("empty ACP command for {name}"))?;
-            (head.as_str(), rest.iter().map(String::as_str).collect())
-        }
-        _ => anyhow::bail!("not an ACP provider"),
-    };
+async fn send_acp_prompt(
+    stdin: &mut tokio::process::ChildStdin,
+    id: i64,
+    session_id: &str,
+    prompt_text: &str,
+) -> Result<()> {
+    send_acp_json(
+        stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": prompt_text }]
+            }
+        }),
+    )
+    .await
+}
 
-    let mut cmd = Command::new(program);
-    cmd.args(&args)
-        .current_dir(&req.dir)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn acp_thought_config(options: &[Value]) -> Option<(&str, Option<&str>)> {
+    options
+        .iter()
+        .find(|o| o["category"] == "thought_level" || o["id"] == "thought_level")
+        .map(|o| (o["id"].as_str().unwrap_or("thought_level"), o["currentValue"].as_str()))
+}
 
+async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>, effort: Option<&str>) -> Result<ExecOutput> {
+    let (program, mut cmd) = build_acp_command(kind, req)?;
     let mut child = cmd
         .spawn()
         .with_context(|| format!("starting ACP executor `{program}` ({})", req.label))?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
     let mut stdin = child.stdin.take().context("opening ACP stdin")?;
     let stdout = child.stdout.take().context("opening ACP stdout")?;
+    let _stderr = child.stderr.take();
     let mut lines = BufReader::new(stdout).lines();
 
-    let combined_prompt = if req.instruction.trim().is_empty() {
-        req.input.to_string()
-    } else {
-        format!("{}\n\n---\n\n{}", req.instruction, req.input)
-    };
+    let combined_prompt = combine_prompt(&req.instruction, &req.input);
 
     let result = tokio::time::timeout(req.timeout, async {
         let mut next_id = 1i64;
@@ -1255,7 +1518,12 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
         .await?;
 
         let mut session_req_id: Option<i64> = None;
+        let mut config_req_id: Option<i64> = None;
+        let mut thought_req_id: Option<i64> = None;
         let mut prompt_req_id: Option<i64> = None;
+        let mut session_id: Option<String> = None;
+        let mut config_options: Vec<Value> = Vec::new();
+        let mut saw_prompt_done = false;
         let mut answer = String::new();
 
         while let Some(line) = lines.next_line().await? {
@@ -1289,9 +1557,14 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                         .as_str()
                         .context("ACP session/new missing sessionId")?
                         .to_string();
+                    session_id = Some(s.clone());
+                    if let Some(opts) = v["result"]["configOptions"].as_array() {
+                        config_options = opts.clone();
+                    }
                     if let Some(m) = model {
                         let cfg_id = next_id;
                         next_id += 1;
+                        config_req_id = Some(cfg_id);
                         send_acp_json(
                             &mut stdin,
                             json!({
@@ -1302,24 +1575,60 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
                             }),
                         )
                         .await?;
+                    } else if let Some((cid, current)) = effort.and_then(|e| acp_thought_config(&config_options).filter(|(_, cur)| *cur != Some(e))) {
+                        let _ = current;
+                        let cfg_id = next_id;
+                        next_id += 1;
+                        thought_req_id = Some(cfg_id);
+                        send_acp_json(
+                            &mut stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": cfg_id,
+                                "method": "session/set_config_option",
+                                "params": { "sessionId": s, "configId": cid, "value": effort.unwrap() }
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        let pid = next_id;
+                        next_id += 1;
+                        prompt_req_id = Some(pid);
+                        send_acp_prompt(&mut stdin, pid, &s, &combined_prompt).await?;
                     }
+                } else if Some(id) == config_req_id {
+                    let s = session_id.as_deref().context("missing ACP sessionId")?.to_string();
+                    if let Some(opts) = v["result"]["configOptions"].as_array() {
+                        config_options = opts.clone();
+                    }
+                    if let Some((cid, _)) = effort.and_then(|e| acp_thought_config(&config_options).filter(|(_, cur)| *cur != Some(e))) {
+                        let cfg_id = next_id;
+                        next_id += 1;
+                        thought_req_id = Some(cfg_id);
+                        send_acp_json(
+                            &mut stdin,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": cfg_id,
+                                "method": "session/set_config_option",
+                                "params": { "sessionId": s, "configId": cid, "value": effort.unwrap() }
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        let pid = next_id;
+                        next_id += 1;
+                        prompt_req_id = Some(pid);
+                        send_acp_prompt(&mut stdin, pid, &s, &combined_prompt).await?;
+                    }
+                } else if Some(id) == thought_req_id {
+                    let s = session_id.as_deref().context("missing ACP sessionId")?;
                     let pid = next_id;
                     next_id += 1;
                     prompt_req_id = Some(pid);
-                    send_acp_json(
-                        &mut stdin,
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": pid,
-                            "method": "session/prompt",
-                            "params": {
-                                "sessionId": s,
-                                "prompt": [{ "type": "text", "text": combined_prompt }]
-                            }
-                        }),
-                    )
-                    .await?;
+                    send_acp_prompt(&mut stdin, pid, s, &combined_prompt).await?;
                 } else if Some(id) == prompt_req_id {
+                    saw_prompt_done = true;
                     break;
                 }
                 continue;
@@ -1373,16 +1682,19 @@ async fn call_acp(kind: &Kind, req: &ExecRequest, model: Option<&str>) -> Result
             }
         }
 
-        let _ = child.kill().await;
+        ensure!(saw_prompt_done, "ACP executor exited before completing prompt");
         Ok::<_, anyhow::Error>(ExecOutput {
             text: answer.trim().to_string(),
             cost: 0.0,
         })
     })
-    .await
-    .context("ACP stage timeout")??;
+    .await;
 
-    Ok(result)
+    pg_guard.kill_now();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    result.context("ACP stage timeout")?
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -1783,7 +2095,7 @@ mod tests {
         );
 
         // Next run receives the serialized recipe from run1 and feeds evolved meta_prompt to Propose
-        let (next_recipe, next_lesson) = outcome1.into_recipe_update().unwrap();
+        let (next_recipe, next_lesson) = outcome1.try_into_recipe_update().unwrap().unwrap();
         let (mut run2, _rx2) = test_run(dir.path().to_path_buf(), &next_recipe);
         run2.lesson = next_lesson;
 
@@ -1884,5 +2196,405 @@ mod tests {
             .unwrap();
         assert!(!keep_outcome.adopted);
         assert_eq!(keep_outcome.components, initial);
+    }
+
+    #[test]
+    fn components_try_to_json_roundtrip() {
+        let comp = Components {
+            instructions: "be concise".into(),
+            tool_guidance: "use rg".into(),
+            guardrails: "no force push".into(),
+            subagent_policy: "one worker".into(),
+            meta_prompt: "focus on tests".into(),
+        };
+        let json = comp.try_to_json().unwrap();
+        assert_eq!(Components::from_legacy_or_json(&json), comp);
+        assert_eq!(comp.to_json(), json);
+
+        let adopted = Outcome {
+            adopted: true,
+            components: comp.clone(),
+            lesson: "verified".into(),
+            reflection: "ok".into(),
+            verify_passed: Some(true),
+            verify_output: None,
+            total_cost: 0.0,
+        };
+        assert_eq!(adopted.try_into_recipe_update().unwrap(), Some((json, "verified".into())));
+
+        let kept = Outcome {
+            adopted: false,
+            components: comp,
+            lesson: "no gain".into(),
+            reflection: "keep".into(),
+            verify_passed: None,
+            verify_output: None,
+            total_cost: 0.0,
+        };
+        assert_eq!(kept.try_into_recipe_update().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn k_is_clamped_to_max_k() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // k=500 in Parallel mode must clamp to MAX_K (16) proposals + 16 probes.
+        let (run_hi, _rx_hi) = test_run(dir.path().to_path_buf(), "baseline");
+        let exec_hi = Arc::new(ScriptedExecutor::new(|req, _idx| {
+            let text = match req.stage {
+                0 => "base".into(),
+                1 | 3 => json!({ "instructions": "cand" }).to_string(),
+                2 => "probe".into(),
+                4 => "replay".into(),
+                5 => json!({ "verdict": "KEEP", "lesson": "stay" }).to_string(),
+                _ => unreachable!(),
+            };
+            Ok(ExecOutput { text, cost: 0.0 })
+        }));
+        let cfg_hi = Config {
+            mode: Mode::Parallel,
+            k: 500,
+            verify_cmd: None,
+            stage_timeout_secs: 30,
+        };
+        run_hi.execute_with_executor(cfg_hi, exec_hi.clone()).await.unwrap();
+        let calls_hi = exec_hi.calls();
+        assert_eq!(calls_hi.iter().filter(|c| c.stage == 1).count(), MAX_K);
+        assert_eq!(calls_hi.iter().filter(|c| c.stage == 2).count(), MAX_K);
+        assert_eq!(calls_hi.len(), 1 + MAX_K + MAX_K + 1 + 1 + 1);
+
+        // k=0 in Sequential mode must clamp to 1 round.
+        let (run_lo, _rx_lo) = test_run(dir.path().to_path_buf(), "baseline");
+        let exec_lo = Arc::new(ScriptedExecutor::new(|req, _idx| {
+            let text = match req.stage {
+                0 => "base".into(),
+                1 | 3 => json!({ "instructions": "cand" }).to_string(),
+                2 => "probe".into(),
+                4 => "replay".into(),
+                5 => json!({ "verdict": "KEEP", "lesson": "stay" }).to_string(),
+                _ => unreachable!(),
+            };
+            Ok(ExecOutput { text, cost: 0.0 })
+        }));
+        let cfg_lo = Config {
+            mode: Mode::Sequential,
+            k: 0,
+            verify_cmd: None,
+            stage_timeout_secs: 30,
+        };
+        run_lo.execute_with_executor(cfg_lo, exec_lo.clone()).await.unwrap();
+        assert_eq!(exec_lo.calls().len(), 6);
+    }
+
+    static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct TestEnvGuard(Vec<(&'static str, Option<OsString>)>);
+
+    impl TestEnvGuard {
+        fn set(pairs: &[(&'static str, &'static str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|&(k, _)| (k, std::env::var_os(k)))
+                .collect();
+            for &(k, v) in pairs {
+                // SAFETY: guarded by TEST_ENV_LOCK in tests.
+                unsafe { std::env::set_var(k, v) };
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                // SAFETY: guarded by TEST_ENV_LOCK in tests.
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_executor_scrubs_sensitive_env_vars() {
+        let input: Vec<(OsString, OsString)> = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), "/Users/tester".into()),
+            ("ANTHROPIC_API_KEY".into(), "ant-key".into()),
+            ("OPENAI_API_KEY".into(), "oai-key".into()),
+            ("KILN_DATA".into(), "/secret/kiln".into()),
+            ("KILN_SOCK".into(), "/tmp/kiln.sock".into()),
+            ("KILN_ROOM".into(), "42".into()),
+            ("KILN_SECRET_LINEAR".into(), "lin-secret".into()),
+            ("kiln_secret_custom".into(), "lower-secret".into()),
+            ("GH_TOKEN".into(), "ghp_123".into()),
+            ("GITHUB_TOKEN".into(), "ghp_456".into()),
+            ("LINEAR_API_KEY".into(), "lin_api_789".into()),
+            ("SLACK_BOT_TOKEN".into(), "xoxb-123".into()),
+            ("SLACK_WEBHOOK".into(), "https://hooks.slack.com/secret".into()),
+        ];
+        let scrubbed = scrub_env_vars(input);
+        let keys: std::collections::HashSet<String> = scrubbed
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(keys.contains("PATH"));
+        assert!(keys.contains("HOME"));
+        assert!(keys.contains("ANTHROPIC_API_KEY"));
+        assert!(keys.contains("OPENAI_API_KEY"));
+        for secret in [
+            "KILN_DATA",
+            "KILN_SOCK",
+            "KILN_ROOM",
+            "KILN_SECRET_LINEAR",
+            "kiln_secret_custom",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "LINEAR_API_KEY",
+            "SLACK_BOT_TOKEN",
+            "SLACK_WEBHOOK",
+        ] {
+            assert!(!keys.contains(secret), "{secret} should be scrubbed");
+        }
+
+        // Also verify Command builders scrub live environment variables.
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let _guard = TestEnvGuard::set(&[
+            ("KILN_SOCK", "/tmp/test.sock"),
+            ("KILN_ROOM", "99"),
+            ("KILN_SECRET_HARNESS", "supersecret"),
+            ("GH_TOKEN", "gh_secret"),
+            ("GITHUB_TOKEN", "github_secret"),
+            ("LINEAR_API_KEY", "linear_secret"),
+            ("SLACK_BOT_TOKEN", "slack_secret"),
+            ("SLACK_WEBHOOK", "slack_hook"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let req = ExecRequest {
+            stage: 0,
+            label: "baseline".into(),
+            dir: dir.path().to_path_buf(),
+            instruction: "hi".into(),
+            input: json!({ "task": "t" }),
+            tools_enabled: false,
+            timeout: Duration::from_secs(5),
+        };
+        let reply_file = tempfile::NamedTempFile::new().unwrap();
+        let cmds = [
+            build_claude_command(&req, None, None),
+            build_codex_command(&req, None, None, reply_file.path()).unwrap(),
+            build_acp_command(&Kind::OpenCode, &req).unwrap().1,
+        ];
+        for cmd in &cmds {
+            let env_keys: std::collections::HashSet<String> = cmd
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+                .collect();
+            for forbidden in [
+                "KILN_DATA",
+                "KILN_SOCK",
+                "KILN_ROOM",
+                "KILN_SECRET_HARNESS",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "LINEAR_API_KEY",
+                "SLACK_BOT_TOKEN",
+                "SLACK_WEBHOOK",
+            ] {
+                assert!(!env_keys.contains(forbidden), "{forbidden} leaked into command env");
+            }
+            assert!(env_keys.contains("PATH"));
+        }
+    }
+
+    #[test]
+    fn provider_commands_keep_prompts_off_argv_and_set_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_instr = format!("SENSITIVE_HARNESS_MARKER {}", "x".repeat(64 * 1024));
+        let mut req = ExecRequest {
+            stage: 0,
+            label: "baseline".into(),
+            dir: dir.path().to_path_buf(),
+            instruction: secret_instr.clone(),
+            input: json!({ "task": "TOP_SECRET_TASK_MARKER" }),
+            tools_enabled: false,
+            timeout: Duration::from_secs(5),
+        };
+
+        let reply_file = tempfile::NamedTempFile::new().unwrap();
+        let arg_strings = |cmd: &Command| -> Vec<String> {
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. tools_enabled = false
+        let claude_ro = build_claude_command(&req, Some("m"), None);
+        let claude_ro_args = arg_strings(&claude_ro);
+        assert!(!claude_ro_args.iter().any(|a| a.contains("SENSITIVE_HARNESS_MARKER") || a.contains("TOP_SECRET_TASK_MARKER")));
+        assert!(!claude_ro_args.iter().any(|a| a.len() > 4096));
+
+        let codex_ro = build_codex_command(&req, Some("m"), None, reply_file.path()).unwrap();
+        let codex_ro_args = arg_strings(&codex_ro);
+        assert!(codex_ro_args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(!codex_ro_args.iter().any(|a| a.contains("developer_instructions") || a.contains("SENSITIVE_HARNESS_MARKER")));
+
+        // 2. tools_enabled = true
+        req.tools_enabled = true;
+        let codex_rw = build_codex_command(&req, Some("m"), None, reply_file.path()).unwrap();
+        let codex_rw_args = arg_strings(&codex_rw);
+        assert!(codex_rw_args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
+        assert!(!codex_rw_args.iter().any(|a| a.contains("developer_instructions") || a.contains("SENSITIVE_HARNESS_MARKER")));
+
+        let claude_rw = build_claude_command(&req, Some("m"), None);
+        let (_, acp_rw) = build_acp_command(&Kind::OpenCode, &req).unwrap();
+        if sandbox_exec_available() {
+            assert_eq!(claude_rw.as_std().get_program(), OsStr::new("/usr/bin/sandbox-exec"));
+            assert_eq!(acp_rw.as_std().get_program(), OsStr::new("/usr/bin/sandbox-exec"));
+        }
+        assert!(!arg_strings(&claude_rw).iter().any(|a| a.contains("SENSITIVE_HARNESS_MARKER")));
+        assert!(!arg_strings(&acp_rw).iter().any(|a| a.contains("SENSITIVE_HARNESS_MARKER")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_executor_awaits_set_config_option_scrubs_env_and_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("acp_trace.log");
+        let escaped_file = outside.path().join("escaped.txt");
+        let inside_file = dir.path().join("inside.txt");
+
+        // POSIX sh mock ACP server:
+        // - Records incoming JSON-RPC methods in order
+        // - Verifies scrubbed secret env vars are absent
+        // - Verifies macOS sandbox allows writing inside `dir` and denies writing `outside`
+        // - Delays reply to session/set_config_option briefly so firing session/prompt early would appear before set_config_option reply
+        let script = format!(
+            r#"
+set -u
+LOG="{log}"
+INSIDE="{inside}"
+ESCAPED="{escaped}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "init" >> "$LOG"
+      printf 'env_gh=%s env_kiln=%s env_secret=%s\n' "${{GH_TOKEN:-}}" "${{KILN_SOCK:-}}" "${{KILN_SECRET_HARNESS:-}}" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "session/new" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-1"}}}}\n'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "session/set_config_option:recv" >> "$LOG"
+      sleep 0.05
+      printf '%s\n' "session/set_config_option:reply" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "session/prompt:recv" >> "$LOG"
+      echo ok > "$INSIDE" 2>/dev/null && printf 'inside=ok\n' >> "$LOG" || printf 'inside=fail\n' >> "$LOG"
+      touch "$ESCAPED" 2>/dev/null && printf 'outside=ok\n' >> "$LOG" || printf 'outside=denied\n' >> "$LOG"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"mock-answer"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}\n'
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+            inside = inside_file.display(),
+            escaped = escaped_file.display(),
+        );
+
+        let kind = Kind::Acp {
+            name: "mock-acp".into(),
+            cmd: vec!["sh".into(), "-c".into(), script],
+        };
+        let req = ExecRequest {
+            stage: 2,
+            label: "probe:mock".into(),
+            dir: dir.path().to_path_buf(),
+            instruction: "harness instructions".into(),
+            input: json!({ "task": "do check" }),
+            tools_enabled: true,
+            timeout: Duration::from_secs(10),
+        };
+
+        let out = {
+            let _lock = TEST_ENV_LOCK.lock().await;
+            let _guard = TestEnvGuard::set(&[
+                ("GH_TOKEN", "should_not_leak"),
+                ("KILN_SOCK", "/tmp/should_not_leak.sock"),
+                ("KILN_SECRET_HARNESS", "should_not_leak_secret"),
+            ]);
+            // Note: `ProviderExecutor::call` spawns synchronously before first `.await` in `call_acp`?
+            // Actually `call_acp` spawns before any `.await`; still, let's check via direct `ProviderExecutor`.
+            ProviderExecutor::new(kind, Some("model-x".into()), None)
+                .call(req)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(out.text, "mock-answer");
+        let trace = std::fs::read_to_string(&log_file).unwrap();
+        assert!(trace.contains("env_gh= env_kiln= env_secret="), "leaked env in trace:\n{trace}");
+        let reply_pos = trace.find("session/set_config_option:reply").unwrap();
+        let prompt_pos = trace.find("session/prompt:recv").unwrap();
+        assert!(
+            reply_pos < prompt_pos,
+            "session/prompt was sent before session/set_config_option reply:\n{trace}"
+        );
+        assert!(trace.contains("inside=ok"), "{trace}");
+        assert!(inside_file.exists());
+        if sandbox_exec_available() {
+            assert!(trace.contains("outside=denied"), "{trace}");
+            assert!(!escaped_file.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_executor_timeout_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("acp_grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let exec = ProviderExecutor::new(
+            Kind::Acp {
+                name: "hang-acp".into(),
+                cmd: vec!["sh".into(), "-c".into(), script],
+            },
+            None,
+            None,
+        );
+        let req = ExecRequest {
+            stage: 0,
+            label: "hang".into(),
+            dir: dir.path().to_path_buf(),
+            instruction: "hi".into(),
+            input: json!({ "task": "hang" }),
+            tools_enabled: false,
+            timeout: Duration::from_millis(400),
+        };
+        let err = exec.call(req).await.unwrap_err();
+        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        for _ in 0..40 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("ACP grandchild pid {pid} should be dead after timeout");
     }
 }

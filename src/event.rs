@@ -119,6 +119,8 @@ pub enum Cmd {
 
 /// Everything the main loop can receive besides terminal input.
 pub enum Msg {
+    Explorer(crate::explorer::Update),
+    Attachment(anyhow::Result<crate::attachment::Input>),
     Connection(u64, String, crate::connect::Status),
     Routed(ThreadId, u64, AgentEvent),
     Catalog(String, Vec<ModelInfo>),
@@ -159,4 +161,9 @@ pub enum Msg {
     Linked(crate::integrations::Linked),
     /// Off-thread transcript search results from SQLite.
     SearchResults { id: u64, query: String, epoch: u64, hits: Vec<crate::store::SearchHit> },
+    /// Background update check found a newer release.
+    UpdateAvailable(crate::update::ReleaseInfo),
+    /// In-app upgrade progress stage update.
+    UpdateStage(crate::update::Stage),
+    Weather(Result<crate::weather::LiveWeather, String>),
 }

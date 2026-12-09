@@ -11,10 +11,10 @@ use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Msg, ThreadId};
-use crate::menu::{self, Act, Data as MenuData, Item, Kind as MenuKind, Menu};
+use crate::menu::{self, Act, Data as MenuData, Folders, Item, Kind as MenuKind, Menu};
 use crate::git;
 use crate::provider::{self, Kind, Spec};
-use crate::store::Store;
+use crate::store::{Folder, Store};
 use crate::theme::Pal;
 
 pub const BUCKET_MS: u64 = 500;
@@ -24,18 +24,38 @@ pub const STEP_MS: u64 = 125;
 pub const GLIDE_S: f32 = 0.62;
 /// Seconds of the restart animation.
 pub const REKINDLE_S: f32 = 1.9;
+/// Seconds of a landscape toggle or switch crossfade.
+pub const SCENE_FADE_S: f32 = 0.45;
+
+#[derive(Clone, Copy)]
+struct SceneFade {
+    at: Instant,
+    from_scenery: bool,
+    from_look: crate::scene::Look,
+}
 
 /// What a click on part of the screen does.
 #[derive(Clone, Debug)]
 pub enum Hit {
     /// A document in the Docs list, by index.
     Doc(usize),
+    FileEntry(PathBuf),
+    FileRefresh,
+    FileClosePreview,
+    FilePdfPage(isize),
+    FilePdfInstall,
+    OpenChanges,
+    RefreshChanges,
+    DiffFile(usize),
+    DiffClosePreview,
+    DiffIndex { tid: ThreadId, mode: DiffMode, path: String },
     /// The reader's scroll track: (top, height, max scroll).
     DocBar { y: u16, h: u16, max: usize },
     /// The reader's title: open the file in its own app.
     DocExternal,
     ConnectPage(usize),
     Connect(usize),
+    ConnectCard(usize),
     ConnectBack,
     ConnectRefresh,
     ConnectLogin,
@@ -50,9 +70,11 @@ pub enum Hit {
     /// The side panel's + (its Open list) and × (close it).
     DockNew,
     DockClose,
+    /// One of the open tabs in the side panel, by index into `dock_tabs`.
+    DockTab(usize),
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
-    ResizePane { x: u16, width: u16 },
+    ResizePane { x: u16, width: u16, compact: bool },
     Compare,
     CancelCompare,
     /// Act as if this key was pressed.
@@ -78,8 +100,12 @@ pub enum Hit {
     TodoToggle(i64),
     /// Delete a todo.
     TodoDel(i64),
-    /// Select a todo row.
-    TodoSel(usize),
+    /// The todo view's own text box.
+    TodoBox,
+    /// Load this todo into the text box.
+    TodoEdit(i64),
+    /// Load the selected todo into the text box.
+    TodoEditSel,
     /// Select a file or hunk target in View::Diff.
     DiffSel(usize),
     /// Switch View::Diff to a specific diff mode.
@@ -108,6 +134,9 @@ pub enum Hit {
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
     NewMenu,
+    Folders(Folders),
+    FolderToggle(i64),
+    SidebarScroll(isize),
     /// Send room's composer (the rule's send button).
     Send(usize),
     /// Stop a background command: room, its key.
@@ -130,6 +159,8 @@ pub enum Hit {
     WorktreePruneOrphaned,
     /// Worktree manager: refresh list.
     WorktreeRefresh,
+    /// Check / apply an in-app kiln update.
+    Update,
 }
 
 
@@ -173,6 +204,7 @@ pub struct ThreadMeta {
     pub standing: Option<crate::standing::Standing>,
     /// Started by another agent's hand-off (shows as a helper after relaunch).
     pub helper: bool,
+    pub folder: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +336,7 @@ pub struct Thread {
     /// Last time any token or tool event arrived.
     pub heard: Instant,
     pub since: Instant,
+    pub updated: u64,
     /// The user named this room; automatic titles leave it alone.
     pub renamed: bool,
     /// An interrupt was sent; the error that ends this turn is expected.
@@ -421,6 +454,7 @@ impl Thread {
             ctx: None,
             heard: Instant::now(),
             since: Instant::now(),
+            updated: unix_now(),
             renamed: false,
             interrupting: false,
             stopped: false,
@@ -673,15 +707,6 @@ impl DiffMode {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Turn => "turn",
-            Self::Unstaged => "unstaged",
-            Self::Staged => "staged",
-            Self::All => "all",
-        }
-    }
-
     pub fn cycle(self, has_turn: bool) -> Self {
         match self {
             Self::Turn => Self::Unstaged,
@@ -694,6 +719,7 @@ impl DiffMode {
 
 pub enum View {
     Chat,
+    Files,
     /// Changes in a room, live. `mode`: turn / unstaged / staged / all uncommitted.
     Diff {
         tid: ThreadId,
@@ -702,6 +728,7 @@ pub enum View {
         cache: Option<(u16, Vec<Line<'static>>)>,
         mode: DiffMode,
         sel: usize,
+        preview: bool,
         confirm: bool,
         nav: bool,
     },
@@ -725,6 +752,18 @@ pub enum View {
     },
 }
 
+/// One tab in the right-hand pane. Several can stay open; the live one is what's on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockTab {
+    Lane(ThreadId),
+    Todo,
+    Docs,
+    Files,
+    Diff,
+    Usage,
+    Worktrees,
+}
+
 /// A right-click menu on a room row.
 pub struct RoomMenu {
     pub room: ThreadId,
@@ -736,17 +775,19 @@ pub struct RoomMenu {
 }
 
 /// What the room menu offers: label, key, action.
-pub const ROOM_ACTIONS: [(&str, char, &str); 6] = [
+pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Open beside", 'b', "beside"),
     ("Rename", 'r', "rename"),
     ("Fork into a new chat", 'f', "fork"),
     ("Copy last reply", 'c', "copy"),
+    ("Move to folder…", 'm', "folder"),
     ("Archive", 'a', "archive"),
     ("Delete", 'd', "delete"),
 ];
 
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
-pub const DOCK_ITEMS: [(&str, &str, char); 9] = [
+pub const DOCK_ITEMS: [(&str, &str, char); 10] = [
+    ("▤", "Files", 'f'),
     ("Δ", "Changes", 'c'),
     ("◇", "Side chat", 's'),
     ("⑂", "Fork chat", 'k'),
@@ -899,6 +940,29 @@ pub struct App {
     pub dock_details: bool,
     /// Rooms in the order the sidebar shows them (for ⌘1–9).
     pub side_order: Vec<usize>,
+    pub side_list: Option<Rect>,
+    pub side_first: usize,
+    pub side_max: usize,
+    pub side_scroll: Option<usize>,
+    /// Tabs left open in the right-hand pane, and which one was last chosen.
+    pub dock_tabs: Vec<DockTab>,
+    pub dock_at: usize,
+    /// The todo view's own box, separate from the room composer.
+    pub todo_input: String,
+    pub todo_cur: usize,
+    pub todo_edit: Option<i64>,
+    pub todo_box: bool,
+    /// Caret for the todo box, set while drawing.
+    pub todo_caret: Option<(u16, u16)>,
+    /// Drag-to-copy: the two ends of the selection, whether the pointer moved, and the last frame's text.
+    pub sel_anchor: Option<(u16, u16)>,
+    pub sel_at: Option<(u16, u16)>,
+    pub sel_bounds: Option<Rect>,
+    pub sel_regions: Vec<Rect>,
+    pub sel_moved: bool,
+    pub pending_click: Option<(Hit, u16, u16)>,
+    pub screen: Vec<String>,
+    pub folders: Vec<Folder>,
     /// Archived rooms, read when the Archived list opens.
     pub archived: Vec<(u64, String, String, u64)>,
     /// Last key, click or scroll: the welcome's fire breathes for a while after it.
@@ -921,6 +985,7 @@ pub struct App {
     /// Todos and reminders for every project (small; reloaded after agents touch them).
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
+    pub explorer: crate::explorer::Explorer,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -943,10 +1008,11 @@ pub struct App {
     pub sheet_clock: bool,
     /// The changes rail shows everything uncommitted rather than this turn.
     pub rail_all: bool,
-    /// The rail was drawn this frame (the toolbar then drops its Changes button).
-    pub rail_on: bool,
     /// The diff view should scroll to this file once its text is in.
     pub diff_jump: Option<String>,
+    pub diff_list: Option<(Rect, usize)>,
+    pub diff_list_top: Option<usize>,
+    diff_write: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub connection: Option<usize>,
     pub connection_cursor: usize,
     pub connection_action: usize,
@@ -955,8 +1021,10 @@ pub struct App {
     pending_connection: Option<String>,
     auth_serial: u64,
     pub welcome_at: Instant,
-    /// Images waiting to go with the next message.
+    /// Files waiting to go with the next message.
     pub attach: Vec<String>,
+    attachment_room: Option<Option<ThreadId>>,
+    clipboard_images: Vec<tempfile::TempDir>,
     /// The side panel's thread (a lane, or another room), shown right of `left`.
     /// Sides stay put; focus only decides which composer is live.
     pub split: Option<ThreadId>,
@@ -987,10 +1055,18 @@ pub struct App {
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
     pub scene_pin: Option<u8>,
+    pub weather_sync: bool,
+    pub weather: Option<crate::weather::LiveWeather>,
+    pub weather_loc: Option<String>,
+    weather_at: Option<Instant>,
+    weather_in_flight: bool,
+    weather_announce: bool,
     pub look: crate::scene::Look,
     look_at: Instant,
+    scene_fade: Option<SceneFade>,
     pub split_percent: u16,
-    resizing: Option<(u16, u16)>,
+    pub workspace_list_width: Option<u16>,
+    resizing: Option<(u16, u16, bool)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
     /// A document picked up from the Docs list (dropped on the composer, it attaches).
@@ -1011,11 +1087,20 @@ pub struct App {
     search_cache: SearchCache,
     /// Bumped when persisted search state (saves, archive/restore, deletes) changes.
     search_store_epoch: u64,
+    /// Newer release found in the background at launch.
+    pub update_available: Option<crate::update::ReleaseInfo>,
+    /// Live or preview update stage for the kiln forging overlay.
+    pub update_stage: Option<crate::update::Stage>,
+    pub update_at: Option<Instant>,
+    pub update_preview: bool,
+    pub update_dismissed: bool,
+    pub update_restart: bool,
 }
 
 impl App {
     pub fn new(pal: Pal, cwd: PathBuf, out: UnboundedSender<Msg>, store: Option<Store>) -> App {
         let mut threads = Vec::new();
+        let folders = store.as_ref().map_or_else(|| Ok(Vec::new()), Store::folders);
         if let Some(s) = &store {
             if let Ok(saved) = s.load() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -1026,6 +1111,7 @@ impl App {
                     let stopped = m.stopped;
                     let mut t = Thread::new(m, Vec::new(), false);
                     t.stopped = stopped;
+                    t.updated = updated;
                     // Room clocks continue from when the thread last changed, not from launch.
                     let ago = Duration::from_secs(now.saturating_sub(updated));
                     t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
@@ -1086,7 +1172,7 @@ impl App {
             quit_armed: None,
             view: View::Chat,
             deferred: false,
-            flash: None,
+            flash: folders.as_ref().err().map(|e| (format!("couldn't load folders: {e}"), Instant::now())),
             next_id,
             agents,
             history: Vec::new(),
@@ -1094,9 +1180,11 @@ impl App {
             last_step: 0,
             body_h: 20,
             installed,
-            welcome: no_rooms, sheet_clock: false, rail_all: false, rail_on: false, diff_jump: None, connection: None, connection_cursor: 0, connection_action: 0,
+            welcome: no_rooms, sheet_clock: false, rail_all: false, diff_jump: None, diff_list: None, diff_list_top: None, diff_write: Default::default(), connection: None, connection_cursor: 0, connection_action: 0,
             auth: HashMap::new(), login_request: None, pending_connection: None, auth_serial: 0, welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -1113,9 +1201,18 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
+            weather_sync: std::env::var("KILN_SCENE").map_or(true, |v| {
+                v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
+            }),
+            weather: None,
+            weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
-            split_percent: 50, resizing: None,
+            scene_fade: None,
+            split_percent: 50, workspace_list_width: None, resizing: None,
             drag: None,
             doc_drag: None,
             doc_bar: None,
@@ -1127,6 +1224,7 @@ impl App {
             stars: read_json("favorites.json").unwrap_or_default(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -1146,6 +1244,25 @@ impl App {
             dock_sel: 0,
             dock_details: false,
             side_order: Vec::new(),
+            side_list: None,
+            side_first: 0,
+            side_max: 0,
+            side_scroll: None,
+            dock_tabs: Vec::new(),
+            dock_at: 0,
+            todo_input: String::new(),
+            todo_cur: 0,
+            todo_edit: None,
+            todo_box: false,
+            todo_caret: None,
+            sel_anchor: None,
+            sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
+            sel_moved: false,
+            pending_click: None,
+            screen: Vec::new(),
+            folders: folders.unwrap_or_default(),
             archived: Vec::new(),
             last_input: Instant::now(),
             emblem: None,
@@ -1154,6 +1271,12 @@ impl App {
             motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            update_available: None,
+            update_stage: None,
+            update_at: None,
+            update_preview: false,
+            update_dismissed: false,
+            update_restart: false,
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -1163,6 +1286,8 @@ impl App {
         app.cards = app.store.as_ref().and_then(|s| s.cards().ok()).unwrap_or_default();
         app.refresh_connections();
         app.refresh_linked();
+        app.check_updates_background(false);
+        app.refresh_weather(false);
         app.ensure_loaded(app.focus);
         app.refresh_prompts();
         app.reload_todos();
@@ -1301,8 +1426,21 @@ impl App {
         let dt = now.duration_since(self.look_at).as_secs_f32().min(0.25);
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
+        let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
+        let weather_active = self.weather_sync && self.scene_pin.is_none();
+        let wind_step = if weather_active {
+            self.weather.as_ref().map_or(1.0, |w| {
+                let sw = w.to_scene_weather(unix_now());
+                let dir = if sw.wind_vx < -0.05 { -1.0 } else { 1.0 };
+                dir * (0.4 + w.wind_kmh / 18.0).clamp(0.35, 2.6)
+            })
+        } else {
+            1.0
+        };
         if working {
-            self.look.drift += dt;
+            self.look.drift += dt * wind_step;
+        } else if live_scene {
+            self.look.drift += dt * 0.35 * wind_step;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1318,10 +1456,84 @@ impl App {
         } else {
             self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
         };
-        self.look.twinkle = if self.welcome { self.kiln_clock() } else { 0.0 };
+        self.look.twinkle = if self.welcome || live_scene { self.kiln_clock() } else { 0.0 };
         let (v, seed) = crate::scene::for_room(id);
         self.look.variant = self.scene_pin.unwrap_or(v);
         self.look.seed = seed;
+        self.look.weather = if weather_active {
+            self.weather.as_ref().map(|w| w.to_scene_weather(unix_now()))
+        } else {
+            None
+        };
+        if !cfg!(test)
+            && self.scenery
+            && self.weather_sync
+            && self.scene_pin.is_none()
+            && !self.weather_in_flight
+            && self.weather_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
+        {
+            self.refresh_weather(false);
+        }
+        if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
+            self.scene_fade = None;
+        }
+    }
+
+    /// Active landscape look and reveal strength (0..1), including any live toggle/switch fade.
+    pub fn scene_paint(&self) -> Option<(crate::scene::Look, f32)> {
+        if let Some(f) = self.scene_fade {
+            let p = (f.at.elapsed().as_secs_f32() / SCENE_FADE_S).clamp(0.0, 1.0);
+            if p < 1.0 {
+                return match (f.from_scenery, self.scenery) {
+                    (false, true) => Some((self.look, crate::pix::ease(p))),
+                    (true, false) => Some((f.from_look, 1.0 - crate::pix::ease(p))),
+                    (true, true) => {
+                        if p < 0.5 {
+                            Some((f.from_look, 1.0 - crate::pix::ease(p * 2.0)))
+                        } else {
+                            Some((self.look, crate::pix::ease((p - 0.5) * 2.0)))
+                        }
+                    }
+                    (false, false) => None,
+                };
+            }
+        }
+        self.scenery.then_some((self.look, 1.0))
+    }
+
+    fn set_scene(&mut self, scenery: bool, pin: Option<u8>) {
+        self.tick_look();
+        let (prev_scenery, prev_look) = (self.scenery, self.look);
+        self.scenery = scenery;
+        self.scene_pin = pin;
+        self.tick_look();
+        if self.motion_ok
+            && (prev_scenery != self.scenery
+                || prev_look.variant != self.look.variant
+                || prev_look.seed != self.look.seed
+                || prev_look.weather != self.look.weather)
+        {
+            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
+        }
+    }
+
+    pub fn refresh_weather(&mut self, announce: bool) {
+        self.weather_announce |= announce;
+        if cfg!(test) || !self.scenery || !self.weather_sync || self.weather_in_flight {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.weather_in_flight = true;
+        self.weather_at = Some(Instant::now());
+        let out = self.out.clone();
+        let query = self.weather_loc.clone();
+        let cached = self.weather.as_ref().filter(|_| query.is_none()).map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
+        handle.spawn(async move {
+            let res = crate::weather::fetch(query, cached).await;
+            let _ = out.send(Msg::Weather(res));
+        });
     }
 
     pub fn animating(&self) -> bool {
@@ -1331,6 +1543,76 @@ impl App {
             || self.threads.iter().any(|t| t.busy || t.starting || t.needs_you() || t.trail.lit(b, 4))
             // Running-process clocks tick only while the focused room shows them.
             || self.sheet_clock
+            || (self.scenery && self.motion_ok && !self.welcome && self.last_input.elapsed() < Duration::from_secs(45))
+    }
+
+    pub fn check_updates_background(&self, force: bool) {
+        if cfg!(test) && !force {
+            return;
+        }
+        let out = self.out.clone();
+        let data_dir = crate::store::data_dir();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(rel) = crate::update::check_for_update(&data_dir, force).await {
+                    let _ = out.send(Msg::UpdateAvailable(rel));
+                }
+            });
+        }
+    }
+
+    pub fn start_update(&mut self, preview: bool) {
+        self.update_preview = preview;
+        self.update_at = Some(Instant::now());
+        self.update_stage = Some(crate::update::Stage::Checking);
+        self.dirty = true;
+        if preview {
+            return;
+        }
+        let out = self.out.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                crate::update::perform_upgrade(|s| {
+                    let _ = out.send(Msg::UpdateStage(s));
+                })
+                .await;
+            });
+        }
+    }
+
+    pub fn close_update(&mut self) {
+        self.update_stage = None;
+        self.update_preview = false;
+        self.update_at = None;
+        self.update_dismissed = true;
+        self.dirty = true;
+    }
+
+    /// `(clock, progress, title, detail, hint)` for the kiln update overlay.
+    pub fn update_display(&self) -> Option<(f32, f32, &'static str, String, &'static str)> {
+        let stage = self.update_stage.as_ref()?;
+        let t = self.update_at.map_or(0.0, |a| a.elapsed().as_secs_f32());
+        if self.update_preview {
+            let (p, title, detail, hint) = if t < 0.7 {
+                ((t / 0.7) * 0.16, "forging kiln update", "checking GitHub releases (preview)…".into(), "Esc close")
+            } else if t < 2.1 {
+                let k = (t - 0.7) / 1.4;
+                (0.16 + k * 0.44, "forging kiln update", "downloading release archive v0.2.0".into(), "Esc close")
+            } else if t < 3.4 {
+                let k = (t - 2.1) / 1.3;
+                (0.60 + k * 0.38, "forging kiln update", "tempering & replacing binary".into(), "Esc close")
+            } else {
+                (1.0, "kiln reforged (preview)", "ready on v0.2.0".into(), "↵ replay · Esc close")
+            };
+            return Some((t, p, title, detail, hint));
+        }
+        let (title, detail) = stage.copy();
+        let hint = match stage {
+            crate::update::Stage::Done { already_latest: false, .. } => "↵ restart · Esc close",
+            s if s.is_finished() => "Esc close",
+            _ => "Esc close",
+        };
+        Some((t, stage.progress(), title, detail, hint))
     }
 
     /// Something is gliding (eased scroll): tick at frame rate, not step rate.
@@ -1356,6 +1638,8 @@ impl App {
     pub fn art_moving(&self) -> bool {
         self.ambient()
             || self.rekindling()
+            || (self.motion_ok && self.update_stage.is_some())
+            || (self.motion_ok && self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() < SCENE_FADE_S))
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
     }
 
@@ -1795,15 +2079,10 @@ impl App {
                 None => (self.default_kind(), self.cwd.clone()),
             };
             let key = self.harness_key(&kind, &dir);
-            let proj = self.project_for(&dir);
             let Some(store) = self.store.as_ref() else {
                 return self.say("no persistent store in this session");
             };
-            let rolled = match store.rollback_harness(&key, rev) {
-                Ok(Some(new_rev)) => Ok(Some(new_rev)),
-                Ok(None) => store.rollback_harness(&proj, rev),
-                Err(e) => Err(e),
-            };
+            let rolled = store.rollback_harness(&key, rev);
             match rolled {
                 Ok(Some(new_rev)) => {
                     if let Some(t) = self.threads.get_mut(self.focus) {
@@ -2054,25 +2333,30 @@ impl App {
         let serial = self.evolve_serial;
         let out = self.out.clone();
         let worker = tokio::spawn(async move {
-            use crate::harness::{ExecRequest, Executor, ProviderExecutor};
-            let exec = ProviderExecutor::new(kind, model, effort);
-            let req = ExecRequest {
-                stage: 5,
-                label: "auto-evolve".into(),
-                dir,
-                instruction: prompt,
-                input: serde_json::json!({
-                    "objective": objective,
-                    "outcome": outcome,
-                    "error_or_check": error_or_check,
-                    "current_bundle": bundle,
-                }),
-                tools_enabled: false,
-                timeout: Duration::from_secs(90),
-            };
-            let result = match exec.call(req).await {
-                Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
-                Err(e) => Err(format!("{e:#}")),
+            let result = match prepare_isolated_evolve_dir(&dir).await {
+                Ok((_isolated, exec_dir)) => {
+                    use crate::harness::{ExecRequest, Executor, ProviderExecutor};
+                    let exec = ProviderExecutor::new(kind, model, effort);
+                    let req = ExecRequest {
+                        stage: 5,
+                        label: "auto-evolve".into(),
+                        dir: exec_dir,
+                        instruction: prompt,
+                        input: serde_json::json!({
+                            "objective": objective,
+                            "outcome": outcome,
+                            "error_or_check": error_or_check,
+                            "current_bundle": bundle,
+                        }),
+                        tools_enabled: false,
+                        timeout: Duration::from_secs(90),
+                    };
+                    match exec.call(req).await {
+                        Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                }
+                Err(e) => Err(format!("auto-evolve isolated workspace failed: {e:#}")),
             };
             let _ = out.send(Msg::EvolveProposal {
                 room,
@@ -2120,7 +2404,15 @@ impl App {
             return;
         }
         let target_v = expected_rev + 1;
-        let bullets = vec![provider::one_line(&lesson, 140)];
+        let (kind, dir) = {
+            let t = &self.threads[i];
+            (t.meta.kind.clone(), t.meta.cwd.clone())
+        };
+        let prev_bundle = self
+            .load_harness_for(&kind, &dir)
+            .map(|(_, b, _)| b)
+            .unwrap_or_else(|_| default_harness_bundle());
+        let bullets = evolve_proposal_bullets(&prev_bundle, &bundle, &lesson);
         let mut card = crate::standing::Card {
             id: 0,
             room,
@@ -2193,15 +2485,114 @@ impl App {
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
     }
 
+    pub(crate) fn workspace_preview(&self) -> Option<bool> {
+        match self.view {
+            View::Files => Some(self.explorer.preview_path.is_some()),
+            View::Diff { preview, .. } => Some(preview),
+            _ => None,
+        }
+    }
+
+    fn open_files(&mut self) {
+        self.launcher = false;
+        self.view = View::Files;
+        self.explorer.close_preview();
+        self.note_dock(DockTab::Files);
+        let root = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).clone();
+        if self.explorer.root != root || self.explorer.folders.is_empty() {
+            self.explorer.load(root, &self.out);
+        }
+    }
+
+    fn open_file_preview(&mut self, path: PathBuf) {
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0; 3],
+        };
+        self.explorer.activate(path, under, &self.out);
+    }
+
+    fn files_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Files)
+            || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return false;
+        }
+        if k.code == KeyCode::Esc {
+            if self.explorer.preview_path.is_some() {
+                self.explorer.close_preview();
+            } else {
+                self.view = View::Chat;
+            }
+            return true;
+        }
+        if !self.input.is_empty() {
+            return false;
+        }
+        if matches!(k.code, KeyCode::Left | KeyCode::Right)
+            && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
+        {
+            self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
+            return true;
+        }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
+            let scroll = if self.explorer.preview_path.is_some() { &mut self.explorer.preview_top } else { &mut self.explorer.top };
+            let delta = if k.code == KeyCode::PageUp { -(page as isize) } else { page as isize };
+            *scroll = scroll.saturating_add_signed(delta);
+            return true;
+        }
+        let rows = self.explorer.rows();
+        let current = rows.iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path));
+        let last = rows.len().saturating_sub(1);
+        let index = current.unwrap_or(0);
+        match k.code {
+            KeyCode::Enter | KeyCode::Right => {
+                if let Some((entry, _)) = rows.get(index) {
+                    let path = entry.path.clone();
+                    if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
+                        self.open_file_preview(path);
+                    } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
+                        self.explorer.selected = Some(rows[index + 1].0.path.clone());
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(path) = self.explorer.selected.clone() {
+                    if !self.explorer.expanded.remove(&path) {
+                        self.explorer.selected = path.parent().filter(|p| *p != self.explorer.root).map(Path::to_path_buf);
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+                let next = match k.code {
+                    KeyCode::Up => index.saturating_sub(1),
+                    KeyCode::Down if current.is_some() => (index + 1).min(last),
+                    KeyCode::End => last,
+                    _ => 0,
+                };
+                self.explorer.selected = rows.get(next).map(|(e, _)| e.path.clone());
+            }
+            _ => return false,
+        }
+        if let Some(index) = self.explorer.rows().iter().position(|(e, _)| self.explorer.selected.as_ref() == Some(&e.path)) {
+            let height = self.explorer.tree_area.map_or(1, |r| r.height.max(1)) as usize;
+            self.explorer.top = self.explorer.top.clamp((index + 1).saturating_sub(height), index);
+        }
+        true
+    }
+
     /// The Docs panel: the project's documents, then a reader.
     pub fn open_docs(&mut self) {
         self.launcher = false;
         if !matches!(self.view, View::Docs { .. }) {
             self.view = View::Docs { sel: 0, scroll: 0 };
         }
+        self.note_dock(DockTab::Docs);
         let root = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
         if root != self.docs.root {
             self.docs.open = None;
+            self.docs.entries = None;
         }
         self.docs.root = root.clone();
         let out = self.out.clone();
@@ -2289,8 +2680,15 @@ impl App {
 
     pub fn open_todo(&mut self) {
         self.launcher = false;
-        self.view = View::Todo { all: false, sel: 0, scroll: 0 };
+        if !matches!(self.view, View::Todo { .. }) {
+            self.view = View::Todo { all: false, sel: 0, scroll: 0 };
+            self.todo_box = true;
+            self.todo_input.clear();
+            self.todo_cur = 0;
+            self.todo_edit = None;
+        }
         self.reload_todos();
+        self.note_dock(DockTab::Todo);
     }
 
     /// Add a todo; `text @ 10m` (or `@3pm`, `@tomorrow 9:00`) also sets a reminder.
@@ -2318,6 +2716,86 @@ impl App {
                 None => "added to the todo".to_string(),
             });
             self.reload_todos();
+        }
+    }
+
+    /// `(body, due, dated)`. `dated` is set when the text named a time with `@`.
+    fn split_todo(&mut self, text: &str) -> Option<(String, Option<i64>, bool)> {
+        let off = crate::usage::utc_offset();
+        let now = crate::todo::now();
+        match text.rsplit_once(" @") {
+            Some((b, w)) => match crate::todo::parse_when(w, now, off) {
+                Some(d) => Some((b.trim().to_string(), Some(d), true)),
+                None => {
+                    self.say(format!("can't read the time {:?}; try 10m, 2h, 15:30, 3pm, tomorrow 9:00", w.trim()));
+                    None
+                }
+            },
+            None => Some((text.trim().to_string(), None, false)),
+        }
+    }
+
+    fn begin_todo_edit(&mut self, id: i64) {
+        let Some(text) = self.todos.iter().find(|t| t.id == id).map(|t| t.text.clone()) else { return };
+        self.todo_input = text;
+        self.todo_cur = self.todo_input.len();
+        self.todo_edit = Some(id);
+        self.todo_box = true;
+        let rows = self.todo_rows();
+        if let Some(n) = rows.iter().position(|&k| self.todos[k].id == id) {
+            if let View::Todo { sel, .. } = &mut self.view {
+                *sel = n;
+            }
+        }
+    }
+
+    /// Enter in the todo box: add, or save the row being edited. The room composer is left alone.
+    fn commit_todo_box(&mut self) {
+        let raw = self.todo_input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let editing = self.todo_edit;
+        let Some((body, due, dated)) = self.split_todo(&raw) else { return };
+        if body.is_empty() {
+            return;
+        }
+        let project = self.todo_project();
+        let Some(db) = &self.todo_db else { return };
+        if let Some(id) = editing {
+            let due = if dated { due } else { self.todos.iter().find(|t| t.id == id).and_then(|t| t.due) };
+            if crate::todo::edit(db, id, &body, due).is_ok() {
+                self.say("updated");
+                self.todo_input.clear();
+                self.todo_cur = 0;
+                self.todo_edit = None;
+                self.reload_todos();
+            }
+        } else if crate::todo::add(db, &project, &body, due).is_ok() {
+            self.say(if due.is_some() { "added to the todo, with a reminder".to_string() } else { "added to the todo".to_string() });
+            self.todo_input.clear();
+            self.todo_cur = 0;
+            self.reload_todos();
+        }
+    }
+
+    fn todo_insert(&mut self, s: &str) {
+        let s = s.replace(['\r', '\n'], " ");
+        if s.is_empty() {
+            return;
+        }
+        let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+        self.todo_input.insert_str(at, &s);
+        self.todo_cur = at + s.len();
+    }
+
+    fn nudge_todo(&mut self, d: isize) {
+        let rows = self.todo_rows();
+        let View::Todo { sel, .. } = &mut self.view else { return };
+        if d < 0 {
+            *sel = sel.saturating_sub(1);
+        } else {
+            *sel = (*sel + 1).min(rows.len().saturating_sub(1));
         }
     }
 
@@ -2383,6 +2861,57 @@ impl App {
         self.dirty = true;
     }
 
+    fn todo_box_key(&mut self, k: KeyEvent) -> bool {
+        if !self.todo_box || !matches!(self.view, View::Todo { .. }) {
+            return false;
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char(c) => self.todo_insert(&c.to_string()),
+            KeyCode::Backspace => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                if let Some(prev) = self.todo_input[..at].chars().next_back() {
+                    let from = at - prev.len_utf8();
+                    self.todo_input.replace_range(from..at, "");
+                    self.todo_cur = from;
+                }
+            }
+            KeyCode::Delete => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                if let Some(next) = self.todo_input[at..].chars().next() {
+                    self.todo_input.replace_range(at..at + next.len_utf8(), "");
+                    self.todo_cur = at;
+                }
+            }
+            KeyCode::Left => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                self.todo_cur = self.todo_input[..at].chars().next_back().map(|c| at - c.len_utf8()).unwrap_or(0);
+            }
+            KeyCode::Right => {
+                let at = floor_char(&self.todo_input, self.todo_cur.min(self.todo_input.len()));
+                self.todo_cur = self.todo_input[at..].chars().next().map(|c| at + c.len_utf8()).unwrap_or(at);
+            }
+            KeyCode::Home => self.todo_cur = 0,
+            KeyCode::End => self.todo_cur = self.todo_input.len(),
+            KeyCode::Enter => self.commit_todo_box(),
+            KeyCode::Up => self.nudge_todo(-1),
+            KeyCode::Down => self.nudge_todo(1),
+            KeyCode::Esc => {
+                if self.todo_edit.is_some() || !self.todo_input.is_empty() {
+                    self.todo_input.clear();
+                    self.todo_cur = 0;
+                    self.todo_edit = None;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn todo_key(&mut self, k: KeyEvent) -> bool {
         if !matches!(self.view, View::Todo { .. }) || !self.input.is_empty() || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return false;
@@ -2400,6 +2929,11 @@ impl App {
             KeyCode::Char(' ') => {
                 if let Some(id) = id {
                     self.toggle_todo(id);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(id) = id {
+                    self.begin_todo_edit(id);
                 }
             }
             KeyCode::Delete | KeyCode::Backspace => {
@@ -3103,7 +3637,7 @@ impl App {
         }
         let integ = crate::integrations::NAMES.contains(&name.as_str());
         let evolve = crate::todo::EVOLVE_TOOLS.contains(&name.as_str());
-        let read_only = crate::tools::read_only(&name)
+        let read_only = crate::tools::is_read_only_call(&name, &args, &self.threads[i].meta.cwd)
             || crate::integrations::read_only(&name)
             || evolve_read_only(&name, &args);
         let autopilot = standing.as_ref().is_some_and(|s| s.autopilot) && self.threads[root].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
@@ -3147,6 +3681,10 @@ impl App {
             "bash" => "run a command",
             "write" => "write a file",
             "edit" => "edit a file",
+            "read" => "read a file outside the project",
+            "grep" => "search files outside the project",
+            "glob" => "list files outside the project",
+            "ls" => "list a folder outside the project",
             "web_fetch" => "fetch a URL",
             "web_search" => "search the web",
             _ => "use a tool",
@@ -3530,7 +4068,7 @@ impl App {
     fn save(&mut self, i: usize) {
         if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get_mut(i)) {
             let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
-            if store.save(&t.meta, &t.blocks, from).is_ok() {
+            if store.save_at(&t.meta, &t.blocks, from, t.updated).is_ok() {
                 t.dirty_from = usize::MAX;
                 self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
             }
@@ -3607,6 +4145,10 @@ impl App {
     }
 
     pub fn save_all(&mut self) {
+        let unused: Vec<usize> = (0..self.threads.len()).rev().filter(|&i| self.is_unused_room(i)).collect();
+        for i in unused {
+            self.drop_unused_room_at(i);
+        }
         for i in 0..self.threads.len() {
             self.cancel_comparison(i);
             self.save(i);
@@ -3618,6 +4160,8 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
+            Msg::Attachment(result) => self.finish_attachment(result),
+            Msg::Explorer(update) => self.explorer.update(update),
             Msg::Connection(serial, name, status) => {
                 if serial == self.auth_serial {
                     let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
@@ -3646,6 +4190,7 @@ impl App {
                 if !models.is_empty() {
                     self.catalog.insert(agent, models);
                     write_json("models.json", &self.catalog);
+                    self.fix_effort();
                 }
             }
             Msg::Agent(id, ev) => self.on_agent(id, ev),
@@ -3786,13 +4331,25 @@ impl App {
                     t.files = file_stats(&text);
                 }
                 let again = std::mem::take(&mut t.diff_again);
-                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, confirm, .. } = &mut self.view {
+                if let View::Diff { tid, text: shown, cache, mode: view_mode, sel, scroll, preview, confirm, .. } = &mut self.view {
                     if *tid == id && *view_mode == mode && *shown != text {
+                        let old = diff_targets(shown);
+                        let path = old.get(*sel).map(|t| &t.path);
+                        let offset = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p))
+                            .map_or(0, |file| scroll.saturating_sub(file.line));
+                        let next = diff_targets(&text);
+                        if let Some((i, file)) = next.iter().enumerate().find(|(_, t)| t.kind == DiffKind::File && path == Some(&t.path)) {
+                            *sel = i;
+                            *scroll = file.line + offset;
+                        } else {
+                            *sel = 0;
+                            *scroll = 0;
+                            *preview = false;
+                            self.diff_list_top = None;
+                        }
                         *shown = text;
                         *cache = None;
                         *confirm = false;
-                        let n = diff_targets(shown).len();
-                        *sel = (*sel).min(n.saturating_sub(1));
                     }
                 }
                 if again {
@@ -3886,6 +4443,45 @@ impl App {
                         &self.search_cache.db_hits,
                         60,
                     );
+                }
+            }
+            Msg::UpdateAvailable(rel) => {
+                self.update_available = Some(rel);
+                self.dirty = true;
+            }
+            Msg::UpdateStage(st) => {
+                if let crate::update::Stage::Done { already_latest: false, .. } = &st {
+                    self.update_available = None;
+                }
+                self.update_stage = Some(st);
+                self.dirty = true;
+            }
+            Msg::Weather(res) => {
+                self.weather_in_flight = false;
+                let announce = std::mem::take(&mut self.weather_announce);
+                match res {
+                    Ok(w) => {
+                        let summary = w.summary();
+                        let prev = self.look.weather;
+                        self.weather = Some(w);
+                        self.tick_look();
+                        if self.motion_ok && self.scenery && prev != self.look.weather {
+                            self.scene_fade = Some(SceneFade {
+                                at: Instant::now(),
+                                from_scenery: true,
+                                from_look: crate::scene::Look { weather: prev, ..self.look },
+                            });
+                        }
+                        if announce {
+                            self.say(format!("weather: {summary}"));
+                        }
+                        self.dirty = true;
+                    }
+                    Err(e) => {
+                        if announce {
+                            self.say(format!("weather unavailable: {e}"));
+                        }
+                    }
                 }
             }
             Msg::GitDone(id, res) => {
@@ -4026,6 +4622,7 @@ impl App {
                 }
                 t.busy = false;
                 t.since = Instant::now();
+                t.updated = unix_now();
                 if let (Some(sent), Some(first)) = (t.sent_at.take(), t.first_at.take()) {
                     let secs = t.since.duration_since(first).as_secs_f32();
                     // ~4 bytes per token: an estimate, labelled as one.
@@ -4096,6 +4693,7 @@ impl App {
                 if self.catalog.get(&name) != Some(&m) {
                     self.catalog.insert(name, m);
                     write_json("models.json", &self.catalog);
+                    self.fix_effort();
                 }
             }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
@@ -4181,6 +4779,7 @@ impl App {
                     drive: None,
                     standing: None,
                     helper: false,
+                    folder: None,
                 };
                 let mut l = Thread::new(meta, Vec::new(), true);
                 if !prompt.is_empty() {
@@ -4188,6 +4787,7 @@ impl App {
                 }
                 l.busy = true;
                 l.since = Instant::now();
+                l.updated = unix_now();
                 self.threads.push(l);
                 let j = self.threads.len() - 1;
                 self.save(j);
@@ -4234,6 +4834,7 @@ impl App {
                 l.meta.done = Some(ok);
                 l.busy = false;
                 l.since = Instant::now();
+                l.updated = unix_now();
                 l.unread = !shown;
                 self.save(j);
                 self.refresh_live(id);
@@ -4379,6 +4980,7 @@ impl App {
             orchestrate,
             python: py,
             native: t.meta.native,
+            discover: false,
         };
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
@@ -4474,6 +5076,7 @@ impl App {
         t.interrupting = false;
         t.busy = true;
         t.since = Instant::now();
+        t.updated = unix_now();
         t.sent_at = Some(t.since);
         t.first_at = None;
         t.out_bytes = 0;
@@ -4507,7 +5110,7 @@ impl App {
     }
 
     fn new_thread(&mut self, kind: Kind, model: Option<String>, worktree: bool, bili: bool, cwd: Option<PathBuf>) -> usize {
-        self.new_thread_with(kind, model, None, worktree, bili, cwd)
+        self.new_thread_with(kind, model, None, worktree, bili, cwd, None)
     }
 
     fn new_thread_with(
@@ -4518,6 +5121,7 @@ impl App {
         worktree: bool,
         bili: bool,
         cwd: Option<PathBuf>,
+        folder: Option<i64>,
     ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
@@ -4560,6 +5164,7 @@ impl App {
             drive: None,
             standing: None,
             helper: false,
+            folder,
         };
         let mut t = Thread::new(meta, Vec::new(), true);
         if bili && !provider::which("bili") {
@@ -4570,30 +5175,133 @@ impl App {
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
+        let i = self.focus;
         self.ensure_running(i);
         self.save(i);
         i
     }
 
+    fn is_unused_room(&self, i: usize) -> bool {
+        let Some(t) = self.threads.get(i) else { return false };
+        if !t.loaded
+            || t.meta.parent.is_some()
+            || t.meta.lane.is_some()
+            || t.meta.helper
+            || t.delegated.is_some()
+            || t.turns > 0
+            || t.busy
+            || !t.queue.is_empty()
+            || !t.procs.is_empty()
+            || !t.approvals.is_empty()
+            || t.renamed
+            || t.meta.drive.is_some()
+            || t.meta.standing.is_some()
+            || t.handoff.is_some()
+            || self.comparisons.contains_key(&t.meta.id)
+            || self.threads.iter().any(|c| c.meta.parent == Some(t.meta.id))
+        {
+            return false;
+        }
+        let live_draft = i == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty());
+        if live_draft || !t.draft.trim().is_empty() || !t.draft_attach.is_empty() || self.attachment_room == Some(Some(t.meta.id)) {
+            return false;
+        }
+        !t.blocks.iter().any(|b| !matches!(b, Block::Notice(_)))
+    }
+
+    fn drop_unused_room_at(&mut self, root: usize) {
+        let id = self.threads[root].meta.id;
+        self.cancel_comparison(root);
+        let t = self.threads.remove(root);
+        self.kernels.remove(&t.meta.id);
+        self.cancel_bash_for(t.meta.id);
+        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
+            check.abort();
+        }
+        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
+            job.abort();
+        }
+        if let Some(s) = self.store.as_mut() {
+            let _ = s.delete(id);
+        }
+        self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
+        if self.room_menu.as_ref().is_some_and(|m| m.room == id) {
+            self.room_menu = None;
+        }
+        if self.focus > root {
+            self.focus -= 1;
+        } else if self.focus == root {
+            self.focus = self.top().last().copied().unwrap_or(0);
+        }
+    }
+
+    fn prune_focused_unused_room(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        let root = self.root_of(self.focus);
+        if !self.is_unused_room(root) {
+            return;
+        }
+        self.drop_unused_room_at(root);
+        let gone_panel = |x: Option<ThreadId>, threads: &[Thread]| x.is_some_and(|x| !threads.iter().any(|t| t.meta.id == x));
+        if gone_panel(self.split, &self.threads) || gone_panel(self.left, &self.threads) || self.threads.len() < 2 {
+            self.close_panel();
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.attach.clear();
+        if !self.threads.is_empty() {
+            self.ensure_loaded(self.focus);
+            self.unstash(self.focus);
+            self.sync_side_panel(None);
+        }
+    }
+
     fn set_focus(&mut self, i: usize) {
         if i < self.threads.len() {
-            if i != self.focus {
+            let changed = i != self.focus;
+            let (old_root_id, old_cwd) = if changed {
+                self.threads.get(self.focus).map_or((None, None), |t| {
+                    let r = self.root_of(self.focus);
+                    let _ = t;
+                    (Some(self.threads[r].meta.id), Some(self.threads[r].meta.cwd.clone()))
+                })
+            } else {
+                (None, None)
+            };
+            if changed {
+                self.clear_selection();
                 self.stash();
             }
             let id = self.threads[i].meta.id;
             let root = self.root_of(i);
+            let new_root_id = self.threads[root].meta.id;
             if i != root {
                 // A lane opens in the side panel, beside its room.
-                self.left = Some(self.threads[root].meta.id);
+                self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.left != Some(id) && self.split != Some(id) {
-                // Another room: the panel belonged to the one we left.
+            } else if self.launcher {
+                self.left = Some(id);
+            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) {
+                // Another room, and the panel was a chat beside the one we left.
+                // A todo, diff or other view stays where it is.
                 self.close_panel();
             }
-            let changed = i != self.focus;
+            if changed {
+                if let Some(old_id) = old_root_id.filter(|&oid| oid != new_root_id) {
+                    if self.left != Some(old_id) && self.split != Some(old_id) {
+                        if let Some(old_idx) = self.idx(old_id).filter(|&idx| self.is_unused_room(idx)) {
+                            self.drop_unused_room_at(old_idx);
+                        }
+                    }
+                }
+            }
+            let i = self.idx(id).unwrap_or(0);
             self.focus = i;
             if changed {
+                self.side_scroll = None;
                 self.unstash(i);
             }
             self.ensure_loaded(i);
@@ -4602,7 +5310,112 @@ impl App {
             }
             self.threads[i].unread = false;
             self.deferred = false;
-            self.view = View::Chat;
+            let root_now = self.root_of(i);
+            if !(i == root_now && !matches!(self.view, View::Chat)) {
+                self.view = View::Chat;
+            } else if changed && old_root_id != Some(self.threads[root_now].meta.id) {
+                self.sync_side_panel(old_cwd.as_deref());
+            }
+            if i != root_now {
+                let lane = self.threads[i].meta.id;
+                self.note_dock(DockTab::Lane(lane));
+            }
+        }
+    }
+
+    fn sync_side_panel(&mut self, old_cwd: Option<&Path>) {
+        let r = self.root_of(self.focus);
+        let Some(t) = self.threads.get(r) else { return };
+        let new_id = t.meta.id;
+        let new_cwd = t.meta.cwd.clone();
+        let dir_changed = old_cwd != Some(new_cwd.as_path());
+        let proj_changed = if dir_changed {
+            let new_proj = self.project_for(&new_cwd);
+            old_cwd.map(|d| self.project_for(d)).as_deref() != Some(new_proj.as_str())
+        } else {
+            false
+        };
+        enum Action {
+            None,
+            Files,
+            Diff,
+            Docs,
+            Todo,
+            Worktrees,
+        }
+        let action = match &mut self.view {
+            View::Chat => Action::None,
+            View::Files => {
+                if self.explorer.root != new_cwd {
+                    Action::Files
+                } else {
+                    Action::None
+                }
+            }
+            View::Diff { tid, text, scroll, cache, mode, sel, preview, confirm, nav } => {
+                if *tid != new_id {
+                    let has_turn = self.threads[r].base.is_some() && !self.rail_all;
+                    if *mode == DiffMode::Turn && !has_turn {
+                        *mode = DiffMode::All;
+                    }
+                    *tid = new_id;
+                    *text = "looking at changes…".into();
+                    *scroll = 0;
+                    *cache = None;
+                    *sel = 0;
+                    *preview = false;
+                    *confirm = false;
+                    *nav = false;
+                    Action::Diff
+                } else {
+                    Action::None
+                }
+            }
+            View::Docs { sel, scroll } => {
+                if self.docs.root != new_cwd {
+                    *sel = 0;
+                    *scroll = 0;
+                    Action::Docs
+                } else {
+                    Action::None
+                }
+            }
+            View::Todo { all, sel, scroll } => {
+                if !*all && proj_changed {
+                    *sel = 0;
+                    *scroll = 0;
+                }
+                Action::Todo
+            }
+            View::Worktrees { repo, .. } => {
+                let next_repo = git::root(&new_cwd);
+                if *repo != next_repo {
+                    Action::Worktrees
+                } else {
+                    Action::None
+                }
+            }
+            View::Usage { all, scroll, .. } => {
+                if !*all && proj_changed {
+                    *scroll = 0;
+                }
+                Action::None
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Files => {
+                self.explorer.close_preview();
+                self.explorer.load(new_cwd, &self.out);
+            }
+            Action::Diff => {
+                self.diff_list_top = None;
+                self.diff_jump = None;
+                self.refresh_live(new_id);
+            }
+            Action::Docs => self.open_docs(),
+            Action::Todo => self.reload_todos(),
+            Action::Worktrees => self.open_worktrees(),
         }
     }
 
@@ -4671,14 +5484,15 @@ impl App {
         };
         // Plain letters are always typing. Shortcuts need alt (the panel's buttons
         // send alt+letter when clicked), so a message never turns into an action.
-        if k.modifiers != KeyModifiers::ALT || !"skcuhrtid".contains(c) {
+        if k.modifiers != KeyModifiers::ALT || !DOCK_ITEMS.iter().any(|item| item.2 == c) {
             return false;
         }
         self.launcher = false;
         match c {
-            's' => self.open_lane(false, None),
-            'k' => self.open_lane(true, None),
-            'c' => self.open_diff(),
+            's' => self.open_lane(false, None, None),
+            'k' => self.open_lane(true, None, None),
+            'c' => self.open_changes(),
+            'f' => self.open_files(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
             'r' => self.pair_room(),
@@ -4734,6 +5548,7 @@ impl App {
     /// /archived to bring back; otherwise it is deleted for good.
     pub fn remove_room(&mut self, i: usize, archive: bool) {
         let root = self.root_of(i);
+        let archive = archive && !self.is_unused_room(root);
         let id = self.threads[root].meta.id;
         let title = self.threads[root].meta.title.clone();
         let keep = self.threads.get(self.focus).map(|t| t.meta.id).filter(|&f| f != id && self.threads[self.focus].meta.parent != Some(id));
@@ -4791,6 +5606,8 @@ impl App {
             self.welcome = false;
             self.view = View::Chat;
             self.set_focus(i);
+            self.threads[i].since = Instant::now();
+            self.threads[i].updated = unix_now();
             self.save(i);
             let title = self.threads[i].meta.title.clone();
             self.say(format!("restored {title}"));
@@ -4800,11 +5617,16 @@ impl App {
     fn load_room_into_memory(&mut self, id: ThreadId) {
         let Some(s) = self.store.as_ref() else { return };
         let Ok(saved) = s.load_room(id) else { return };
-        for (m, _) in saved {
+        let now = unix_now();
+        for (m, updated) in saved {
+            self.next_id = self.next_id.max(m.id + 1);
             if self.idx(m.id).is_none() {
                 let stopped = m.stopped;
                 let mut t = Thread::new(m, Vec::new(), false);
                 t.stopped = stopped;
+                t.updated = updated;
+                let ago = Duration::from_secs(now.saturating_sub(updated));
+                t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
                 self.threads.push(t);
             }
         }
@@ -4814,11 +5636,14 @@ impl App {
     /// row in the list (not a lane beside the room).
     pub fn fork_room(&mut self, i: usize) {
         self.ensure_loaded(i);
-        let title = self.threads[self.root_of(i)].meta.title.clone();
+        let root = &self.threads[self.root_of(i)].meta;
+        let title = root.title.clone();
+        let folder = root.folder;
         match self.open_lane_at(i, true, None, None, true) {
             Ok(j) => {
                 let t = &mut self.threads[j];
                 t.meta.parent = None;
+                t.meta.folder = folder;
                 t.meta.title = format!("{title} · fork");
                 self.split = None;
                 self.left = None;
@@ -4868,6 +5693,7 @@ impl App {
                 self.ensure_loaded(i);
                 self.copy_last();
             }
+            "folder" => self.open_folders(Folders::Move(self.threads[i].meta.id)),
             "archive" => self.remove_room(i, true),
             "delete" => self.remove_room(i, false),
             _ => {}
@@ -4919,6 +5745,16 @@ impl App {
 
     /// ⌘\: close whatever is in the side panel, or open its list.
     pub fn toggle_dock(&mut self) {
+        if self.dock_tabs.len() > 1 {
+            if let Some(i) = self.dock_tabs.iter().position(|t| self.tab_live(t)) {
+                self.close_dock_tab(i);
+                return;
+            }
+        }
+        if self.dock_tabs.len() == 1 && self.dock_tabs.first().is_some_and(|t| self.tab_live(t)) {
+            self.dock_tabs.clear();
+            self.dock_at = 0;
+        }
         if !matches!(self.view, View::Chat) {
             self.view = View::Chat;
         } else if self.panel().is_some() {
@@ -4926,6 +5762,62 @@ impl App {
         } else {
             self.open_dock();
         }
+        self.dock_keys = self.launcher;
+    }
+
+    pub fn tab_live(&self, tab: &DockTab) -> bool {
+        match tab {
+            DockTab::Lane(id) => matches!(self.view, View::Chat) && self.split == Some(*id),
+            DockTab::Todo => matches!(self.view, View::Todo { .. }),
+            DockTab::Docs => matches!(self.view, View::Docs { .. }),
+            DockTab::Diff => matches!(self.view, View::Diff { .. }),
+            DockTab::Files => matches!(self.view, View::Files),
+            DockTab::Usage => matches!(self.view, View::Usage { .. }),
+            DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
+        }
+    }
+
+    fn note_dock(&mut self, tab: DockTab) {
+        if let Some(i) = self.dock_tabs.iter().position(|t| *t == tab) {
+            self.dock_at = i;
+        } else {
+            self.dock_tabs.push(tab);
+            self.dock_at = self.dock_tabs.len() - 1;
+        }
+    }
+
+    fn apply_dock(&mut self, tab: DockTab) {
+        match tab {
+            DockTab::Lane(id) => {
+                if let Some(i) = self.idx(id) {
+                    self.set_focus(i);
+                }
+            }
+            DockTab::Todo => self.open_todo(),
+            DockTab::Docs => self.open_docs(),
+            DockTab::Diff => self.open_changes(),
+            DockTab::Files => self.open_files(),
+            DockTab::Usage => self.open_usage(),
+            DockTab::Worktrees => self.open_worktrees(),
+        }
+    }
+
+    fn close_dock_tab(&mut self, i: usize) {
+        if i >= self.dock_tabs.len() {
+            return;
+        }
+        self.dock_tabs.remove(i);
+        if self.dock_tabs.is_empty() {
+            self.dock_at = 0;
+            self.close_panel();
+            self.view = View::Chat;
+            self.dock_keys = false;
+            return;
+        }
+        let next = i.min(self.dock_tabs.len() - 1);
+        self.dock_at = next;
+        let tab = self.dock_tabs[next];
+        self.apply_dock(tab);
         self.dock_keys = self.launcher;
     }
 
@@ -5008,12 +5900,38 @@ impl App {
         true
     }
 
-    fn open_lane(&mut self, fork: bool, with: Option<Kind>) {
+    fn open_lane(&mut self, fork: bool, with: Option<Kind>, title: Option<String>) {
         if self.threads.get(self.focus).is_none() {
             return self.say("start a room first");
         }
-        if let Err(e) = self.open_lane_at(self.focus, fork, with, None, true) {
-            self.say(e);
+        match self.open_lane_at(self.focus, fork, with, None, true) {
+            Ok(j) => {
+                if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+                    self.rename_lane(j, &title);
+                }
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    fn rename_lane(&mut self, j: usize, title: &str) {
+        let title = provider::one_line(title, 48);
+        if title.is_empty() {
+            return;
+        }
+        self.threads[j].meta.title = title;
+        self.threads[j].renamed = true;
+        self.save(j);
+    }
+
+    /// First word is an agent when it names one; everything else is the tab's name.
+    fn side_args(&self, args: &[&str]) -> (Option<Kind>, String) {
+        match args.first() {
+            Some(a) => match self.parse_kind(a) {
+                Some(k) => (Some(k), args[1..].join(" ")),
+                None => (None, args.join(" ")),
+            },
+            None => (None, String::new()),
         }
     }
 
@@ -5090,6 +6008,7 @@ impl App {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -5121,6 +6040,7 @@ impl App {
             self.split = Some(id);
             self.launcher = false;
             self.threads[i].unread = true;
+            self.note_dock(DockTab::Lane(id));
         } else {
             self.threads[i].unread = true;
         }
@@ -5217,7 +6137,13 @@ impl App {
                     Some(Ok(m)) => Some(m),
                     Some(Err(e)) => return json!({"error": e}),
                 };
-                let effort = a["effort"].as_str().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+                let effort = match a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()) {
+                    Some(raw) => match self.canon_effort(&kind, model.as_deref(), raw) {
+                        Ok(e) => Some(e),
+                        Err(e) => return json!({"error": e}),
+                    },
+                    None => None,
+                };
                 let n = self.next_deleg;
                 self.next_deleg += 1;
                 let asker = self.threads[i].meta.kind.name().to_string();
@@ -5226,7 +6152,7 @@ impl App {
                     Some(m) => format!("{} on {m}", kind.name()),
                     None => kind.name().to_string(),
                 };
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), state: DState::Asking, thread: None, text: String::new(), delivered: false });
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false });
                 // Choosing orchestrator mode is the person's consent to delegation.
                 if orch || self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {who}: {}", provider::one_line(&task, 80))));
@@ -5308,6 +6234,9 @@ impl App {
                 };
                 match self.open_lane_at(i, fork, with, draft.clone(), false) {
                     Ok(j) => {
+                        if let Some(title) = a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.rename_lane(j, title);
+                        }
                         if let Some(m) = model {
                             // The lane's agent started on its default: restart it on this model.
                             let t = &mut self.threads[j];
@@ -5485,7 +6414,7 @@ impl App {
             self.wake(room);
             return;
         }
-        let (room, kind, task, model, effort) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone());
+        let (room, kind, task, model, effort, title) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone());
         let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
         let root = self.root_of(src);
         let s = &self.threads[root];
@@ -5495,7 +6424,7 @@ impl App {
         let mut t = Thread::new(
             ThreadMeta {
                 id,
-                title: format!("{} for {asker}", kind.name()),
+                title: title.filter(|s| !s.is_empty()).map(|s| provider::one_line(&s, 48)).unwrap_or_else(|| format!("{} for {asker}", kind.name())),
                 kind,
                 model: model.clone(),
                 cwd: s.meta.cwd.clone(),
@@ -5518,6 +6447,7 @@ impl App {
                 drive: None,
                 standing: None,
                 helper: true,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -5682,6 +6612,31 @@ impl App {
         true
     }
 
+    fn open_changes(&mut self) {
+        self.launcher = false;
+        if let View::Diff { tid, .. } = self.view {
+            self.diff_close_preview();
+            self.refresh_live(tid);
+        } else {
+            self.show_diff(Some(DiffMode::Unstaged));
+        }
+    }
+
+    pub(crate) fn resolve_diff_jump(&mut self) {
+        let View::Diff { text, sel, scroll, preview, .. } = &mut self.view else { return };
+        if text == "looking at changes…" {
+            return;
+        }
+        let Some(path) = self.diff_jump.take() else { return };
+        if let Some((idx, file)) = diff_targets(text).iter().enumerate().find(|(_, t)| {
+            t.kind == DiffKind::File && (t.path == path || t.rename_from.as_deref() == Some(path.as_str()))
+        }) {
+            *sel = idx;
+            *scroll = file.line;
+            *preview = true;
+        }
+    }
+
     /// Open or cycle `View::Diff`: this turn → unstaged → staged → all uncommitted → chat.
     fn open_diff(&mut self) {
         let r = self.root_of(self.focus);
@@ -5704,6 +6659,7 @@ impl App {
         let r = self.root_of(self.focus);
         let Some(t) = self.threads.get(r) else { return };
         let id = t.meta.id;
+        self.diff_list_top = None;
         self.view = View::Diff {
             tid: id,
             text: "looking at changes…".into(),
@@ -5711,15 +6667,17 @@ impl App {
             cache: None,
             mode,
             sel: 0,
+            preview: false,
             confirm: false,
             nav: false,
         };
+        self.note_dock(DockTab::Diff);
         self.refresh_live(id);
     }
 
     fn diff_set_mode(&mut self, next: DiffMode) {
         let tid = match &mut self.view {
-            View::Diff { tid, mode, text, scroll, cache, sel, confirm, .. } => {
+            View::Diff { tid, mode, text, scroll, cache, sel, preview, confirm, .. } => {
                 if *mode == next {
                     return;
                 }
@@ -5728,11 +6686,13 @@ impl App {
                 *scroll = 0;
                 *cache = None;
                 *sel = 0;
+                *preview = false;
                 *confirm = false;
                 *tid
             }
             _ => return,
         };
+        self.diff_list_top = None;
         self.refresh_live(tid);
     }
 
@@ -5781,8 +6741,14 @@ impl App {
         let Some(i) = self.idx(tid) else { return };
         let dir = self.threads[i].meta.cwd.clone();
         let out = self.out.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = out.send(Msg::GitDone(tid, f(&dir)));
+        let queue = self.diff_write.clone();
+        tokio::spawn(async move {
+            let guard = queue.lock_owned().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                f(&dir)
+            }).await.unwrap_or_else(|e| Err(format!("Git job failed: {e}")));
+            let _ = out.send(Msg::GitDone(tid, result));
         });
     }
 
@@ -5790,6 +6756,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.stage_diff_target(tid, target);
+    }
+
+    fn stage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -5833,6 +6803,10 @@ impl App {
         let Some((tid, target, _)) = self.selected_diff_target() else {
             return self.say("nothing selected");
         };
+        self.unstage_diff_target(tid, target);
+    }
+
+    fn unstage_diff_target(&mut self, tid: ThreadId, target: DiffTarget) {
         let (mode, text) = match &mut self.view {
             View::Diff { mode, confirm, text, .. } => {
                 *confirm = false;
@@ -5944,14 +6918,47 @@ impl App {
         self.say(format!("quoted {}", target.path));
     }
 
+    fn diff_file_preview(&mut self, k: usize) {
+        if let View::Diff { text, sel, scroll, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(file) = targets.get(k).filter(|t| t.kind == DiffKind::File) {
+                *preview = !(*preview && targets.get(*sel).is_some_and(|t| t.path == file.path));
+                *sel = k;
+                *scroll = file.line;
+                *confirm = false;
+            }
+        }
+    }
+
+    fn diff_close_preview(&mut self) {
+        if let View::Diff { text, sel, preview, confirm, .. } = &mut self.view {
+            let targets = diff_targets(text);
+            if let Some(k) = (0..=(*sel).min(targets.len().saturating_sub(1))).rev()
+                .find(|&k| targets.get(k).is_some_and(|t| t.kind == DiffKind::File))
+            {
+                *sel = k;
+            }
+            *preview = false;
+            *confirm = false;
+        }
+    }
+
     fn diff_step(&mut self, delta: isize, targets: &[DiffTarget], view_h: usize) {
         if targets.is_empty() {
             self.scroll(if delta < 0 { 3 } else { -3 });
             return;
         }
-        if let View::Diff { sel, scroll, confirm, .. } = &mut self.view {
-            if delta < 0 {
-                *sel = sel.saturating_sub(1).min(targets.len() - 1);
+        self.diff_list_top = None;
+        if let View::Diff { sel, scroll, preview, confirm, .. } = &mut self.view {
+            *sel = (*sel).min(targets.len() - 1);
+            if !*preview {
+                let is_file = |k: &usize| targets[*k].kind == DiffKind::File;
+                let next = if delta < 0 { (0..*sel).rev().find(is_file) } else { (*sel + 1..targets.len()).find(is_file) };
+                if let Some(next) = next {
+                    *sel = next;
+                }
+            } else if delta < 0 {
+                *sel = sel.saturating_sub(1);
             } else {
                 *sel = (*sel + 1).min(targets.len() - 1);
             }
@@ -5968,8 +6975,8 @@ impl App {
     }
 
     fn diff_key(&mut self, k: KeyEvent) -> bool {
-        let (targets, confirm, nav) = match &self.view {
-            View::Diff { text, confirm, nav, .. } => (diff_targets(text), *confirm, *nav),
+        let (targets, sel, preview, confirm, nav) = match &self.view {
+            View::Diff { text, sel, preview, confirm, nav, .. } => (diff_targets(text), *sel, *preview, *confirm, *nav),
             _ => return false,
         };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -6011,6 +7018,14 @@ impl App {
         }
         let view_h = self.body_h.saturating_sub(1) as usize;
         match k.code {
+            KeyCode::Enter | KeyCode::Right if !preview && self.input.is_empty() && !targets.is_empty() => {
+                self.diff_file_preview(sel);
+                return true;
+            }
+            KeyCode::Left if preview && self.input.is_empty() => {
+                self.diff_close_preview();
+                return true;
+            }
             KeyCode::Up if self.input.is_empty() && self.hist.is_none() => {
                 self.diff_step(-1, &targets, view_h);
                 return true;
@@ -6019,12 +7034,13 @@ impl App {
                 self.diff_step(1, &targets, view_h);
                 return true;
             }
-            KeyCode::PageUp => {
-                self.scroll(view_h.max(1) as isize);
-                return true;
-            }
-            KeyCode::PageDown => {
-                self.scroll(-(view_h.max(1) as isize));
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let d = if k.code == KeyCode::PageUp { -(view_h.max(1) as isize) } else { view_h.max(1) as isize };
+                if preview {
+                    self.scroll(-d);
+                } else if let Some((_, top)) = self.diff_list {
+                    self.diff_list_top = Some(top.saturating_add_signed(d));
+                }
                 return true;
             }
             KeyCode::Delete if self.input.is_empty() => {
@@ -6037,6 +7053,10 @@ impl App {
                         *confirm = false;
                     }
                     self.say("discard cancelled");
+                    return true;
+                }
+                if preview {
+                    self.diff_close_preview();
                     return true;
                 }
                 if nav {
@@ -6095,6 +7115,12 @@ impl App {
         };
         let t = &mut self.threads[r];
         if crate::git::root(&t.meta.cwd).is_none() {
+            if let View::Diff { tid, text, cache, .. } = &mut self.view
+                && *tid == t.meta.id
+            {
+                *text = "This workspace is not a Git repository.".into();
+                *cache = None;
+            }
             return;
         }
         if t.diffing {
@@ -6196,8 +7222,15 @@ impl App {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t = Thread::new(meta, blocks, true);
+        if f.when > 0 {
+            let when = f.when as u64;
+            t.updated = when;
+            let ago = Duration::from_secs(unix_now().saturating_sub(when));
+            t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
+        }
         t.push(Block::Notice(format!("resumed {} session {}; the agent keeps its own context", f.kind.name(), short_id(&f.id))));
         self.threads.push(t);
         let i = self.threads.len() - 1;
@@ -6239,6 +7272,7 @@ impl App {
 
     pub fn open_usage(&mut self) {
         self.view = View::Usage { rows: None, range: 2, all: self.focused().is_none(), scroll: 0 };
+        self.note_dock(DockTab::Usage);
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
             let (rows, off) = crate::usage::scan(&crate::store::data_dir());
@@ -6262,6 +7296,7 @@ impl App {
             busy: repo.is_some(),
             error: repo.is_none().then(|| "Not in a git repository".to_string()),
         };
+        self.note_dock(DockTab::Worktrees);
         self.refresh_worktrees();
     }
 
@@ -6638,7 +7673,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_))).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_))).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -6658,14 +7693,17 @@ impl App {
                 self.secret_buf.push_str(s.trim());
                 self.dirty = true;
             }
-            Event::Paste(s) => {
-                let s = s.replace("\r\n", "\n").replace('\r', "\n");
-                // Dragging files into the terminal pastes their paths: they attach.
-                if !self.drop_files(&s) {
-                    self.input.insert_str(self.cursor, &s);
-                    self.cursor += s.len();
-                }
+            Event::Paste(s) if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) => {
+                let m = self.menu.as_mut().unwrap();
+                m.query.push_str(&s.trim().replace(['\r', '\n'], " "));
+                m.sel = 0;
+                m.top = 0;
             }
+            Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
+                self.todo_insert(&s);
+            }
+            Event::Paste(s) if s.is_empty() && crate::attachment::NATIVE => self.request_attachment(true),
+            Event::Paste(s) => self.paste_text(&s),
             Event::Mouse(m) => {
                 if self.welcome && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                     let code = if m.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
@@ -6720,9 +7758,32 @@ impl App {
                 }
                 match m.kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        self.clear_selection();
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                        if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
+                            self.scroll_sidebar(-d);
+                            return;
+                        }
+                        if matches!(self.view, View::Diff { .. })
+                            && let Some((_, top)) = self.diff_list.filter(|(r, _)| hit(r))
+                        {
+                            self.diff_list_top = Some(top.saturating_add_signed(-d));
+                            return;
+                        }
+                        if matches!(self.view, View::Files) {
+                            let files = &mut self.explorer;
+                            if files.tree_area.as_ref().is_some_and(hit) {
+                                files.top = files.top.saturating_add_signed(-d);
+                                return;
+                            }
+                            if files.preview_area.as_ref().is_some_and(hit) {
+                                files.preview_top = files.preview_top.saturating_add_signed(-d);
+                                return;
+                            }
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat) || self.panel().is_some_and(|p| p.0 != i) => {
+                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files)
+                                || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                                 }
@@ -6744,12 +7805,27 @@ impl App {
                             self.dirty = true;
                             return;
                         }
-                        if let Some((x,width)) = self.resizing {
-                            self.split_percent = ((m.column.saturating_sub(x) as u32 * 100 / width.max(1) as u32) as u16).clamp(30,70);
+                        if let Some((x, width, compact)) = self.resizing {
+                            let left = m.column.saturating_sub(x);
+                            if compact {
+                                self.workspace_list_width = Some(width.saturating_sub(left.saturating_add(1)).clamp(26, (width / 2).max(26)));
+                            } else {
+                                self.split_percent = ((left as u32 * 100 / width.max(1) as u32) as u16).clamp(30, 70);
+                            }
                             self.dirty = true;
                             return;
                         }
-                        let Some((room, y, h, max)) = self.drag else { return };
+                        let Some((room, y, h, max)) = self.drag else {
+                            if let Some(anchor) = self.sel_anchor {
+                                self.sel_at = Some((m.column, m.row));
+                                self.sel_moved |= selection_range(anchor, (m.column, m.row), self.sel_bounds).is_some();
+                                if self.sel_moved {
+                                    self.pending_click = None;
+                                }
+                                self.dirty = true;
+                            }
+                            return;
+                        };
                         self.bar_to(room, y, h, max, m.row);
                         return;
                     }
@@ -6772,13 +7848,32 @@ impl App {
                             }
                             self.dirty = true;
                         }
+                        let pending = self.pending_click.take();
+                        if self.sel_moved {
+                            self.copy_selection();
+                            self.sel_moved = false;
+                            self.dirty = true;
+                        } else {
+                            self.clear_selection();
+                            if let Some((h, col, row)) = pending {
+                                self.click(h, col, row);
+                                self.dirty = true;
+                            }
+                        }
                         return;
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
                         // Right-click a room: its menu, where you clicked.
-                        let room = self.hits.iter().rev().find(|(r, h)| hit(r) && matches!(h, Hit::Focus(_))).map(|p| p.1.clone());
+                        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+                            return;
+                        }
+                        let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
+                            .or_else(|| self.hits.iter().rev().find_map(|(r, h)| match h {
+                                Hit::Focus(i) if hit(r) => Some(*i),
+                                _ => None,
+                            }));
                         self.room_menu = match room {
-                            Some(Hit::Focus(i)) if i < self.threads.len() => {
+                            Some(i) if i < self.threads.len() => {
                                 let r = self.root_of(i);
                                 Some(RoomMenu { room: self.threads[r].meta.id, x: m.column, y: m.row, sel: 0, confirm: false })
                             }
@@ -6792,9 +7887,26 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
+                        let had_sel = self.sel_anchor.is_some();
                         let target = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                         if matches!(target, Some(Hit::Composer { .. })) {
                             self.dock_keys = false;
+                            self.todo_box = false;
+                        }
+                        if matches!(target, Some(Hit::TodoBox)) {
+                            self.todo_box = true;
+                        }
+                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_)));
+                        let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
+                        if selecting {
+                            let pos = ratatui::layout::Position::new(m.column, m.row);
+                            self.sel_anchor = Some((m.column, m.row));
+                            self.sel_at = Some((m.column, m.row));
+                            self.sel_bounds = self.sel_regions.iter().rev().find(|r| r.contains(pos)).copied();
+                            self.sel_moved = false;
+                            self.pending_click = if defer_click { target.clone().map(|h| (h, m.column, m.row)) } else { None };
+                        } else {
+                            self.clear_selection();
                         }
                         // A click inside a pane focuses it first, so the action lands there.
                         let pane = self.rooms.iter().chain(self.panes.iter()).find(|(r, _)| hit(r)).map(|p| p.1);
@@ -6815,15 +7927,16 @@ impl App {
                             return;
                         }
                         match target {
-                            Some(h) => self.click(h, m.column, m.row),
-                            None if pane.is_none() => return,
+                            Some(h) if !defer_click => self.click(h, m.column, m.row),
+                            Some(_) => {}
+                            None if pane.is_none() && !had_sel => return,
                             None => {}
                         }
                     }
                     _ => return,
                 }
             }
-            Event::Resize(..) => {}
+            Event::Resize(..) => self.clear_selection(),
             _ => return,
         }
         self.dirty = true;
@@ -6834,6 +7947,82 @@ impl App {
         let f = (row.saturating_sub(y) as f32 / h.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
         if let Some(o) = self.docs.open.as_mut() {
             o.scroll = (f * max as f32).round() as usize;
+        }
+    }
+
+    fn request_attachment(&mut self, paste: bool) {
+        if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
+            || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
+            || self.focused().is_some_and(|t| t.meta.lane.is_some())
+            || self.threads.is_empty() && !matches!(self.view, View::Chat)
+        {
+            return;
+        }
+        if !crate::attachment::NATIVE {
+            return self.say("Drag an image into the terminal or use /image <path>");
+        }
+        if self.attachment_room.is_some() {
+            return;
+        }
+        self.attachment_room = Some(self.focused().map(|t| t.meta.id));
+        let out = self.out.clone();
+        let number = self.clipboard_images.len() + 1;
+        tokio::spawn(async move {
+            let result = if paste { crate::attachment::paste(number).await } else { crate::attachment::choose().await };
+            let _ = out.send(Msg::Attachment(result));
+        });
+        self.say(if paste { "Reading clipboard…" } else { "Choose images to attach…" });
+    }
+
+    fn finish_attachment(&mut self, result: anyhow::Result<crate::attachment::Input>) {
+        use crate::attachment::Input;
+        let Some(room) = self.attachment_room.take() else { return };
+        self.flash = None;
+        let other = match room {
+            Some(id) => match self.idx(id) {
+                Some(i) if i == self.focus => None,
+                Some(i) => Some(i),
+                None => return,
+            },
+            None if self.threads.is_empty() => None,
+            None => return,
+        };
+        let files = match result {
+            Ok(Input::ClipboardImage(dir, path)) => {
+                self.clipboard_images.push(dir);
+                vec![path]
+            }
+            Ok(Input::Files(files)) => files,
+            Ok(Input::Text(text)) => {
+                if let Some(i) = other {
+                    let t = &mut self.threads[i];
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    t.draft.insert_str(t.draft_cur, &text);
+                    t.draft_cur += text.len();
+                } else {
+                    self.paste_text(&text);
+                }
+                return;
+            }
+            Err(e) => return self.say(format!("{e} · drag an image here or use /image <path>")),
+        };
+        if let Some(i) = other {
+            let t = &mut self.threads[i];
+            for path in files {
+                if !t.draft_attach.contains(&path) {
+                    t.draft_attach.push(path);
+                }
+            }
+        } else {
+            self.attach_files(files);
+        }
+    }
+
+    fn paste_text(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if !self.drop_files(&s) {
+            self.input.insert_str(self.cursor, &s);
+            self.cursor += s.len();
         }
     }
 
@@ -6884,8 +8073,10 @@ impl App {
     }
 
     fn scroll(&mut self, d: isize) {
+        self.clear_selection();
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
@@ -6899,11 +8090,34 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if self.update_stage.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.close_update(),
+                KeyCode::Enter | KeyCode::Char('r') => {
+                    if self.update_preview {
+                        self.start_update(true);
+                    } else if matches!(self.update_stage, Some(crate::update::Stage::Done { already_latest: false, .. })) {
+                        self.update_restart = true;
+                        self.quit = true;
+                    } else if self.update_stage.as_ref().is_some_and(|s| s.is_finished()) {
+                        self.close_update();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.secret_for.is_some() {
             return self.secret_key(k);
         }
+        if self.copy_key(k) {
+            return;
+        }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+            return self.menu_key(k);
         }
         if self.app_key(k) {
             return;
@@ -6929,7 +8143,7 @@ impl App {
                 }
                 // Typing on the list starts the highlighted agent with that letter.
                 KeyCode::Char(_) if !ctrl && !alt && self.connection.is_none() => {
-                    self.click(Hit::Connect(self.connection_cursor), 0, 0);
+                    self.click(Hit::ConnectCard(self.connection_cursor), 0, 0);
                     if !self.welcome { self.plain_key(k); }
                 }
                 KeyCode::Enter => {
@@ -6959,10 +8173,13 @@ impl App {
             if self.launcher && self.launcher_key(k) {
                 return;
             }
+            if self.todo_box_key(k) {
+                return;
+            }
             if self.todo_key(k) {
                 return;
             }
-            if self.docs_key(k) {
+            if self.files_key(k) || self.docs_key(k) {
                 return;
             }
             if self.diff_key(k) {
@@ -7017,6 +8234,7 @@ impl App {
             KeyCode::Char('k') if ctrl => self.open_menu(MenuKind::Palette),
             KeyCode::Char('p') if ctrl => self.open_menu(MenuKind::Model),
             KeyCode::Char('f') if ctrl => self.open_search(None),
+            KeyCode::Char('v' | 'V') if ctrl || k.modifiers.contains(KeyModifiers::SUPER) => self.request_attachment(true),
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
                 View::Diff { .. } => self.view = View::Chat,
@@ -7112,6 +8330,10 @@ impl App {
             KeyCode::PageUp => self.scroll(self.body_h.saturating_sub(2) as isize),
             KeyCode::PageDown => self.scroll(-(self.body_h.saturating_sub(2) as isize)),
             KeyCode::Esc => {
+                if self.sel_anchor.is_some() && matches!(self.view, View::Chat) {
+                    self.clear_selection();
+                    return;
+                }
                 let at_bottom = self.threads.get(self.focus).is_some_and(|t| t.scroll == 0);
                 if !matches!(self.view, View::Chat) {
                     self.view = View::Chat;
@@ -7148,6 +8370,12 @@ impl App {
     fn discover_models(&mut self) {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         for agent in self.ready_agents() {
+            if matches!(
+                self.connection_status(&agent),
+                crate::connect::Status::Missing | crate::connect::Status::SignedOut
+            ) {
+                continue;
+            }
             if !self.discovering.insert(agent.clone()) { continue; }
             let Some(kind) = self.parse_kind(&agent) else { continue };
             let cwd = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or(self.cwd.clone());
@@ -7156,7 +8384,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, discover: true };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -7174,6 +8402,300 @@ impl App {
         }
     }
 
+    fn scroll_sidebar(&mut self, d: isize) {
+        self.clear_selection();
+        let first = self.side_scroll.unwrap_or(self.side_first).min(self.side_max);
+        self.side_scroll = Some(first.saturating_add_signed(d).min(self.side_max));
+        self.dirty = true;
+    }
+
+    fn open_folders(&mut self, page: Folders) {
+        self.welcome = false;
+        self.view = View::Chat;
+        self.open_menu(MenuKind::Folders(page));
+    }
+
+    fn folder_data(&self, page: Folders, query: &str) -> MenuData {
+        let open = |label: &str, detail: &str, page| Item::new(label, detail, Act::Folders(page));
+        let folder = |id| self.folders.iter().find(|f| f.id == id);
+        let detail = |f: &Folder| f.cwd.as_ref().map_or_else(|| "Chat folder".into(), |p| p.display().to_string());
+        let new = || open("+ New folder…", "Create a chat folder or link a project directory", Folders::New);
+        let mut items = Vec::new();
+        let mut filter = true;
+        let placeholder = match page {
+            Folders::List => {
+                items.push(new());
+                if let Some(t) = self.threads.get(self.root_of(self.focus)) {
+                    items.push(open("Move this chat…", "Choose a folder for the current chat", Folders::Move(t.meta.id)));
+                }
+                items.extend(self.folders.iter().map(|f| Item::new(&f.name, detail(f), Act::Folders(Folders::Open(f.id)))));
+                "Find a folder…".into()
+            }
+            Folders::New => {
+                items.push(open("Chat folder", "Group chats without linking a directory", Folders::Name(None)));
+                items.push(open("Project folder", "Open new and existing chats for a directory", Folders::Path(None)));
+                "Choose a folder type…".into()
+            }
+            Folders::Open(id) => {
+                if let Some(f) = folder(id) {
+                    items.push(open("+ New chat…", &detail(f), Folders::Agents(id)));
+                    items.push(open("Rename folder…", "", Folders::Name(Some(id))));
+                    if f.cwd.is_some() {
+                        items.push(Item::new("Add existing Kiln chats", "Find ungrouped chats from this directory", Act::FolderCollect(id)));
+                        items.push(open("Change project directory…", "Only new chats use the new directory", Folders::Path(Some(id))));
+                    }
+                    items.push(Item::new(if f.collapsed { "Expand in sidebar" } else { "Collapse in sidebar" }, "", Act::FolderToggle(id)));
+                    items.push(open("Remove folder…", "Keep all chats", Folders::Remove(id)));
+                    let mut rooms: Vec<_> = self.top().into_iter().filter(|&i| self.threads[i].meta.folder == Some(id)).collect();
+                    rooms.sort_by_key(|&i| std::cmp::Reverse((self.threads[i].updated, self.threads[i].since)));
+                    items.extend(rooms.into_iter().map(|i| {
+                        let t = &self.threads[i];
+                        Item::new(&t.meta.title, t.meta.kind.name(), Act::Focus(i)).dot(self.pal.hue(&t.meta.kind))
+                    }));
+                    format!("{} · find a chat or action…", f.name)
+                } else {
+                    "Folder not found".into()
+                }
+            }
+            Folders::Agents(id) => {
+                items.extend(self.ready_agents().into_iter().map(|a| {
+                    Item::new(&a, "", Act::FolderStart(id, a.clone())).dot(self.agent_hue(&a))
+                }));
+                match (folder(id), items.is_empty()) {
+                    (_, true) => "No agents installed".into(),
+                    (Some(f), false) => format!("Choose an agent for {}…", f.name),
+                    (None, false) => "Folder not found".into(),
+                }
+            }
+            Folders::Move(room) => {
+                let current = self.idx(room).and_then(|i| self.threads[i].meta.folder);
+                if current.is_some() {
+                    items.push(Item::new("No folder", "Take this chat out of its folder", Act::FolderMove(room, None)));
+                }
+                items.extend(self.folders.iter().map(|f| {
+                    Item::new(&f.name, detail(f), Act::FolderMove(room, Some(f.id)))
+                        .hint(if current == Some(f.id) { "current" } else { "" })
+                }));
+                if items.is_empty() {
+                    items.push(new());
+                }
+                "Move chat · its working directory stays the same".into()
+            }
+            Folders::Name(id) => {
+                filter = false;
+                items.push(Item::new(if id.is_some() { "Save name" } else { "Create chat folder" }, "", Act::FolderName(id, query.into())));
+                match id.and_then(folder) {
+                    Some(f) => format!("New name for {}…", f.name),
+                    None => "Type a folder name…".into(),
+                }
+            }
+            Folders::Path(id) => {
+                filter = false;
+                items.push(Item::new(if id.is_some() { "Save directory" } else { "Create project folder" }, "", Act::FolderPath(id, query.into())));
+                if id.is_none() {
+                    let cwd = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).display().to_string();
+                    items.push(Item::new("Use current directory", &cwd, Act::FolderPath(None, cwd.clone())));
+                }
+                "Paste or type a project directory (e.g. ~/projects/app)…".into()
+            }
+            Folders::Remove(id) => {
+                items.push(Item::new("Remove folder only", "Chats become ungrouped; no files or messages are deleted", Act::FolderRemove(id)));
+                folder(id).map_or_else(|| "Remove folder?".into(), |f| format!("Remove {}?", f.name))
+            }
+        };
+        if filter {
+            items = menu::filter(items, query);
+        }
+        MenuData {
+            items,
+            placeholder,
+            keys: vec![("↵".into(), "select".into()), ("↑↓".into(), "move".into()), ("esc".into(), "close".into())],
+            ..Default::default()
+        }
+    }
+
+    fn folder_input_error(&mut self, page: Folders, query: &str, error: impl Into<String>) {
+        self.open_folders(page);
+        if let Some(m) = self.menu.as_mut() {
+            m.query = query.to_string();
+        }
+        self.say(error);
+    }
+
+    fn save_folder_name(&mut self, id: Option<i64>, name: &str) {
+        let name = name.trim();
+        let res = if name.is_empty() || name.chars().any(char::is_control) {
+            Err("enter a folder name".into())
+        } else if self.folders.iter().any(|f| Some(f.id) != id && f.name.eq_ignore_ascii_case(name)) {
+            Err("a folder with that name already exists".into())
+        } else if let Some(id) = id {
+            self.update_folder(id, |f| f.name = name.to_string())
+        } else {
+            self.add_folder(name.to_string(), None).map(|_| ())
+        };
+        match res {
+            Ok(()) => self.say(format!("Folder: {name}")),
+            Err(e) => self.folder_input_error(Folders::Name(id), name, e),
+        }
+    }
+
+    fn save_folder_path(&mut self, id: Option<i64>, input: &str) {
+        let resolve = || {
+            let input = input.trim();
+            if input.is_empty() {
+                return None;
+            }
+            let path = if let Some(rel) = input.strip_prefix("~/") {
+                dirs::home_dir()?.join(rel)
+            } else if input == "~" {
+                dirs::home_dir()?
+            } else {
+                self.cwd.join(input)
+            };
+            let p = path.canonicalize().ok().filter(|p| p.is_dir()).or_else(|| {
+                let paths = dropped_paths(input)?;
+                (paths.len() == 1).then(|| self.cwd.join(&paths[0]).canonicalize().ok()).flatten().filter(|p| p.is_dir())
+            })?;
+            p.to_str()?;
+            Some(p)
+        };
+        let Some(cwd) = resolve() else {
+            return self.folder_input_error(Folders::Path(id), input, "choose an existing directory");
+        };
+        let result = if let Some(id) = id {
+            self.update_folder(id, |f| f.cwd = Some(cwd))
+                .map(|()| self.say("Project directory saved · existing chats unchanged"))
+        } else {
+            let base = provider::one_line(cwd.file_name().and_then(|n| n.to_str()).unwrap_or("Project"), 60);
+            let mut name = base.clone();
+            let mut suffix = 2;
+            while self.folders.iter().any(|f| f.name.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            self.add_folder(name, Some(cwd)).map(|id| self.collect_project_chats(id))
+        };
+        if let Err(e) = result {
+            self.folder_input_error(Folders::Path(id), input, e);
+        }
+    }
+
+    fn add_folder(&mut self, name: String, cwd: Option<PathBuf>) -> Result<i64, String> {
+        let id = match &self.store {
+            Some(s) => s.add_folder(&name, cwd.as_deref()).map_err(|e| format!("couldn't create folder: {e}"))?,
+            None => self.folders.last().map_or(1, |f| f.id + 1),
+        };
+        self.folders.push(Folder { id, name, cwd, collapsed: false });
+        self.open_folders(Folders::Open(id));
+        Ok(id)
+    }
+
+    fn collect_project_chats(&mut self, folder: i64) {
+        let Some(dir) = self.folders.iter().find(|f| f.id == folder).and_then(|f| f.cwd.as_deref()) else { return };
+        let ids = match &mut self.store {
+            Some(s) => match s.collect_project_chats(folder) {
+                Ok(ids) => ids,
+                Err(e) => return self.say(format!("couldn't add existing chats: {e}")),
+            },
+            None => self.threads.iter().filter(|t| {
+                t.meta.parent.is_none() && t.meta.folder.is_none() && crate::store::project_contains(dir, &t.meta.cwd)
+            }).map(|t| t.meta.id).collect(),
+        };
+        for &id in &ids {
+            if self.idx(id).is_none() {
+                self.load_room_into_memory(id);
+            }
+            if let Some(i) = self.idx(id) {
+                self.threads[i].meta.folder = Some(folder);
+            }
+        }
+        self.side_scroll = None;
+        self.open_folders(Folders::Open(folder));
+        self.say(match ids.len() {
+            0 => "No ungrouped Kiln chats for this directory".into(),
+            1 => "Added 1 existing chat".into(),
+            n => format!("Added {n} existing chats"),
+        });
+    }
+
+    fn update_folder(&mut self, id: i64, update: impl FnOnce(&mut Folder)) -> Result<(), String> {
+        let f = self.folders.iter_mut().find(|f| f.id == id).ok_or("folder no longer exists")?;
+        let mut next = f.clone();
+        update(&mut next);
+        if let Some(s) = &self.store {
+            s.update_folder(&next).map_err(|e| format!("couldn't update folder: {e}"))?;
+        }
+        *f = next;
+        Ok(())
+    }
+
+    fn toggle_folder(&mut self, id: i64) {
+        if let Err(e) = self.update_folder(id, |f| f.collapsed = !f.collapsed) {
+            self.say(e);
+        }
+    }
+
+    fn remove_folder(&mut self, id: i64) {
+        if let Some(s) = &mut self.store {
+            if let Err(e) = s.remove_folder(id) {
+                return self.say(format!("couldn't remove folder: {e}"));
+            }
+        }
+        self.folders.retain(|f| f.id != id);
+        for t in &mut self.threads {
+            if t.meta.folder == Some(id) {
+                t.meta.folder = None;
+            }
+        }
+        self.say("Folder removed · chats kept");
+    }
+
+    fn move_room_to_folder(&mut self, id: ThreadId, folder: Option<i64>) {
+        let Some(i) = self.idx(id).filter(|&i| self.threads[i].meta.parent.is_none()) else {
+            return self.say("chat no longer exists");
+        };
+        if let Some(folder) = folder {
+            let Some(f) = self.folders.iter().find(|f| f.id == folder) else {
+                return self.say("folder no longer exists");
+            };
+            if let Some(dir) = &f.cwd {
+                let cwd = &self.threads[i].meta.cwd;
+                let same_project = cwd.canonicalize().ok().is_some_and(|cwd| cwd.starts_with(dir))
+                    || crate::todo::project_of(cwd) == crate::todo::project_of(dir);
+                if !same_project {
+                    return self.say("This chat works in another directory. Use a chat folder, or start a new chat in this project.");
+                }
+            }
+        }
+        if let Some(s) = &self.store {
+            if let Err(e) = s.set_room_folder(id, folder) {
+                return self.say(format!("couldn't move chat: {e}"));
+            }
+        }
+        self.threads[i].meta.folder = folder;
+        self.side_scroll = None;
+        self.say(if folder.is_some() { "Chat moved · working directory unchanged" } else { "Chat moved out of folder" });
+    }
+
+    fn start_folder_room(&mut self, id: i64, agent: &str) {
+        let Some(f) = self.folders.iter().find(|f| f.id == id) else {
+            return self.say("folder no longer exists");
+        };
+        let cwd = f.cwd.clone();
+        if let Some(path) = cwd.as_ref().filter(|p| !p.is_dir()) {
+            return self.say(format!("Project directory not found: {} · use … to change it", path.display()));
+        }
+        let Some(kind) = self.parse_kind(agent) else {
+            return self.say(format!("no agent called {agent}"));
+        };
+        if f.collapsed {
+            self.toggle_folder(id);
+        }
+        self.welcome = false;
+        self.new_thread_with(kind, None, None, false, false, cwd, Some(id));
+        self.open_model_menu_for(agent);
+    }
+
     fn open_menu(&mut self, kind: MenuKind) {
         let mut m = Menu::new(kind);
         if kind == MenuKind::Model {
@@ -7186,6 +8708,19 @@ impl App {
         self.menu = Some(m);
         if kind == MenuKind::Search {
             self.ensure_search_fresh("");
+        }
+        self.fix_effort();
+    }
+
+    fn open_model_menu_for(&mut self, agent: &str) {
+        self.open_menu(MenuKind::Model);
+        let tab = self.ready_agents().iter().position(|a| a == agent).map(|pos| pos + 1);
+        let effort = self.focused().and_then(|t| t.meta.effort.clone());
+        if let (Some(m), Some(tab)) = (self.menu.as_mut(), tab) {
+            m.tab = tab;
+            m.sel = 0;
+            m.top = 0;
+            m.effort = effort;
         }
         self.fix_effort();
     }
@@ -7225,14 +8760,15 @@ impl App {
         }
         let Some((agent, info)) = self.picked() else { return };
         let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
+        let levels = self.picker_efforts(&agent, &info.id);
         let Some(m) = self.menu.as_mut() else { return };
-        if info.efforts.is_empty() {
+        if levels.is_empty() {
             m.effort = None;
-        } else if !m.effort.as_ref().is_some_and(|e| info.efforts.contains(e)) {
-            m.effort = cur.filter(|e| info.efforts.contains(e))
+        } else if !m.effort.as_ref().is_some_and(|e| levels.iter().any(|x| x == e)) {
+            m.effort = cur.filter(|e| levels.iter().any(|x| x == e))
                 .or(info.default_effort.clone())
-                .or_else(|| info.efforts.iter().find(|e| *e == "medium").cloned())
-                .or_else(|| info.efforts.first().cloned());
+                .or_else(|| levels.iter().find(|e| *e == "medium").cloned())
+                .or_else(|| levels.first().cloned());
         }
     }
 
@@ -7245,6 +8781,7 @@ impl App {
             MenuKind::Import => self.import_data(m),
             MenuKind::Archived => self.archived_data(m),
             MenuKind::Search => self.search_data(m),
+            MenuKind::Folders(page) => self.folder_data(page, &m.query),
         }
     }
 
@@ -7300,7 +8837,7 @@ impl App {
             _ => agent.clone(),
         };
         let efforts = match items.get(m.sel).map(|i| &i.act) {
-            Some(Act::Model(a, id)) => self.catalog.get(a).and_then(|l| l.iter().find(|x| x.id == *id)).map(|x| x.efforts.clone()).unwrap_or_default(),
+            Some(Act::Model(a, id)) => self.picker_efforts(a, id),
             _ => Vec::new(),
         };
         let mut info = Vec::new();
@@ -7357,8 +8894,10 @@ impl App {
             let evolve_cmd = if self.auto_evolve { "evolve off" } else { "evolve on" };
             items.push(Item::new(evolve_label, "toggle automatic self-evolution after turns", Act::Run(evolve_cmd.into())));
         }
-        let acts: [(&str, &str, &str, Act); 24] = [
+        let acts: [(&str, &str, &str, Act); 26] = [
+            ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
+            ("Reasoning effort…", "set or clear this room's reasoning level", "/effort", Act::Complete("/effort ".into())),
             ("Search transcripts…", "search messages across active and archived rooms", "^f", Act::Run("search".into())),
             ("Evolve harness now", "run Harness² self-evolution on this room", "/evolve now", Act::Run("evolve now".into())),
             ("Durable memory", "view project and user memory entries", "/memory", Act::Run("memory list".into())),
@@ -7395,6 +8934,27 @@ impl App {
         }
     }
 
+    /// Skies for `/scene`, each with its colour, plus the ways to cycle or hide it.
+    fn scene_choices(&self) -> Vec<Item> {
+        let mut v: Vec<Item> = crate::scene::names()
+            .enumerate()
+            .map(|(i, name)| {
+                Item::new(name, crate::scene::desc(name), Act::Run(format!("scene {name}")))
+                    .dot(crate::scene::preview_color(i as u8))
+            })
+            .collect();
+        let (weather_desc, weather_dot) = match &self.weather {
+            Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
+            None => ("sync backdrop to live local weather".into(), ratatui::style::Color::Rgb(106, 170, 224)),
+        };
+        v.push(Item::new("weather", weather_desc, Act::Run("scene weather".into())).dot(weather_dot));
+        v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
+        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
+        v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
+        v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
+        v
+    }
+
     /// Popup items for what's typed after `/`.
     fn slash_data(&self) -> MenuData {
         let mut d = MenuData::default();
@@ -7404,6 +8964,9 @@ impl App {
         }
         let body = &s[1..];
         match body.split_once(' ') {
+            None if body == "scene" => {
+                d.items = self.scene_choices();
+            }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
                     let act = if a.starts_with('<') { Act::Complete(format!("/{n} ")) } else { Act::Run(n.to_string()) };
@@ -7487,6 +9050,12 @@ impl App {
                     ],
                     ("skills", 1) => vec![
                         Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
+                    ],
+                    ("scene", 1) => self.scene_choices(),
+                    ("update", 1) => vec![
+                        Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
+                        Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
+                        Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
                     ],
                     _ => Vec::new(),
                 };
@@ -7684,6 +9253,14 @@ impl App {
             Act::Run(s) => self.slash(&s),
             Act::Focus(i) => self.set_focus(i),
             Act::OpenModels => self.open_menu(MenuKind::Model),
+            Act::Folders(page) => self.open_folders(page),
+            Act::FolderName(id, name) => self.save_folder_name(id, &name),
+            Act::FolderPath(id, path) => self.save_folder_path(id, &path),
+            Act::FolderStart(id, agent) => self.start_folder_room(id, &agent),
+            Act::FolderCollect(id) => self.collect_project_chats(id),
+            Act::FolderMove(room, folder) => self.move_room_to_folder(room, folder),
+            Act::FolderToggle(id) => self.toggle_folder(id),
+            Act::FolderRemove(id) => self.remove_folder(id),
             Act::Import(i) => self.open_import(i),
             Act::Restore(id) => self.restore_room(id),
             Act::Model(agent, id) => self.use_model(&agent, &id, effort),
@@ -7705,7 +9282,10 @@ impl App {
             return (Vec::new(), Vec::new());
         }
         let mut order: Vec<usize> = (0..self.threads.len()).collect();
-        order.sort_by(|&a, &b| (self.threads[b].since, b).cmp(&(self.threads[a].since, a)));
+        order.sort_by(|&a, &b| {
+            (self.threads[b].updated, self.threads[b].since, b)
+                .cmp(&(self.threads[a].updated, self.threads[a].since, a))
+        });
 
         let mut loaded_ids = Vec::new();
         let mut seen: HashSet<(ThreadId, usize)> = HashSet::new();
@@ -7936,7 +9516,7 @@ impl App {
         if !same {
             let Some(kind) = self.parse_kind(agent) else { return };
             if self.threads.is_empty() {
-                self.new_thread_with(kind, model, effort, false, false, None);
+                self.new_thread_with(kind, model, effort, false, false, None, None);
                 return;
             }
             let i = self.focus;
@@ -8003,7 +9583,7 @@ impl App {
             let e = effort.clone().unwrap();
             t.meta.effort = effort;
             match (&t.meta.kind, &t.tx) {
-                (Kind::Codex, Some(tx)) => {
+                (Kind::Codex | Kind::Agy | Kind::OpenCode | Kind::Acp { .. }, Some(tx)) => {
                     let _ = tx.send(Cmd::SetEffort(e));
                 }
                 // Claude takes reasoning as a launch flag: restart it on the next
@@ -8013,14 +9593,126 @@ impl App {
                     notes.push(format!("reasoning → {e} (applies from your next message)"));
                 }
                 (Kind::Claude, Some(_)) => notes.push(format!("reasoning → {e} (after this turn, on restart)")),
-                (Kind::Codex | Kind::Claude, None) => notes.push(format!("reasoning → {e}")),
-                _ => notes.push(format!("{} doesn't take a reasoning level", t.meta.kind.name())),
+                (_, None) => notes.push(format!("reasoning → {e}")),
             }
         }
         for n in notes {
             t.push(Block::Notice(n));
         }
         self.save(i);
+    }
+
+    fn levels_for(&self, kind: &Kind, model: Option<&str>) -> Option<Vec<String>> {
+        let agent = kind.name();
+        let catalog = self.catalog.get(agent).cloned().unwrap_or_default();
+        if let Some(id) = model {
+            if let Some(m) = catalog.iter().find(|m| m.id == id) {
+                if !m.efforts.is_empty() {
+                    return Some(m.efforts.clone());
+                }
+            }
+        }
+        let mut union = Vec::new();
+        for m in &catalog {
+            for e in &m.efforts {
+                if !union.iter().any(|u: &String| u.eq_ignore_ascii_case(e)) {
+                    union.push(e.clone());
+                }
+            }
+        }
+        if !union.is_empty() {
+            return Some(union);
+        }
+        match kind {
+            Kind::Claude => Some(["low", "medium", "high", "xhigh", "max"].into_iter().map(str::to_string).collect()),
+            Kind::Codex => Some(["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect()),
+            Kind::Agy | Kind::OpenCode | Kind::Acp { .. } => Some(["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect()),
+        }
+    }
+
+    /// Levels for the model picker's reasoning row. A model's own list wins;
+    /// otherwise the provider's known levels, so every agent has a selector.
+    fn picker_efforts(&self, agent: &str, model_id: &str) -> Vec<String> {
+        let Some(kind) = self.parse_kind(agent) else {
+            return ["low", "medium", "high", "xhigh"].into_iter().map(str::to_string).collect();
+        };
+        let model = (!model_id.is_empty()).then_some(model_id);
+        self.levels_for(&kind, model).unwrap_or_default()
+    }
+
+    fn effort_levels(&self, i: usize) -> Option<Vec<String>> {
+        let kind = self.threads.get(i)?.meta.kind.clone();
+        let model = self.threads.get(i)?.meta.model.clone();
+        self.levels_for(&kind, model.as_deref())
+    }
+
+    fn canon_effort(&self, kind: &Kind, model: Option<&str>, raw: &str) -> Result<String, String> {
+        let Some(levels) = self.levels_for(kind, model) else {
+            return Err("this agent hasn't reported reasoning levels yet; open the model picker once (ctrl-p) so kiln can read them".into());
+        };
+        levels.into_iter().find(|l| l.eq_ignore_ascii_case(raw)).ok_or_else(|| {
+            let levels = self.levels_for(kind, model).unwrap_or_default();
+            format!("no reasoning level {raw:?} \u{00b7} {}", levels.join(", "))
+        })
+    }
+
+    fn set_effort(&mut self, i: usize, effort: Option<String>) {
+        let Some(t) = self.threads.get_mut(i) else { return };
+        if t.meta.effort == effort {
+            return;
+        }
+        let label = effort.clone().unwrap_or_else(|| "default".into());
+        let live = matches!(t.meta.kind, Kind::Codex | Kind::Agy | Kind::OpenCode | Kind::Acp { .. }) && t.tx.is_some();
+        let restart = matches!(t.meta.kind, Kind::Claude) && t.tx.is_some() && effort.is_some();
+        let busy = t.busy;
+        if live {
+            if let (Some(tx), Some(e)) = (t.tx.as_ref(), effort.as_ref()) {
+                let _ = tx.send(Cmd::SetEffort(e.clone()));
+            }
+        }
+        if restart && !busy {
+            t.tx = None;
+        }
+        t.meta.effort = effort;
+        let note = if restart && !busy {
+            format!("reasoning \u{2192} {label} (applies from your next message)")
+        } else if restart {
+            format!("reasoning \u{2192} {label} (after this turn, on restart)")
+        } else {
+            format!("reasoning \u{2192} {label}")
+        };
+        t.push(Block::Notice(note));
+        self.save(i);
+    }
+
+    fn effort_cmd(&mut self, args: &[&str]) {
+        if self.threads.get(self.focus).is_none() {
+            self.say("no room yet; /new an agent first");
+            return;
+        }
+        let i = self.focus;
+        let Some(levels) = self.effort_levels(i) else {
+            self.say("this agent hasn't reported reasoning levels yet; open the model picker once (ctrl-p) so kiln can read them");
+            return;
+        };
+        let Some(arg) = args.first().copied() else {
+            let cur = self.threads[i].meta.effort.clone().or_else(|| {
+                let id = self.threads[i].meta.model.clone();
+                let agent = self.threads[i].meta.kind.name().to_string();
+                id.and_then(|id| self.catalog.get(&agent).and_then(|list| list.iter().find(|m| m.id == id).and_then(|m| m.default_effort.clone())))
+            });
+            let shown = cur.unwrap_or_else(|| "default".into());
+            self.say(format!("reasoning {shown} \u{00b7} {}", levels.join(", ")));
+            return;
+        };
+        if arg.eq_ignore_ascii_case("default") || arg.eq_ignore_ascii_case("auto") {
+            self.set_effort(i, None);
+            return;
+        }
+        match self.canon_effort(&self.threads[i].meta.kind.clone(), self.threads[i].meta.model.as_deref(), arg) {
+            Ok(level) => self.set_effort(i, Some(level)),
+            Err(e) => self.say(e),
+        }
     }
 
     fn recall(&mut self, d: isize) {
@@ -8096,6 +9788,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.attachment_room == Some(self.focused().map(|t| t.meta.id)) {
+            return self.say("Finish adding the attachment before sending");
+        }
         if !self.input.starts_with('/') && self.focused().is_some_and(|t| self.comparisons.contains_key(&t.meta.id)) {
             return self.say("Comparison running · stop it to send a new message");
         }
@@ -8128,9 +9823,6 @@ impl App {
         }
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
-            return;
-        } else if matches!(self.view, View::Todo { .. }) {
-            self.add_todo(&text);
             return;
         }
         if self.threads.is_empty() {
@@ -8240,12 +9932,28 @@ impl App {
                     if self.login_cmd(name).is_some() { self.login_request = Some(name.clone()); }
                 }
             }
+            Hit::ConnectCard(i) => {
+                if i < self.installed.len() {
+                    self.connection_cursor = i;
+                    let (name, installed) = self.installed[i].clone();
+                    let status = self.connection_status(&name);
+                    if installed && status.can_reuse() {
+                        self.pending_connection = None;
+                        self.welcome = false;
+                        self.new_open = false;
+                        self.slash(&format!("new {name}"));
+                    } else {
+                        self.click(Hit::Connect(i), col, row);
+                    }
+                }
+            }
             Hit::ConnectStart => {
                 if let Some((name,true)) = self.connection.and_then(|i| self.installed.get(i)).cloned() {
                     if !self.connection_status(&name).can_reuse() { return; }
                     self.pending_connection = None;
                     self.welcome = false; self.new_open = false;
                     self.slash(&format!("new {name}"));
+                    self.open_model_menu_for(&name);
                 }
             }
             Hit::Link(svc) => {
@@ -8271,7 +9979,7 @@ impl App {
                     tokio::spawn(async move { let _ = tokio::process::Command::new(opener).arg(url).status().await; });
                 }
             }
-            Hit::ResizePane { x, width } => self.resizing = Some((x,width)),
+            Hit::ResizePane { x, width, compact } => self.resizing = Some((x, width, compact)),
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
                 // Only a running turn can be stopped; never fall through to ctrl-c's
@@ -8305,8 +10013,16 @@ impl App {
                 self.slash(&c)
             }
             Hit::RoomAct(k) => self.room_act(k),
+            Hit::Folders(page) => self.open_folders(page),
+            Hit::FolderToggle(id) => self.toggle_folder(id),
+            Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
             Hit::DockNew => self.open_dock(),
+            Hit::DockTab(i) => {
+                if let Some(tab) = self.dock_tabs.get(i).copied() {
+                    self.apply_dock(tab);
+                }
+            }
             Hit::Fold { room, block } => {
                 if let Some(t) = self.threads.get_mut(room) {
                     if t.open_all {
@@ -8322,6 +10038,7 @@ impl App {
             Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
             Hit::NewMenu => {
+                self.prune_focused_unused_room();
                 self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
                 self.welcome_at = Instant::now(); self.refresh_connections();
             },
@@ -8397,12 +10114,18 @@ impl App {
                     _ => None,
                 });
                 if let Some(c) = code {
-                    osc52(&c);
+                    copy_text(&c);
                     let n = c.lines().count();
                     self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
+            Hit::FileEntry(path) => self.open_file_preview(path),
+            Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
+            Hit::FileClosePreview => self.explorer.close_preview(),
+            Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
+            Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
+            Hit::FilePdfPage(_) | Hit::FilePdfInstall => {}
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -8454,9 +10177,41 @@ impl App {
                     self.say("unqueued; edit it, enter sends");
                 }
             }
-            Hit::TodoSel(k) => {
-                if let View::Todo { sel, .. } = &mut self.view {
-                    *sel = k;
+            Hit::TodoBox => {
+                self.todo_box = true;
+                self.todo_cur = self.todo_cur.min(self.todo_input.len());
+            }
+            Hit::TodoEdit(id) => self.begin_todo_edit(id),
+            Hit::TodoEditSel => {
+                let id = {
+                    let rows = self.todo_rows();
+                    match &self.view {
+                        View::Todo { sel, .. } => rows.get(*sel).map(|&k| self.todos[k].id),
+                        _ => None,
+                    }
+                };
+                if let Some(id) = id {
+                    self.begin_todo_edit(id);
+                }
+            }
+            Hit::OpenChanges => self.open_changes(),
+            Hit::RefreshChanges => {
+                if let View::Diff { tid, .. } = self.view {
+                    self.refresh_live(tid);
+                }
+            }
+            Hit::DiffFile(k) => self.diff_file_preview(k),
+            Hit::DiffClosePreview => self.diff_close_preview(),
+            Hit::DiffIndex { tid, mode, path } => {
+                if let View::Diff { tid: active, mode: view, text, .. } = &self.view
+                    && *active == tid && *view == mode
+                    && let Some(target) = diff_targets(text).into_iter().find(|t| t.kind == DiffKind::File && t.path == path)
+                {
+                    if mode == DiffMode::Staged {
+                        self.unstage_diff_target(tid, target);
+                    } else {
+                        self.stage_diff_target(tid, target);
+                    }
                 }
             }
             Hit::DiffSel(k) => {
@@ -8520,6 +10275,7 @@ impl App {
             }
             Hit::WorktreePruneOrphaned => self.worktree_prune_orphaned(),
             Hit::WorktreeRefresh => self.refresh_worktrees(),
+            Hit::Update => self.start_update(false),
             Hit::Bottom(room) => {
                 if let Some(t) = self.threads.get_mut(room) {
                     t.scroll = 0;
@@ -8596,8 +10352,40 @@ impl App {
             self.say("nothing to copy yet");
             return;
         };
-        osc52(&text);
+        copy_text(&text);
         self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
+    }
+
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_at = None;
+        self.sel_bounds = None;
+        self.sel_moved = false;
+        self.pending_click = None;
+    }
+
+    fn copy_key(&mut self, k: KeyEvent) -> bool {
+        let c = matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'));
+        if !c {
+            return false;
+        }
+        let cmd = k.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl_shift = k.modifiers.contains(KeyModifiers::CONTROL) && k.modifiers.contains(KeyModifiers::SHIFT);
+        if !(cmd || ctrl_shift) {
+            return false;
+        }
+        self.copy_selection()
+    }
+
+    fn copy_selection(&mut self) -> bool {
+        let (Some(a), Some(b)) = (self.sel_anchor, self.sel_at) else { return false };
+        let text = selection_text(&self.screen, a, b, self.sel_bounds);
+        if text.is_empty() {
+            return false;
+        }
+        copy_text(&text);
+        self.say(format!("copied {} chars", text.chars().count()));
+        true
     }
 
     pub fn default_kind(&self) -> Kind {
@@ -8718,6 +10506,9 @@ impl App {
             ctrl-c stop · ctrl-y copy reply · ctrl-\\ open beside · ctrl-o other side · ctrl-d diff · \
             ctrl-g answer a deferred request · pgup/pgdn dig"
             .into());
+        if crate::attachment::NATIVE {
+            help.push("ctrl-v paste an image or text · /image opens the file picker · drag image files to attach them".into());
+        }
         help.push("⌘N new room · ⌘W archive room · ⌘E archived rooms · ⌘B sidebar · ⌘\\ side panel · \
             ⌘D changes · ⌘K everything · ⌘1–9 jump to a room · ⌘[ ⌘] previous/next · right-click a room for more"
             .into());
@@ -8737,6 +10528,15 @@ impl App {
         match menu::command(cmd).unwrap_or(cmd) {
             "agent" => self.standing_cmd(&args),
             "connect" => self.connect_cmd(&args),
+            "folder" => match rest.as_str() {
+                "" => self.open_folders(Folders::List),
+                "new" => self.open_folders(Folders::New),
+                "move" => match self.threads.get(self.root_of(self.focus)) {
+                    Some(t) => self.open_folders(Folders::Move(t.meta.id)),
+                    None => self.say("open a chat first"),
+                },
+                _ => self.say("use /folder, /folder new, or /folder move"),
+            },
             "new" => {
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);
@@ -8764,6 +10564,7 @@ impl App {
                     None => self.say("no room yet; /new an agent first, or ctrl-p to pick one"),
                 }
             }
+            "effort" => self.effort_cmd(&args),
             "bili" => {
                 let on = args.first().map(|a| *a != "off").unwrap_or(true);
                 if let Some(t) = self.threads.get_mut(self.focus) {
@@ -8781,17 +10582,9 @@ impl App {
             }
             "side" | "fork" => {
                 let fork = cmd.trim_start_matches('/') == "fork" || menu::command(cmd) == Some("fork");
-                let with = match args.first() {
-                    Some(a) => match self.parse_kind(a) {
-                        Some(k) => Some(k),
-                        None => {
-                            self.say(format!("no agent called {a}"));
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                self.open_lane(fork, with);
+                let (with, title) = self.side_args(&args);
+                let title = title.trim().to_string();
+                self.open_lane(fork, with, (!title.is_empty()).then_some(title));
             }
             "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
@@ -8802,12 +10595,13 @@ impl App {
                 let note = args[1..].join(" ");
                 let from = src.meta.kind.name().to_string();
                 let cwd = src.meta.cwd.clone();
+                let folder = self.threads[self.root_of(self.focus)].meta.folder;
                 let tail = transcript(src, 4_000);
                 // The whole transcript goes in a file the new agent reads;
                 // only the recent tail is pasted, so a long room can't blow
                 // the target's context in one message.
                 let file = self.export(false);
-                let i = self.new_thread(k, None, false, false, Some(cwd));
+                let i = self.new_thread_with(k, None, None, false, false, Some(cwd), folder);
                 self.threads[i].meta.title = format!("← {from}: {}", if note.is_empty() { "continue" } else { &note });
                 let full = file.map(|p| format!("The full transcript is in {}; read it first.\n\n", p.display())).unwrap_or_default();
                 let prompt = format!(
@@ -8817,6 +10611,7 @@ impl App {
                 self.send_prompt(i, prompt, Vec::new());
             }
             "diff" => self.open_diff(),
+            "files" => self.open_files(),
             "rail" => {
                 self.rail_all = !self.rail_all;
                 let r = self.root_of(self.focus);
@@ -8860,12 +10655,13 @@ impl App {
                     self.say(format!("saved {name}  ·  {}", p.parent().map(|d| d.display().to_string()).unwrap_or_default()));
                 }
             }
+            "image" if rest.is_empty() && crate::attachment::NATIVE => self.request_attachment(false),
             "image" => {
                 let paths = image_paths(&rest);
                 if paths.is_empty() {
                     self.say("usage: /image <path.png|jpg|gif|webp>; or drag the file into the terminal");
                 } else {
-                    self.attach.extend(paths);
+                    self.attach_files(paths);
                 }
             }
             "split" => self.pair_room(),
@@ -8911,20 +10707,66 @@ impl App {
                 let arg = rest.as_str();
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
-                    self.scenery = !self.scenery;
+                    self.set_scene(!self.scenery, self.scene_pin);
+                    if self.scenery && self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
+                } else if arg == "on" {
+                    self.set_scene(true, self.scene_pin);
+                    if self.weather_sync && self.weather.is_none() {
+                        self.refresh_weather(false);
+                    }
+                    self.say("landscape on");
+                } else if arg == "off" {
+                    self.set_scene(false, self.scene_pin);
+                    self.say("landscape off");
+                } else if arg == "weather" || arg.starts_with("weather ") {
+                    let loc = arg.strip_prefix("weather").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    let changed_loc = loc != self.weather_loc;
+                    if loc.is_some() || changed_loc {
+                        self.weather_loc = loc.clone();
+                        self.weather = None;
+                        self.weather_at = None;
+                    }
+                    self.weather_sync = true;
+                    self.set_scene(true, None);
+                    self.weather_at = None;
+                    self.refresh_weather(true);
+                    if let Some(w) = &self.weather {
+                        self.say(format!("weather: {}", w.summary()));
+                    } else if let Some(place) = &self.weather_loc {
+                        self.say(format!("syncing weather for {place}…"));
+                    } else {
+                        self.say("syncing live weather…");
+                    }
+                } else if arg == "next" {
+                    self.tick_look();
+                    let next = crate::scene::next_variant(self.look.variant);
+                    self.weather_sync = false;
+                    self.set_scene(true, Some(next));
+                    self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
-                    self.scene_pin = None;
-                    self.scenery = true;
+                    self.weather_sync = false;
+                    self.set_scene(true, None);
                     self.say("each room gets its own landscape");
                 } else if let Some(v) = crate::scene::by_name(arg) {
-                    self.scene_pin = Some(v);
-                    self.scenery = true;
+                    self.weather_sync = false;
+                    self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
-                    self.say(format!("landscapes: {list}, or mix"));
+                    self.say(format!("landscapes: weather, {list}, next, mix, on, off"));
                 }
             }
+            "update" => match rest.as_str() {
+                "" | "now" => self.start_update(false),
+                "preview" | "demo" => self.start_update(true),
+                "check" => {
+                    self.say(format!("checking releases for kiln v{}…", crate::update::CURRENT_VERSION));
+                    self.check_updates_background(true);
+                }
+                _ => self.say("usage: /update [now|check|preview]"),
+            },
             "quit" => self.quit = true,
             "help" => self.show_help(),
             _ => {
@@ -8935,6 +10777,7 @@ impl App {
         }
         // Invalidate every cached render after a palette switch.
         if cmd == "night" || cmd == "day" {
+            self.explorer.preview_layout = None;
             for t in &mut self.threads {
                 t.invalidate();
             }
@@ -9040,6 +10883,9 @@ pub fn dropped_paths(s: &str) -> Option<Vec<String>> {
     if s.is_empty() || s.contains('\n') && !s.lines().all(|l| l.trim().is_empty() || l.trim().starts_with(['/', '~', '\'', '"']) || l.trim().starts_with("file://")) {
         return None;
     }
+    if Path::new(s).is_absolute() && Path::new(s).exists() {
+        return Some(vec![s.to_string()]);
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -9077,7 +10923,7 @@ fn percent_decode_path(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i+1..i+3].iter().all(u8::is_ascii_hexdigit) {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -9191,6 +11037,7 @@ fn parse_k_flag(tok: &str) -> Option<usize> {
     tok.strip_prefix("k=")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|&n| n >= 1)
+        .map(|n| n.clamp(1, 16))
 }
 
 fn take_quoted_prefix(s: &str) -> Option<(String, &str)> {
@@ -9222,7 +11069,7 @@ fn parse_compare_options_and_task(
     default_mode: crate::harness::Mode,
     default_k: usize,
 ) -> Result<(usize, crate::harness::Mode, String), String> {
-    let mut k = default_k.max(1);
+    let mut k = default_k.clamp(1, 16);
     let mut mode = default_mode;
     let mut task_words = Vec::new();
     let mut seen_task = false;
@@ -9422,6 +11269,96 @@ fn parse_evolve_proposal(
     Some((next, lesson))
 }
 
+async fn prepare_isolated_evolve_dir(dir: &Path) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let temp = tempfile::tempdir()?;
+    if let Some(root) = crate::git::root(dir) {
+        let head = tokio::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD^{commit}"])
+            .current_dir(&root)
+            .output()
+            .await;
+        if let Ok(out) = head {
+            if out.status.success() {
+                let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !commit.is_empty() {
+                    let checkout = temp.path().join("source");
+                    tokio::fs::create_dir(&checkout).await?;
+                    let init = tokio::process::Command::new("git")
+                        .args(["init", "--quiet"])
+                        .current_dir(&checkout)
+                        .output()
+                        .await;
+                    if let (Ok(o1), Some(root_str)) = (init, root.to_str()) {
+                        if o1.status.success() {
+                            let fetch = tokio::process::Command::new("git")
+                                .args(["fetch", "--quiet", "--depth=1", "--no-tags", "--", root_str, &commit])
+                                .current_dir(&checkout)
+                                .output()
+                                .await;
+                            if fetch.is_ok_and(|o| o.status.success()) {
+                                let co = tokio::process::Command::new("git")
+                                    .args(["checkout", "--detach", "--quiet", &commit])
+                                    .current_dir(&checkout)
+                                    .output()
+                                    .await;
+                                if co.is_ok_and(|o| o.status.success()) {
+                                    let work_dir = match (dir.canonicalize().ok(), root.canonicalize().ok()) {
+                                        (Some(d), Some(r)) => d
+                                            .strip_prefix(&r)
+                                            .ok()
+                                            .filter(|sub| !sub.as_os_str().is_empty() && checkout.join(sub).exists())
+                                            .map(|sub| checkout.join(sub))
+                                            .unwrap_or_else(|| checkout.clone()),
+                                        _ => checkout.clone(),
+                                    };
+                                    return Ok((temp, work_dir));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let path = temp.path().to_path_buf();
+    Ok((temp, path))
+}
+
+fn evolve_proposal_bullets(
+    prev: &crate::store::HarnessBundle,
+    next: &crate::store::HarnessBundle,
+    lesson: &str,
+) -> Vec<String> {
+    let mut bullets = Vec::new();
+    let lesson_line = provider::one_line(lesson, 140);
+    if !lesson_line.is_empty() {
+        bullets.push(lesson_line);
+    }
+    let fields = [
+        ("instructions", prev.instructions.as_str(), next.instructions.as_str()),
+        ("tool_guidance", prev.tool_guidance.as_str(), next.tool_guidance.as_str()),
+        ("guardrails", prev.guardrails.as_str(), next.guardrails.as_str()),
+        ("subagent_policy", prev.subagent_policy.as_str(), next.subagent_policy.as_str()),
+        ("meta_prompt", prev.meta_prompt.as_str(), next.meta_prompt.as_str()),
+    ];
+    for (name, old, new) in fields {
+        let old_t = old.trim();
+        let new_t = new.trim();
+        if old_t == new_t {
+            continue;
+        }
+        let summary = if old_t.is_empty() {
+            format!("{name}: + {}", provider::one_line(new_t, 90))
+        } else if new_t.is_empty() {
+            format!("{name}: - {}", provider::one_line(old_t, 90))
+        } else {
+            format!("{name}: {} -> {}", provider::one_line(old_t, 40), provider::one_line(new_t, 60))
+        };
+        bullets.push(summary);
+    }
+    bullets
+}
+
 fn evolve_read_only(name: &str, args: &serde_json::Value) -> bool {
     let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
     match name {
@@ -9500,6 +11437,7 @@ mod tests {
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         }
     }
 
@@ -9572,8 +11510,10 @@ mod tests {
             welcome: true,
             sheet_clock: false,
             rail_all: false,
-            rail_on: false,
             diff_jump: None,
+            diff_list: None,
+            diff_list_top: None,
+            diff_write: Default::default(),
             connection: None,
             connection_cursor: 0,
             connection_action: 0,
@@ -9583,6 +11523,8 @@ mod tests {
             auth_serial: 0,
             welcome_at: Instant::now(),
             attach: Vec::new(),
+            attachment_room: None,
+            clipboard_images: Vec::new(),
             split: None,
             left: None,
             launcher: false,
@@ -9599,9 +11541,17 @@ mod tests {
             pointer: None,
             scene_pin: None,
             scenery: false,
+            weather_sync: false,
+            weather: None,
+            weather_loc: None,
+            weather_at: None,
+            weather_in_flight: false,
+            weather_announce: false,
             look: crate::scene::Look::default(),
             look_at: Instant::now(),
+            scene_fade: None,
             split_percent: 50,
+            workspace_list_width: None,
             resizing: None,
             drag: None,
             doc_drag: None,
@@ -9614,6 +11564,7 @@ mod tests {
             stars: Vec::new(),
             todos: Vec::new(),
             docs: Docs::default(),
+            explorer: Default::default(),
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -9633,6 +11584,25 @@ mod tests {
             dock_sel: 0,
             dock_details: false,
             side_order: Vec::new(),
+            side_list: None,
+            side_first: 0,
+            side_max: 0,
+            side_scroll: None,
+            dock_tabs: Vec::new(),
+            dock_at: 0,
+            todo_input: String::new(),
+            todo_cur: 0,
+            todo_edit: None,
+            todo_box: false,
+            todo_caret: None,
+            sel_anchor: None,
+            sel_at: None,
+            sel_bounds: None,
+            sel_regions: Vec::new(),
+            sel_moved: false,
+            pending_click: None,
+            screen: Vec::new(),
+            folders: Vec::new(),
             archived: Vec::new(),
             last_input: Instant::now(),
             emblem: None,
@@ -9641,6 +11611,12 @@ mod tests {
             motion_ok: false,
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            update_available: None,
+            update_stage: None,
+            update_at: None,
+            update_preview: false,
+            update_dismissed: false,
+            update_restart: false,
         };
         (app, rx)
     }
@@ -9667,7 +11643,9 @@ mod tests {
         // Any dropped file or folder counts as a drop; prose and relative words don't.
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(dropped_paths(&format!("{} {dir}", fs.replace(' ', "\\ "))), Some(vec![fs.clone(), dir.clone()]));
+        assert_eq!(dropped_paths(&fs), Some(vec![fs.clone()]));
         assert_eq!(dropped_paths(&format!("file://{}", fs.replace(' ', "%20"))), Some(vec![fs.clone()]));
+        assert_eq!(dropped_paths("file:///tmp/%あ.png"), None);
         assert_eq!(dropped_paths(&format!("'{fs}'\n'{dir}'")), Some(vec![fs.clone(), dir.clone()]));
         assert_eq!(dropped_paths("see the notes"), None);
         assert_eq!(dropped_paths(&format!("look at {fs}")), None);
@@ -9675,6 +11653,41 @@ mod tests {
         assert_eq!(image_paths(&format!("'{fs}'")), vec![fs.clone()]);
         assert!(image_paths("hello world").is_empty());
         assert!(image_paths(&format!("{fs} and text")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn clipboard_image_follows_its_draft_and_queues_as_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Clipboard image 1.png");
+        image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3])).save(&path).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(project.path().to_path_buf());
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "first room", None, None), vec![], true));
+        app.threads.push(Thread::new(test_meta(2, "second room", None, None), vec![], true));
+        app.input = "Look at this".into();
+        app.cursor = app.input.len();
+        app.attachment_room = Some(Some(1));
+        app.submit();
+        assert_eq!(app.input, "Look at this");
+        app.set_focus(1);
+        app.on_msg(Msg::Attachment(Ok(crate::attachment::Input::ClipboardImage(dir, path.clone()))));
+        assert!(app.attach.is_empty());
+        app.set_focus(0);
+        assert_eq!(app.input, "Look at this");
+        assert_eq!(app.attach, [path.clone()]);
+        app.threads[0].busy = true;
+        app.submit();
+        assert_eq!(app.threads[0].queue, [("Look at this".to_string(), vec![path.clone()])]);
+        assert!(Path::new(&path).is_file());
+        app.click(Hit::Unqueue(0), 0, 0);
+        assert_eq!(app.attach, [path.clone()]);
+        app.click(Hit::Unattach(0), 0, 0);
+        assert!(app.attach.is_empty());
+        assert_eq!(app.input, "Look at this");
+        drop(app);
+        assert!(!Path::new(&path).exists());
     }
 
     #[test]
@@ -9751,6 +11764,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -9831,6 +11845,7 @@ mod tests {
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -10168,6 +12183,52 @@ index 000..333
     }
 
     #[tokio::test]
+    async fn changes_row_stages_and_unstages_only_the_clicked_file_without_opening_a_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let git_cmd = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git_cmd(&["init", "-q"]);
+        std::fs::write(cwd.join("a.txt"), "first").unwrap();
+        std::fs::write(cwd.join("b.txt"), "second").unwrap();
+        let (mut app, mut rx) = test_app(cwd.to_path_buf());
+        let mut meta = test_meta(1, "Changes", None, None);
+        meta.cwd = cwd.to_path_buf();
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let view = |mode, text| View::Diff { tid: 1, text, scroll: 0, cache: None, mode, sel: 0, preview: false, confirm: false, nav: false };
+
+        async fn finished(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = rx.recv().await {
+                    if let Msg::GitDone(1, result) = msg {
+                        result.unwrap();
+                        return;
+                    }
+                }
+                panic!("git result channel closed");
+            }).await.expect("git result");
+        }
+
+        app.view = view(DiffMode::Unstaged, git::diff_unstaged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Unstaged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert_eq!(git_cmd(&["diff", "--cached", "--name-only"]), "b.txt\n");
+        assert!(matches!(app.view, View::Diff { preview: false, sel: 0, .. }));
+        assert_eq!(git_cmd(&["ls-files", "--others", "--exclude-standard"]), "a.txt\n");
+
+        app.view = view(DiffMode::Staged, git::diff_staged(cwd));
+        app.click(Hit::DiffIndex { tid: 1, mode: DiffMode::Staged, path: "b.txt".into() }, 0, 0);
+        finished(&mut rx).await;
+        assert!(git_cmd(&["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("b.txt")).unwrap(), "second");
+        assert!(matches!(app.view, View::Diff { preview: false, .. }));
+    }
+
+    #[tokio::test]
     async fn diff_key_navigates_confirms_and_quotes_into_composer() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Pal::night(), PathBuf::from("."), tx, None);
@@ -10189,6 +12250,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: false,
         };
@@ -10256,6 +12318,7 @@ index 111..222 100644
             cache: None,
             mode: DiffMode::All,
             sel: 0,
+            preview: true,
             confirm: false,
             nav: true,
         };
@@ -10301,6 +12364,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         store.save(&make_meta(1, "active room", &wt_active, "kiln/t1"), &[], None).unwrap();
         store.save(&make_meta(2, "archived room", &wt_archived, "kiln/t2"), &[], None).unwrap();
@@ -10437,6 +12501,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             };
             store.save(&m, &[], None).unwrap();
             store.set_archived(i, true).unwrap();
@@ -10492,6 +12557,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -10611,6 +12677,7 @@ index 111..222 100644
                 drive: None,
                 standing: None,
                 helper: false,
+                folder: None,
             },
             Vec::new(),
             true,
@@ -10755,6 +12822,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t2 = Thread::new(empty_meta, Vec::new(), true);
         t2.tx = Some(tx2);
@@ -10793,6 +12861,7 @@ index 111..222 100644
             drive: None,
             standing: None,
             helper: false,
+            folder: None,
         };
         let mut t3 = Thread::new(active_meta, vec![Block::User("earlier turn".into())], true);
         t3.tx = Some(tx3);
@@ -11016,6 +13085,68 @@ index 111..222 100644
         assert_eq!(kiln_tool_label("mcp__kiln__skill_manage".into(), "read".into()).0, "skill");
     }
 
+    #[tokio::test]
+    async fn tool_call_requires_approval_for_outside_cwd_read_and_glob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("inside.txt"), "safe content").unwrap();
+        std::fs::write(&outside, "outside content").unwrap();
+
+        let store = Store::at(tmp.path().join("kiln.db")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), repo.clone(), tx, Some(store));
+        let mut meta = test_meta(1, "Tool Room", None, None);
+        meta.cwd = repo.clone();
+        app.threads.push(Thread::new(meta, Vec::new(), true));
+        app.welcome = false;
+        app.focus = 0;
+
+        // Inside-cwd read and relative glob run immediately without approval.
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "read", "room": 1, "path": "inside.txt"}),
+            rtx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(rrx.await.unwrap()["text"].as_str().unwrap().contains("safe content"));
+
+        let (gtx, grx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "glob", "room": 1, "pattern": "*.txt"}),
+            gtx,
+        ));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(grx.await.unwrap()["text"].as_str().unwrap().contains("inside.txt"));
+
+        // Outside-cwd read asks for approval.
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(
+            serde_json::json!({"op": "read", "room": 1, "path": outside.to_str().unwrap()}),
+            otx,
+        ));
+        assert_eq!(app.threads[0].approvals.len(), 1);
+        let req = app.threads[0].approvals.pop_front().unwrap();
+        assert!(req.title.contains("outside the project"), "{}", req.title);
+        app.tool_answer(req.token["kiln_tool"].as_u64().unwrap(), &serde_json::json!(false));
+        assert!(orx.await.unwrap().get("error").is_some());
+
+        // Unsafe glob patterns with leading `/`, `..`, or `~/` ask for approval.
+        for pat in ["/*", "../*", "~/*"] {
+            let (ptx, prx) = tokio::sync::oneshot::channel();
+            app.on_msg(Msg::Delegate(
+                serde_json::json!({"op": "glob", "room": 1, "pattern": pat}),
+                ptx,
+            ));
+            assert_eq!(app.threads[0].approvals.len(), 1, "glob {pat} should require approval");
+            let req = app.threads[0].approvals.pop_front().unwrap();
+            assert!(req.title.contains("outside the project"), "{}", req.title);
+            app.tool_answer(req.token["kiln_tool"].as_u64().unwrap(), &serde_json::json!(false));
+            assert!(prx.await.unwrap().get("error").is_some());
+        }
+    }
+
     #[test]
     fn parse_compare_args_handles_flags_and_verify_cmds() {
         use crate::harness::Mode;
@@ -11099,6 +13230,13 @@ index 111..222 100644
         assert!(app.auto_evolve);
         app.slash("evolve off");
         assert!(!app.auto_evolve);
+        assert_eq!(parse_k_flag("k=0"), None);
+        assert_eq!(parse_k_flag("k=1"), Some(1));
+        assert_eq!(parse_k_flag("k=16"), Some(16));
+        assert_eq!(parse_k_flag("k=99"), Some(16));
+
+        app.slash("evolve k=99");
+        assert_eq!(app.evolve_k, 16);
         app.slash("evolve k=3");
         assert_eq!(app.evolve_k, 3);
         app.slash("evolve parallel");
@@ -11125,6 +13263,25 @@ index 111..222 100644
         let (loaded, rev) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
         assert_eq!(rev, 3);
         assert_eq!(loaded.instructions, "V1 instructions");
+
+        // /evolve rollback must not fall through to the plain project key.
+        let plain_proj = app.project_for(tmp.path());
+        let plain_v1 = crate::store::HarnessBundle { instructions: "Plain v1".into(), ..Default::default() };
+        let plain_v2 = crate::store::HarnessBundle { instructions: "Plain v2".into(), ..Default::default() };
+        let store = app.store.as_ref().unwrap();
+        assert_eq!(store.adopt_harness(&plain_proj, 0, &plain_v1, "plain1", "compare").unwrap(), Some(1));
+        assert_eq!(store.adopt_harness(&plain_proj, 1, &plain_v2, "plain2", "compare").unwrap(), Some(2));
+        // Revision 99 does not exist on key; revision 2 exists on plain_proj, and revision 4 only if created.
+        // Test with revision 4 on plain_proj while key is at revision 3.
+        assert_eq!(store.adopt_harness(&plain_proj, 2, &plain_v1, "plain3", "compare").unwrap(), Some(3));
+        assert_eq!(store.adopt_harness(&plain_proj, 3, &plain_v2, "plain4", "compare").unwrap(), Some(4));
+        app.slash("evolve rollback 4");
+        let flash = app.flash.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+        assert!(flash.contains("not found"), "expected not found flash, got: {flash:?}");
+        let (_, key_rev_after) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(key_rev_after, 3, "room key revision must stay unchanged");
+        let (_, plain_rev_after) = app.store.as_ref().unwrap().load_harness(&plain_proj).unwrap().unwrap();
+        assert_eq!(plain_rev_after, 4, "plain project key must not be rolled back by room rollback");
 
         // /memory add|list|show|rm
         app.slash("memory add db sqlite wal");
@@ -11194,6 +13351,26 @@ index 111..222 100644
         });
         assert_eq!(app.cards.len(), 1);
         assert_eq!(app.cards[0].question, "Adopt evolved harness v1?");
+        let bullets = &app.cards[0].bullets;
+        assert!(bullets.iter().any(|b| b.contains("Check exit code")), "{bullets:?}");
+        assert!(bullets.iter().any(|b| b.contains("guardrails:") && b.contains("Always inspect stderr")), "{bullets:?}");
+        assert!(!bullets.iter().any(|b| b.contains("instructions:")), "{bullets:?}");
+
+        // Component update diff summary includes old -> new for each changed component.
+        let mut prev_diff = base.clone();
+        prev_diff.instructions = "Old instruction".into();
+        let mut next_diff = prev_diff.clone();
+        next_diff.instructions = "New instruction".into();
+        next_diff.tool_guidance = "Use rg first".into();
+        next_diff.subagent_policy = "Cap workers at 2".into();
+        next_diff.meta_prompt = "Keep patches tiny".into();
+        let diff_bullets = evolve_proposal_bullets(&prev_diff, &next_diff, "Tighten guidance");
+        assert!(diff_bullets[0].contains("Tighten guidance"), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("instructions: Old instruction -> New instruction")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("tool_guidance: + Use rg first")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("subagent_policy: + Cap workers at 2")), "{diff_bullets:?}");
+        assert!(diff_bullets.iter().any(|b| b.contains("meta_prompt: + Keep patches tiny")), "{diff_bullets:?}");
+        assert!(!diff_bullets.iter().any(|b| b.contains("guardrails:")), "{diff_bullets:?}");
         let cid = app.cards[0].id;
         app.answer_card(cid, "yes");
         assert!(app.cards.is_empty());
@@ -11227,6 +13404,728 @@ index 111..222 100644
         app.evolve_jobs.insert(1, (99, h3));
         app.maybe_auto_evolve(0, Some("cargo test failed".into()));
         assert_eq!(app.evolve_jobs.get(&1).map(|(s, _)| *s), Some(99));
+    }
+
+    #[tokio::test]
+    async fn prepare_isolated_evolve_dir_isolates_live_workspace() {
+        let non_git = tempfile::tempdir().unwrap();
+        let (_g1, iso_plain) = prepare_isolated_evolve_dir(non_git.path()).await.unwrap();
+        assert_ne!(iso_plain, non_git.path());
+        assert!(!iso_plain.starts_with(non_git.path()));
+
+        let repo = tempfile::tempdir().unwrap();
+        let git_ok = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(git_ok(&["init", "-q"]));
+        std::fs::write(repo.path().join("committed.txt"), "clean\n").unwrap();
+        assert!(git_ok(&["add", "committed.txt"]));
+        assert!(git_ok(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]));
+        std::fs::write(repo.path().join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let (_g2, iso_git) = prepare_isolated_evolve_dir(repo.path()).await.unwrap();
+        assert_ne!(iso_git, repo.path());
+        assert!(!iso_git.starts_with(repo.path()));
+        assert_eq!(std::fs::read_to_string(iso_git.join("committed.txt")).unwrap(), "clean\n");
+        assert!(!iso_git.join("dirty.txt").exists());
+        std::fs::write(iso_git.join("committed.txt"), "mutated\n").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.path().join("committed.txt")).unwrap(), "clean\n");
+    }
+
+    #[tokio::test]
+    async fn agy_hydrogen_exposes_and_applies_thinking_levels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("agy".into(), true)];
+        app.discovering.insert("agy".into());
+        app.catalog.insert(
+            "agy".into(),
+            vec![ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+            }],
+        );
+        app.new_thread(Kind::Agy, None, false, false, None);
+        app.open_menu(MenuKind::Model);
+
+        app.menu_click(crate::menu::TAB + 1);
+        let menu = app.menu.as_ref().unwrap();
+        let data = app.menu_data(menu);
+        assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(menu.effort.as_deref(), Some("high"));
+
+        app.use_model("agy", "gemini-4-hydrogen", Some("medium".into()));
+        assert_eq!(app.threads[0].meta.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("medium"));
+        assert!(app.threads[0].blocks.iter().all(|b| !matches!(b, Block::Notice(s) if s.contains("doesn't take a reasoning level"))));
+
+        let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.use_model("agy", "gemini-4-hydrogen", Some("xhigh".into()));
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("xhigh"));
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(ref e)) if e == "xhigh"));
+    }
+
+    #[tokio::test]
+    async fn selecting_agy_under_new_opens_model_picker_on_agy_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("claude".into(), true), ("agy".into(), true)];
+        app.discovering.insert("claude".into());
+        app.discovering.insert("agy".into());
+        app.auth.insert("claude".into(), crate::connect::Status::Subscription);
+        app.auth.insert("agy".into(), crate::connect::Status::External);
+        app.catalog.insert(
+            "claude".into(),
+            vec![ModelInfo {
+                id: "opus".into(),
+                label: "Opus".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into()],
+                default_effort: Some("medium".into()),
+            }],
+        );
+        app.catalog.insert(
+            "agy".into(),
+            vec![ModelInfo {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("high".into()),
+            }],
+        );
+
+        app.click(Hit::Connect(1), 0, 0);
+        assert!(!app.welcome);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.kind, Kind::Agy);
+        let menu = app.menu.as_ref().expect("model picker should open");
+        assert_eq!(menu.kind, MenuKind::Model);
+        assert_eq!(menu.tab, 2);
+        let data = app.menu_data(menu);
+        assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(menu.effort.as_deref(), Some("high"));
+
+        app.threads[0].push(Block::User("keep me".into()));
+        app.welcome = true;
+        app.menu = None;
+        app.click(Hit::ConnectCard(0), 0, 0);
+        assert!(!app.welcome);
+        assert!(app.menu.is_none());
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(app.threads[1].meta.kind, Kind::Claude);
+    }
+
+    #[tokio::test]
+    async fn folder_picker_starts_chats_in_the_selected_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("kiln.db");
+        let launch = tmp.path().canonicalize().unwrap();
+        let final_project = launch.join("Final Project");
+        let other_project = launch.join("Another project");
+        std::fs::create_dir(&final_project).unwrap();
+        std::fs::create_dir(&other_project).unwrap();
+        let (mut app, _) = test_app(launch.clone());
+        app.store = Some(Store::at(db.clone()).unwrap());
+        app.installed = vec![("folder-test".into(), true)];
+        app.agents.insert("folder-test".into(), vec![launch.join("no-test-binary").display().to_string()]);
+        app.discovering.insert("folder-test".into());
+
+        app.input = "unsent draft".into();
+        app.cursor = app.input.len();
+        app.click(Hit::Folders(Folders::New), 0, 0);
+        app.menu_click(1);
+        assert!(matches!(app.menu.as_ref().unwrap().kind, MenuKind::Folders(Folders::Path(None))));
+        app.on_event(Event::Paste(format!("\"{}\"", final_project.display())));
+        assert_eq!(app.input, "unsent draft");
+        app.menu_click(0);
+        let project = app.folders[0].id;
+        assert_eq!(app.folders[0].name, "Final Project");
+        assert_eq!(app.folders[0].cwd.as_deref(), Some(final_project.as_path()));
+        app.menu_click(0);
+        app.menu_click(0);
+        let id = app.focused().unwrap().meta.id;
+        assert_eq!(app.focused().unwrap().meta.folder, Some(project));
+        assert_eq!(app.prepare_spec(app.focus).cwd, final_project);
+        assert_eq!(app.menu.as_ref().unwrap().kind, MenuKind::Model);
+
+        app.slash("folder new");
+        app.menu_click(0);
+        app.on_event(Event::Paste("Research notes".into()));
+        app.menu_click(0);
+        let notes = app.folders[1].id;
+        app.menu_click(0);
+        app.menu_click(0);
+        let notes_room = app.focused().unwrap().meta.id;
+        assert_eq!(app.prepare_spec(app.focus).cwd, launch);
+        assert_eq!(app.focused().unwrap().meta.folder, Some(notes));
+
+        app.move_room_to_folder(notes_room, Some(project));
+        assert_eq!(app.focused().unwrap().meta.folder, Some(notes));
+
+        app.save_folder_path(None, other_project.to_str().unwrap());
+        let other = app.folders[2].id;
+        app.start_folder_room(other, "folder-test");
+        assert_eq!(app.prepare_spec(app.focus).cwd, other_project);
+        assert_eq!(app.focused().unwrap().meta.folder, Some(other));
+        app.set_focus(app.idx(id).unwrap());
+        assert_eq!(app.prepare_spec(app.focus).cwd, final_project);
+
+        std::fs::rename(&other_project, launch.join("Moved project")).unwrap();
+        let count = app.threads.len();
+        app.start_folder_room(other, "folder-test");
+        assert_eq!(app.threads.len(), count, "never start in the launch directory as a fallback");
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s.contains("Project directory not found")));
+        app.toggle_folder(project);
+        app.save_all();
+        let saved = Store::at(db).unwrap();
+        assert!(saved.folders().unwrap()[0].collapsed);
+        assert_eq!(saved.load_room(id).unwrap()[0].0.cwd, final_project);
+        assert_eq!(saved.load_room(id).unwrap()[0].0.folder, Some(project));
+    }
+
+    #[tokio::test]
+    async fn linking_project_opens_existing_chat_history_from_another_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = tmp.path().canonicalize().unwrap();
+        let db = launch.join("kiln.db");
+        let project = launch.join("Capstone");
+        let subdir = project.join("src");
+        let nested_repo = project.join("other-repo");
+        let other = launch.join("Capstone-notes");
+        for dir in [&subdir, &nested_repo.join(".git"), &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut s = Store::at(db.clone()).unwrap();
+        let notes = s.add_folder("Notes", None).unwrap();
+        let mut old = test_meta(1, "Original chat", None, None);
+        old.cwd = subdir.clone();
+        old.session = Some("original-session".into());
+        s.save_at(&old, &[Block::User("original question".into()), Block::Assistant("original answer".into())], Some(0), 10).unwrap();
+        let mut lane = test_meta(2, "Side chat", Some(old.id), Some("Side chat"));
+        lane.cwd = subdir.clone();
+        s.save_at(&lane, &[Block::User("lane history".into())], Some(0), 11).unwrap();
+        for (id, cwd, folder) in [(3, &project, Some(notes)), (4, &project, None), (5, &nested_repo, None)] {
+            let mut m = test_meta(id, "Other chat", None, None);
+            m.cwd = cwd.clone();
+            m.folder = folder;
+            s.save_at(&m, &[Block::User("other question".into())], Some(0), id + 10).unwrap();
+        }
+        s.set_archived(4, true).unwrap();
+        for id in 6..=45 {
+            let mut m = test_meta(id, "Another project chat", None, None);
+            m.cwd = other.clone();
+            s.save_at(&m, &[Block::User("unrelated".into())], Some(0), id + 10).unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), launch.clone(), tx.clone(), Some(s));
+        assert!(app.idx(old.id).is_none(), "the old chat is outside the recent list");
+        app.save_folder_path(None, project.to_str().unwrap());
+        let folder = app.folders.last().unwrap().id;
+        let menu = app.folder_data(Folders::Open(folder), "Original chat");
+        assert_eq!(menu.items.len(), 1);
+        app.act(menu.items[0].act.clone(), None);
+        let room = app.focused().unwrap();
+        assert_eq!(room.meta.id, old.id);
+        assert_eq!(room.meta.cwd, subdir);
+        assert_eq!(room.meta.session, old.session);
+        assert_eq!(room.updated, 10);
+        assert!(matches!(&room.blocks[..], [Block::User(q), Block::Assistant(a)] if q == "original question" && a == "original answer"));
+        let lane = app.idx(lane.id).unwrap();
+        app.ensure_loaded(lane);
+        assert!(matches!(&app.threads[lane].blocks[..], [Block::User(s)] if s == "lane history"));
+        assert_eq!(app.threads[app.idx(45).unwrap()].meta.folder, None);
+
+        let s = app.store.as_mut().unwrap();
+        assert_eq!(s.load_room(3).unwrap()[0].0.folder, Some(notes));
+        assert_eq!(s.archived().unwrap()[0].0, 4);
+        assert_eq!(s.load_room(4).unwrap()[0].0.folder, None);
+        assert_eq!(s.load_room(5).unwrap()[0].0.folder, None);
+        let mut later = test_meta(46, "Later chat", None, None);
+        later.cwd = project;
+        s.save_at(&later, &[Block::User("later question".into())], Some(0), 56).unwrap();
+        let menu = app.folder_data(Folders::Open(folder), "Add existing Kiln chats");
+        assert_eq!(menu.items.len(), 1);
+        app.act(menu.items[0].act.clone(), None);
+        assert_eq!(app.threads[app.idx(later.id).unwrap()].meta.folder, Some(folder));
+        assert!(app.next_id > later.id);
+        app.save_all();
+        drop(app);
+
+        let mut app = App::new(Pal::night(), launch, tx, Some(Store::at(db).unwrap()));
+        let menu = app.folder_data(Folders::Open(folder), "Original chat");
+        app.act(menu.items[0].act.clone(), None);
+        let room = app.focused().unwrap();
+        assert_eq!(room.meta.folder, Some(folder));
+        assert!(matches!(&room.blocks[..], [Block::User(_), Block::Assistant(a)] if a == "original answer"));
+    }
+
+    #[tokio::test]
+    async fn moving_chat_changes_neither_agent_session_directory_nor_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        let mut meta = test_meta(1, "My chat", None, None);
+        meta.cwd = tmp.path().to_path_buf();
+        meta.session = Some("saved-provider-session".into());
+        app.threads.push(Thread::new(meta, vec![Block::User("old question".into())], true));
+        app.threads[0].updated = 200;
+        app.add_folder("Notes".into(), None).unwrap();
+        app.room_menu = Some(RoomMenu { room: 1, x: 0, y: 0, sel: 0, confirm: false });
+        app.room_menu_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.menu_click(0);
+        let room = &app.threads[0];
+        assert_eq!(room.meta.folder, Some(app.folders[0].id));
+        assert_eq!(room.meta.session.as_deref(), Some("saved-provider-session"));
+        assert_eq!(room.meta.cwd, tmp.path());
+        assert_eq!(room.updated, 200);
+        assert!(matches!(&room.blocks[..], [Block::User(s)] if s == "old question"));
+
+        app.remove_folder(app.folders[0].id);
+        assert_eq!(app.threads[0].meta.folder, None);
+        assert_eq!(app.threads.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reload_preserves_last_prompt_times_order_and_focuses_newest_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("kiln.db");
+        let now = unix_now();
+        let old_ts = now.saturating_sub(500 * 86_400);
+        let mid_ts = now.saturating_sub(3_600);
+        let new_ts = now.saturating_sub(45);
+        {
+            let mut s = Store::at(db_path.clone()).unwrap();
+            s.save_at(&test_meta(1, "Very old chat", None, None), &[Block::User("old".into())], Some(0), old_ts).unwrap();
+            s.save_at(&test_meta(2, "Middle chat", None, None), &[Block::User("mid".into())], Some(0), mid_ts).unwrap();
+            s.save_at(&test_meta(3, "Latest chat", None, None), &[Block::User("new".into())], Some(0), new_ts).unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), tmp.path().to_path_buf(), tx, Some(Store::at(db_path.clone()).unwrap()));
+        assert_eq!(app.threads.len(), 3);
+        assert_eq!(app.threads[app.focus].meta.id, 3);
+        assert_eq!(app.focus, 2);
+        assert_eq!(app.threads[0].updated, old_ts);
+        assert_eq!(app.threads[1].updated, mid_ts);
+        assert_eq!(app.threads[2].updated, new_ts);
+
+        app.save_all();
+        let reloaded = Store::at(db_path).unwrap().load().unwrap();
+        let got: Vec<(u64, u64)> = reloaded.into_iter().map(|(m, u)| (m.id, u)).collect();
+        assert_eq!(got, vec![(1, old_ts), (2, mid_ts), (3, new_ts)]);
+    }
+
+    #[tokio::test]
+    async fn unused_empty_rooms_auto_remove_on_switch_close_new_and_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.store = Some(Store::at(tmp.path().join("kiln.db")).unwrap());
+        app.installed = vec![("claude".into(), true), ("agy".into(), true)];
+        app.auth.insert("claude".into(), crate::connect::Status::Subscription);
+        app.auth.insert("agy".into(), crate::connect::Status::External);
+
+        let r0 = app.new_thread(Kind::Claude, None, false, false, None);
+        app.threads[r0].push(Block::User("real chat".into()));
+        app.save(r0);
+
+        let _r1 = app.new_thread(Kind::Agy, None, false, false, None);
+        app.use_model("agy", "gemini-4-hydrogen", Some("high".into()));
+        assert_eq!(app.threads.len(), 2);
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.kind, Kind::Claude);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 1);
+
+        let r_draft = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_draft, 1);
+        app.input = "wip prompt".into();
+        app.set_focus(0);
+        assert_eq!(app.threads.len(), 2);
+
+        let r_close = app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(r_close, 2);
+        app.remove_room(r_close, true);
+        assert_eq!(app.threads.len(), 2);
+        assert!(app.store.as_ref().unwrap().archived().unwrap().is_empty());
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.click(Hit::NewMenu, 0, 0);
+        assert_eq!(app.threads.len(), 2);
+
+        app.new_thread(Kind::Agy, None, false, false, None);
+        assert_eq!(app.threads.len(), 3);
+        app.save_all();
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(app.store.as_ref().unwrap().load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn scene_commands_autocomplete_and_animate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.motion_ok = true;
+
+        app.input = "/scene".into();
+        let bare = app.slash_data();
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+            let it = bare.items.iter().find(|it| it.label == name).unwrap_or_else(|| panic!("missing /scene swatch {name}"));
+            assert!(it.dot.is_some(), "{name} has no colour");
+        }
+        app.input = "/scene ".into();
+        let data = app.slash_data();
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
+            assert!(data.items.iter().any(|it| it.label == name), "missing /scene completion {name}");
+        }
+
+        app.slash("scene aurora");
+        assert!(app.scenery);
+        assert_eq!(app.scene_pin, crate::scene::by_name("aurora"));
+        assert!(app.art_moving());
+        assert!(app.scene_paint().is_some());
+
+        app.slash("scene next");
+        assert_eq!(app.scene_pin, crate::scene::by_name("peaks"));
+        app.slash("scene dunes");
+        assert_eq!(app.scene_pin, crate::scene::by_name("dunes"));
+        app.slash("scene sea");
+        assert_eq!(app.scene_pin, crate::scene::by_name("sea"));
+        app.slash("scene mix");
+        assert!(app.scene_pin.is_none());
+
+        app.slash("scene off");
+        assert!(!app.scenery);
+        assert!(app.art_moving());
+        assert!(app.scene_paint().is_some());
+
+        app.slash("scene on");
+        assert!(app.scenery);
+        assert!(app.art_moving());
+
+        // Ambient room animation wakes tick while active even without busy agents.
+        app.welcome = false;
+        app.tick_look();
+        assert!(app.animating());
+    }
+
+    #[test]
+    fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.scenery = true;
+        app.weather_sync = true;
+        app.motion_ok = true;
+
+        let live = crate::weather::LiveWeather {
+            city: "Binghamton".into(),
+            region: "New York".into(),
+            lat: 42.1,
+            lon: -75.9,
+            condition: "Rain".into(),
+            weather_code: 63,
+            temp_c: 8.4,
+            apparent_c: 5.0,
+            cloud_cover: 0.9,
+            precip_mm: 3.0,
+            rain_mm: 3.0,
+            snow_cm: 0.0,
+            wind_kmh: 22.0,
+            wind_deg: 270.0,
+            visibility_m: 8000.0,
+            is_day: true,
+            utc_offset_secs: 0,
+            sunrise_secs: 7 * 3600,
+            sunset_secs: 17 * 3600,
+            fetched_at: unix_now(),
+        };
+        app.on_msg(Msg::Weather(Ok(live)));
+        assert!(app.look.weather.is_some());
+        assert!(app.look.weather.unwrap().rain_intensity > 0.5);
+
+        app.input = "/scene ".into();
+        let data = app.slash_data();
+        let weather_item = data.items.iter().find(|it| it.label == "weather").unwrap();
+        assert!(weather_item.detail.contains("Rain"));
+        assert!(weather_item.detail.contains("Binghamton"));
+        assert!(weather_item.dot.is_some());
+
+        app.slash("scene aurora");
+        assert!(!app.weather_sync);
+        assert!(app.look.weather.is_none());
+
+        app.slash("scene weather");
+        assert!(app.weather_sync);
+        assert!(app.scene_pin.is_none());
+        assert!(app.look.weather.is_some());
+    }
+
+    #[test]
+    fn update_badge_preview_and_commands_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.motion_ok = true;
+
+        app.input = "/update ".into();
+        let data = app.slash_data();
+        for sub in ["now", "check", "preview"] {
+            assert!(data.items.iter().any(|it| it.label == sub), "missing /update {sub}");
+        }
+
+        app.on_msg(Msg::UpdateAvailable(crate::update::ReleaseInfo {
+            tag: "v0.2.0".into(),
+            version: "0.2.0".into(),
+            url: "https://example.com/v0.2.0".into(),
+            assets: Vec::new(),
+        }));
+        assert_eq!(app.update_available.as_ref().map(|r| r.version.as_str()), Some("0.2.0"));
+
+        app.slash("update preview");
+        assert!(app.update_preview);
+        assert!(app.art_moving());
+        let (_, _, title, _, _) = app.update_display().expect("preview display");
+        assert!(title.contains("kiln"));
+
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc));
+        assert!(app.update_stage.is_none());
+        assert!(app.update_dismissed);
+
+        app.on_msg(Msg::UpdateStage(crate::update::Stage::Done {
+            version: "0.2.0".into(),
+            already_latest: false,
+        }));
+        assert!(app.update_available.is_none());
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(app.update_restart);
+        assert!(app.quit);
+    }
+
+    #[tokio::test]
+    async fn clicking_the_room_keeps_the_todo_open_and_edit_stays_in_its_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.todo_db = Some(crate::todo::open(tmp.path()).unwrap());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.add_todo("ship the release");
+        app.open_todo();
+        app.input = "do not send".into();
+        app.set_focus(0);
+        assert!(matches!(app.view, View::Todo { .. }));
+        assert_eq!(app.input, "do not send");
+        let id = app.todos[0].id;
+        app.begin_todo_edit(id);
+        app.todo_input = "shipped".into();
+        app.commit_todo_box();
+        assert_eq!(app.todos[0].text, "shipped");
+        assert!(app.todos[0].due.is_none());
+        assert_eq!(app.input, "do not send");
+        assert!(matches!(app.view, View::Todo { .. }));
+        app.add_todo("ping @10m");
+        let due = app.todos.iter().find(|t| t.text == "ping").and_then(|t| t.due);
+        assert!(due.is_some());
+        let id = app.todos.iter().find(|t| t.text == "ping").unwrap().id;
+        app.begin_todo_edit(id);
+        app.todo_input = "pong".into();
+        app.commit_todo_box();
+        assert_eq!(app.todos.iter().find(|t| t.id == id).unwrap().due, due);
+    }
+
+    #[tokio::test]
+    async fn effort_uses_reported_levels_and_reaches_a_live_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.catalog.insert(
+            "codex".into(),
+            vec![ModelInfo {
+                id: "gpt".into(),
+                label: "GPT".into(),
+                desc: String::new(),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                default_effort: Some("medium".into()),
+            }],
+        );
+        app.new_thread(Kind::Codex, Some("gpt".into()), false, false, None);
+        app.slash("effort high");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        app.slash("effort turbo");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.slash("effort low");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("low"));
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(s)) if s == "low"));
+        app.threads[0].meta.kind = Kind::Agy;
+        app.threads[0].meta.model = None;
+        app.catalog.remove("agy");
+        app.installed = vec![("agy".into(), true), ("claude".into(), true), ("codex".into(), true), ("opencode".into(), true)];
+        assert_eq!(app.picker_efforts("agy", ""), vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(app.picker_efforts("opencode", ""), vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(app.picker_efforts("claude", ""), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(app.picker_efforts("codex", "gpt"), vec!["low", "medium", "high", "xhigh"]);
+        app.slash("effort high");
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("high"));
+        app.open_menu(MenuKind::Model);
+        let n = app.ready_agents().len();
+        for tab in 0..=n {
+            {
+                let menu = app.menu.as_mut().unwrap();
+                menu.tab = tab;
+                menu.sel = 0;
+            }
+            let menu = app.menu.as_ref().unwrap();
+            let data = app.menu_data(menu);
+            assert!(!data.efforts.is_empty(), "tab {tab} has a reasoning selector: {:?}", data.efforts);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_start_uses_the_title_the_agent_chose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.threads[0].meta.orchestrate = true;
+        let room = app.threads[0].meta.id;
+        let v = app.delegate(&serde_json::json!({
+            "op": "agent_start",
+            "room": room,
+            "agent": "codex",
+            "task": "check the picker",
+            "title": "Picker review",
+        }));
+        assert!(v.get("error").is_none(), "{v}");
+        let lane = app.threads.iter().find(|t| t.meta.parent.is_some()).expect("side chat");
+        assert_eq!(lane.meta.title, "Picker review");
+        assert!(lane.renamed);
+    }
+
+    #[tokio::test]
+    async fn side_chat_title_is_the_words_after_the_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let (kind, title) = app.side_args(&["claude", "Review", "the", "API"]);
+        assert_eq!(kind.unwrap().name(), "claude");
+        assert_eq!(title, "Review the API");
+        let (kind, title) = app.side_args(&["Review", "the", "API"]);
+        assert!(kind.is_none());
+        assert_eq!(title, "Review the API");
+        app.threads.push(Thread::new(test_meta(1, "side 1", None, None), vec![], true));
+        app.rename_lane(0, "Review the API");
+        assert_eq!(app.threads[0].meta.title, "Review the API");
+        assert!(app.threads[0].renamed);
+    }
+
+    #[tokio::test]
+    async fn opening_todo_then_diff_keeps_both_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.new_thread(Kind::Claude, None, false, false, None);
+        app.open_todo();
+        app.open_diff();
+        assert!(app.dock_tabs.contains(&DockTab::Todo));
+        assert!(app.dock_tabs.contains(&DockTab::Diff));
+        assert!(matches!(app.view, View::Diff { .. }));
+    }
+
+    #[test]
+    fn selection_text_keeps_wide_characters_and_joins_rows() {
+        let screen = vec!["hello \u{4e16}\u{754c}".into(), "second line".into()];
+        assert_eq!(selection_text(&screen, (0, 0), (4, 0), None), "hello");
+        assert_eq!(selection_text(&screen, (6, 0), (7, 0), None), "\u{4e16}");
+        let both = selection_text(&screen, (0, 0), (5, 1), None);
+        assert!(both.starts_with("hello"));
+        assert!(both.ends_with("second"));
+        assert!(both.contains('\n'));
+    }
+
+    #[test]
+    fn selection_text_in_orders_backwards_drag_and_stays_inside_bounds() {
+        let screen = vec![
+            "side|  alpha beta  |panel".into(),
+            "side|  gamma delta |panel".into(),
+            "side|  epsilon     |panel".into(),
+        ];
+        let bounds = Rect::new(7, 0, 11, 3);
+        let down_left = selection_text(&screen, (13, 0), (9, 2), Some(bounds));
+        let up_right = selection_text(&screen, (9, 2), (13, 0), Some(bounds));
+        assert_eq!(down_left, "beta\ngamma delta\neps");
+        assert_eq!(up_right, down_left);
+    }
+
+    #[tokio::test]
+    async fn switching_chats_updates_open_right_panels_for_new_room_or_project() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let file_a = dir_a.path().join("a.txt");
+        std::fs::write(&file_a, "alpha").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir_a.path().to_path_buf(), tx, None);
+
+        let mut meta_a = test_meta(1, "Room A", None, None);
+        meta_a.cwd = dir_a.path().to_path_buf();
+        let mut meta_a2 = test_meta(2, "Room A2", None, None);
+        meta_a2.cwd = dir_a.path().to_path_buf();
+        let mut meta_b = test_meta(3, "Room B", None, None);
+        meta_b.cwd = dir_b.path().to_path_buf();
+
+        app.threads.push(Thread::new(meta_a, vec![Block::User("a".into())], true));
+        app.threads.push(Thread::new(meta_a2, vec![Block::User("a2".into())], true));
+        app.threads.push(Thread::new(meta_b, vec![Block::User("b".into())], true));
+        app.focus = 0;
+
+        app.open_files();
+        app.explorer.preview_path = Some(file_a.clone());
+        app.set_focus(1);
+        assert_eq!(app.explorer.root, dir_a.path());
+        assert_eq!(app.explorer.preview_path, Some(file_a));
+
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Files));
+        assert_eq!(app.explorer.root, dir_b.path());
+        assert_eq!(app.explorer.preview_path, None);
+
+        app.set_focus(0);
+        app.open_changes();
+        assert!(matches!(app.view, View::Diff { tid: 1, .. }));
+        app.set_focus(1);
+        assert!(matches!(app.view, View::Diff { tid: 2, .. }));
+
+        app.view = View::Docs { sel: 2, scroll: 4 };
+        app.docs.root = dir_a.path().to_path_buf();
+        app.docs.entries = Some(Vec::new());
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Docs { sel: 0, scroll: 0 }));
+        assert_eq!(app.docs.root, dir_b.path());
+        assert!(app.docs.entries.is_none());
+        assert!(app.docs.open.is_none());
+
+        app.view = View::Todo { all: false, sel: 3, scroll: 2 };
+        app.set_focus(0);
+        assert!(matches!(app.view, View::Todo { all: false, sel: 0, scroll: 0 }));
+
+        app.view = View::Worktrees {
+            repo: Some(dir_a.path().to_path_buf()),
+            items: Some(Vec::new()),
+            sel: 1,
+            scroll: 1,
+            main_dirty: true,
+            confirm_merge: None,
+            confirm_remove: None,
+            busy: false,
+            error: None,
+        };
+        app.set_focus(2);
+        assert!(matches!(app.view, View::Worktrees { repo: None, sel: 0, scroll: 0, .. }));
     }
 }
 
@@ -11293,6 +14192,122 @@ fn write_json<T: serde::Serialize>(name: &str, v: &T) {
     }
 }
 
+/// Byte index at or before `at` that starts a character.
+fn floor_char(s: &str, at: usize) -> usize {
+    if at >= s.len() {
+        return s.len();
+    }
+    let mut i = at;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// `s[start..end]` in display columns. A wide character is kept whole.
+pub(crate) fn slice_cols(s: &str, start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            if col > start && col <= end {
+                out.push(ch);
+            }
+            continue;
+        }
+        if col >= end {
+            break;
+        }
+        if col + w > start {
+            out.push(ch);
+        }
+        col += w;
+    }
+    out
+}
+
+pub(crate) fn selection_range(a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> Option<((u16, u16), (u16, u16), u16, u16)> {
+    let (left, right, top, bottom) = match bounds {
+        Some(r) if r.width > 0 && r.height > 0 => (
+            r.x,
+            r.right().saturating_sub(1),
+            r.y,
+            r.bottom().saturating_sub(1),
+        ),
+        Some(_) => return None,
+        None => (0, u16::MAX, 0, u16::MAX),
+    };
+    let clamp = |p: (u16, u16)| (p.0.clamp(left, right), p.1.clamp(top, bottom));
+    let (a, b) = (clamp(a), clamp(b));
+    if a == b {
+        return None;
+    }
+    let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+    Some((start, end, left, right))
+}
+
+pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> String {
+    let Some((start, end, left, right)) = selection_range(a, b, bounds) else {
+        return String::new();
+    };
+    let right_excl = (right as usize).saturating_add(1);
+    let mut lines = Vec::new();
+    for y in start.1 as usize..=end.1 as usize {
+        let Some(row) = screen.get(y) else { continue };
+        let from = if y == start.1 as usize { start.0 as usize } else { left as usize };
+        let to = if y == end.1 as usize { (end.0 as usize).saturating_add(1) } else { right_excl };
+        lines.push(slice_cols(row, from, to).trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    lines.join("\n")
+}
+
+fn copy_text(text: &str) {
+    osc52(text);
+    #[cfg(not(test))]
+    native_clipboard_copy(text);
+}
+
+#[cfg(not(test))]
+fn native_clipboard_copy(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let payload = text.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("/usr/bin/pbcopy", &[])];
+        #[cfg(target_os = "linux")]
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        } else {
+            &[("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let candidates: &[(&str, &[&str])] = &[];
+        for (cmd, args) in candidates {
+            if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(payload.as_bytes());
+                }
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
+}
+
 /// Put text on the system clipboard through the terminal (OSC 52).
 fn osc52(text: &str) {
     use base64::Engine;
@@ -11306,6 +14321,13 @@ fn osc52(text: &str) {
     let mut o = std::io::stdout();
     let _ = o.write_all(seq.as_bytes());
     let _ = o.flush();
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn ago(secs: i64) -> String {
@@ -11600,6 +14622,8 @@ struct Deleg {
     /// The model and reasoning level the asking agent chose (None: the agent's default).
     model: Option<String>,
     effort: Option<String>,
+    /// Name for the side chat, when the asking agent passed one.
+    title: Option<String>,
     state: DState,
     thread: Option<ThreadId>,
     text: String,

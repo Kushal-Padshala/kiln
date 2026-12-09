@@ -259,7 +259,8 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
 }
 
 fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>, effort: &Option<String>) -> Value {
-    let mut input: Vec<Value> = images.iter().map(|p| json!({"type":"localImage","path":p})).collect();
+    let mut input: Vec<Value> = images.iter().filter(|p| crate::app::is_image(p))
+        .map(|p| json!({"type":"localImage","path":p})).collect();
     input.push(json!({"type":"text","text":text}));
     json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
         "threadId":thread,"model":model,"effort":effort,"input":input}})
@@ -603,6 +604,20 @@ mod tests {
             out.push(ev);
         }
         out
+    }
+
+    #[test]
+    fn turn_start_sends_images_as_local_images() {
+        let request = turn_start(10, "room", "Look at these", &[
+            "/tmp/Clipboard image 1.png".into(),
+            "/tmp/notes.pdf".into(),
+            "/tmp/photo.JPEG".into(),
+        ], &None, &None);
+        assert_eq!(request["params"]["input"], json!([
+            {"type":"localImage","path":"/tmp/Clipboard image 1.png"},
+            {"type":"localImage","path":"/tmp/photo.JPEG"},
+            {"type":"text","text":"Look at these"},
+        ]));
     }
 
     #[test]
