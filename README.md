@@ -1,6 +1,8 @@
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark) and (prefers-reduced-motion: no-preference)" srcset="assets/kiln-dark.webp" type="image/webp">
     <source media="(prefers-color-scheme: dark)" srcset="assets/kiln-dark.png">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="assets/kiln-light.webp" type="image/webp">
     <img src="assets/kiln-light.png" alt="kiln" width="300">
   </picture>
 </p>
