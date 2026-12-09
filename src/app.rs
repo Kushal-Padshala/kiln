@@ -44,7 +44,6 @@ pub enum Hit {
     FileClosePreview,
     FilePdfPage(isize),
     FilePdfInstall,
-    OpenChanges,
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -74,8 +73,18 @@ pub enum Hit {
     DockTab(usize),
     WorkspaceTab(WorkspaceTab),
     GraphSelect(usize),
+    GraphRef(crate::git::GraphRef),
     GraphToggleDetail,
     GraphToggleBranches,
+    GraphBranchesMenu,
+    GraphBranchFilterAll,
+    GraphBranchFilterCurrent,
+    GraphBranchFilterToggle(String),
+    GraphBranchAct(usize),
+    GraphBranchModalOpt(usize),
+    GraphBranchModalConfirm,
+    GraphBranchModalCancel,
+    GraphBranchModalCard,
     GraphRefresh,
     GraphSearch,
     GraphFile(usize),
@@ -783,6 +792,8 @@ pub enum GraphFocus {
 pub struct GitGraphState {
     pub repo: Option<PathBuf>,
     pub all_branches: bool,
+    pub hidden_branches: std::collections::BTreeSet<String>,
+    pub available_refs: Vec<crate::git::GraphRef>,
     pub commits: Vec<crate::git::GraphCommit>,
     pub rows: Vec<crate::git::GraphRow>,
     pub sel: usize,
@@ -811,6 +822,8 @@ impl GitGraphState {
         Self {
             repo,
             all_branches: true,
+            hidden_branches: std::collections::BTreeSet::new(),
+            available_refs: Vec::new(),
             commits: Vec::new(),
             rows: Vec::new(),
             sel: 0,
@@ -897,6 +910,73 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Archive", 'a', "archive"),
     ("Delete", 'd', "delete"),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchAction {
+    Rename,
+    Push,
+    Archive,
+    ToggleFilter,
+    CopyName,
+}
+
+#[derive(Clone, Debug)]
+pub enum BranchMenuMode {
+    Menu,
+    Rename {
+        input: String,
+        cursor: usize,
+    },
+    Push {
+        remotes: Vec<String>,
+        remote_idx: usize,
+        force: bool,
+        sel: usize,
+    },
+    Archive {
+        input: String,
+        cursor: usize,
+        format_idx: usize,
+        sel: usize,
+    },
+}
+
+pub struct BranchMenu {
+    pub repo: PathBuf,
+    pub target: crate::git::GraphRef,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+    pub mode: BranchMenuMode,
+}
+
+pub struct BranchesDropdown {
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+    pub scroll: usize,
+    pub snap: bool,
+    pub area: Option<Rect>,
+}
+
+pub fn branch_menu_actions(target: &crate::git::GraphRef) -> &'static [BranchAction] {
+    use crate::git::RefKind;
+    match target.kind {
+        RefKind::Head if target.name == "HEAD" => &[BranchAction::Archive, BranchAction::CopyName],
+        RefKind::Head | RefKind::Branch => &[
+            BranchAction::Rename,
+            BranchAction::Push,
+            BranchAction::Archive,
+            BranchAction::ToggleFilter,
+            BranchAction::CopyName,
+        ],
+        RefKind::Remote | RefKind::Tag => &[
+            BranchAction::Archive,
+            BranchAction::ToggleFilter,
+            BranchAction::CopyName,
+        ],
+    }
+}
 
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
 pub const DOCK_ITEMS: [(&str, &str, char); 11] = [
@@ -1051,6 +1131,8 @@ pub struct App {
     pub side_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
+    pub branch_menu: Option<BranchMenu>,
+    pub branches_dropdown: Option<BranchesDropdown>,
     /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
     pub dock_keys: bool,
     pub dock_sel: usize,
@@ -1323,10 +1405,9 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
-            weather_sync: std::env::var("KILN_WEATHER_LOC").ok().is_some_and(|s| !s.trim().is_empty())
-                && std::env::var("KILN_SCENE").map_or(true, |v| {
-                    v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
-                }),
+            weather_sync: std::env::var("KILN_SCENE").map_or(true, |v| {
+                v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
+            }),
             weather: None,
             weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
             weather_at: None,
@@ -1364,6 +1445,8 @@ impl App {
             rekindle_at: None,
             side_hidden: false,
             room_menu: None,
+            branch_menu: None,
+            branches_dropdown: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -2654,6 +2737,8 @@ impl App {
     fn replace_workspace_view(&mut self, view: View) {
         self.clear_selection();
         self.menu = None;
+        self.branch_menu = None;
+        self.branches_dropdown = None;
         self.todo_box = false;
         self.dock_keys = false;
         if self.launcher {
@@ -4820,15 +4905,16 @@ impl App {
                 }
                 self.refresh_worktrees();
             }
-            Msg::GitGraph { repo, all_branches, res } => {
+            Msg::GitGraph { repo, all_branches, hidden, res } => {
                 let should_load = if let View::GitGraph(st) = &mut self.view {
-                    if st.repo.as_ref() == Some(&repo) && st.all_branches == all_branches {
+                    if st.repo.as_ref() == Some(&repo) && st.all_branches == all_branches && st.hidden_branches == hidden {
                         st.busy = false;
                         match res {
-                            Ok((commits, rows)) => {
+                            Ok((commits, rows, available_refs)) => {
                                 let prev_hash = st.commits.get(st.sel).map(|c| c.hash.clone());
                                 st.commits = commits;
                                 st.rows = rows;
+                                st.available_refs = available_refs;
                                 st.error = None;
                                 st.sel = prev_hash
                                     .and_then(|h| st.commits.iter().position(|c| c.hash == h))
@@ -4851,6 +4937,37 @@ impl App {
                 };
                 if should_load {
                     self.load_graph_detail();
+                }
+            }
+            Msg::GitBranchDone { repo, renamed, res } => {
+                match res {
+                    Ok(msg) => {
+                        if let Some((old, new)) = renamed {
+                            let update_hidden = |st: &mut GitGraphState| {
+                                if st.repo.as_ref() == Some(&repo) && st.hidden_branches.remove(&old) {
+                                    st.hidden_branches.insert(new.clone());
+                                }
+                            };
+                            if let View::GitGraph(st) = &mut self.view {
+                                update_hidden(st);
+                            }
+                            if let Some(st) = &mut self.parked_graph {
+                                update_hidden(st);
+                            }
+                            for t in &mut self.threads {
+                                if t.meta.branch.as_deref() == Some(old.as_str())
+                                    && crate::git::root(&t.meta.cwd).as_ref() == Some(&repo)
+                                {
+                                    t.meta.branch = Some(new.clone());
+                                }
+                            }
+                        }
+                        self.say(msg);
+                        if matches!(&self.view, View::GitGraph(st) if st.repo.as_ref() == Some(&repo)) {
+                            self.refresh_git_graph();
+                        }
+                    }
+                    Err(e) => self.say(e),
                 }
             }
             Msg::GitGraphDetail { repo, hash, res } => {
@@ -8381,13 +8498,14 @@ impl App {
         st.busy = true;
         st.error = None;
         let all_branches = st.all_branches;
+        let hidden = st.hidden_branches.clone();
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
-            let res = git::graph_log(&repo, all_branches, 200).map(|(_, commits)| {
+            let res = git::graph_log_filtered(&repo, all_branches, &hidden, 200).map(|(_, commits, refs)| {
                 let rows = git::build_graph_rows(&commits);
-                (commits, rows)
+                (commits, rows, refs)
             });
-            let _ = out.send(Msg::GitGraph { repo, all_branches, res });
+            let _ = out.send(Msg::GitGraph { repo, all_branches, hidden, res });
         });
     }
 
@@ -8578,6 +8696,463 @@ impl App {
         true
     }
 
+    pub fn open_branch_menu(&mut self, target: crate::git::GraphRef, x: u16, y: u16) {
+        let View::GitGraph(st) = &self.view else { return };
+        let Some(repo) = st.repo.clone() else { return };
+        self.room_menu = None;
+        self.branches_dropdown = None;
+        self.branch_menu = Some(BranchMenu {
+            repo,
+            target,
+            x,
+            y,
+            sel: 0,
+            mode: BranchMenuMode::Menu,
+        });
+    }
+
+    pub fn branch_menu_act(&mut self, k: usize) {
+        let Some(m) = self.branch_menu.as_mut() else { return };
+        let acts = branch_menu_actions(&m.target);
+        let Some(&act) = acts.get(k) else { return };
+        match act {
+            BranchAction::Rename => {
+                let name = m.target.name.clone();
+                let cursor = name.len();
+                m.mode = BranchMenuMode::Rename { input: name, cursor };
+            }
+            BranchAction::Push => {
+                let (remotes, remote_idx) = git::list_remotes_for_branch(&m.repo, &m.target.name);
+                let sel = if remotes.is_empty() { 0 } else { 2 };
+                m.mode = BranchMenuMode::Push {
+                    remotes,
+                    remote_idx,
+                    force: false,
+                    sel,
+                };
+            }
+            BranchAction::Archive => {
+                let p = git::default_archive_path(&m.repo, &m.target.name, "zip");
+                let input = p.display().to_string();
+                let cursor = input.len();
+                m.mode = BranchMenuMode::Archive {
+                    input,
+                    cursor,
+                    format_idx: 0,
+                    sel: 0,
+                };
+            }
+            BranchAction::ToggleFilter => {
+                let name = m.target.name.clone();
+                self.branch_menu = None;
+                self.toggle_branch_filter(&name);
+            }
+            BranchAction::CopyName => {
+                let name = m.target.name.clone();
+                self.branch_menu = None;
+                copy_text(&name);
+                self.say(format!("copied {name}"));
+            }
+        }
+    }
+
+    fn toggle_branch_filter(&mut self, name: &str) {
+        let changed = if let View::GitGraph(st) = &mut self.view {
+            st.all_branches = true;
+            if !st.hidden_branches.remove(name) {
+                st.hidden_branches.insert(name.to_string());
+            }
+            st.sel = 0;
+            st.list_scroll = 0;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_git_graph();
+        }
+    }
+
+    fn branch_menu_confirm(&mut self) {
+        let Some(m) = self.branch_menu.as_ref() else { return };
+        let repo = m.repo.clone();
+        let target = m.target.clone();
+        match &m.mode {
+            BranchMenuMode::Menu => {
+                let s = m.sel;
+                self.branch_menu_act(s);
+            }
+            BranchMenuMode::Rename { input, .. } => {
+                let new_name = input.trim().to_string();
+                if new_name.is_empty() {
+                    return self.say("enter a new branch name");
+                }
+                if new_name == target.name {
+                    self.branch_menu = None;
+                    return self.say("branch name unchanged");
+                }
+                let old_name = target.name;
+                self.branch_menu = None;
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::rename_branch(&repo, &old_name, &new_name);
+                    let renamed = res.is_ok().then_some((old_name, new_name));
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed, res });
+                });
+            }
+            BranchMenuMode::Push { remotes, remote_idx, force, .. } => {
+                if remotes.is_empty() {
+                    self.branch_menu = None;
+                    return;
+                }
+                let remote = remotes[*remote_idx].clone();
+                let branch = target.name;
+                let force = *force;
+                self.branch_menu = None;
+                self.say(format!("pushing {branch} → {remote}…"));
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::push_branch(&repo, &remote, &branch, force);
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed: None, res });
+                });
+            }
+            BranchMenuMode::Archive { input, .. } => {
+                let raw = input.trim();
+                if raw.is_empty() {
+                    return self.say("enter an archive file path");
+                }
+                let path = if let Some(rest) = raw.strip_prefix("~/") {
+                    dirs::home_dir().unwrap_or_default().join(rest)
+                } else {
+                    PathBuf::from(raw)
+                };
+                self.branch_menu = None;
+                self.say("creating archive…");
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::create_archive(&repo, &target, &path);
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed: None, res });
+                });
+            }
+        }
+    }
+
+    fn branch_menu_modal_opt(&mut self, opt: usize) {
+        let Some(m) = self.branch_menu.as_mut() else { return };
+        match &mut m.mode {
+            BranchMenuMode::Push { remotes, remote_idx, force, sel } => match opt {
+                0 => {
+                    *sel = 0;
+                    if remotes.len() > 1 {
+                        *remote_idx = (*remote_idx + 1) % remotes.len();
+                    }
+                }
+                1 => {
+                    *sel = 1;
+                    *force = !*force;
+                }
+                _ => {}
+            },
+            BranchMenuMode::Archive { input, cursor, format_idx, sel } => match opt {
+                0 => *sel = 0,
+                1 | 2 => {
+                    *format_idx = if opt == 1 { 0 } else { 1 };
+                    *sel = 1;
+                    set_archive_extension(input, cursor, *format_idx);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn branch_menu_key(&mut self, k: KeyEvent) {
+        enum Step {
+            Stay,
+            Close,
+            Confirm,
+            Act(usize),
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let step = {
+            let Some(m) = self.branch_menu.as_mut() else { return };
+            match &mut m.mode {
+                BranchMenuMode::Menu => {
+                    let acts = branch_menu_actions(&m.target);
+                    let n = acts.len();
+                    match k.code {
+                        KeyCode::Esc => Step::Close,
+                        KeyCode::Up | KeyCode::BackTab => {
+                            m.sel = (m.sel + n - 1) % n;
+                            Step::Stay
+                        }
+                        KeyCode::Down | KeyCode::Tab => {
+                            m.sel = (m.sel + 1) % n;
+                            Step::Stay
+                        }
+                        KeyCode::Enter => Step::Act(m.sel),
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            let ch = c.to_ascii_lowercase();
+                            let pos = acts.iter().position(|a| match a {
+                                BranchAction::Rename => ch == 'r',
+                                BranchAction::Push => ch == 'p',
+                                BranchAction::Archive => ch == 'a',
+                                BranchAction::ToggleFilter => ch == 'u',
+                                BranchAction::CopyName => ch == 'c',
+                            });
+                            pos.map_or(Step::Stay, Step::Act)
+                        }
+                        _ => Step::Stay,
+                    }
+                }
+                BranchMenuMode::Rename { input, cursor } => match k.code {
+                    KeyCode::Esc => Step::Close,
+                    KeyCode::Enter => Step::Confirm,
+                    KeyCode::Left => {
+                        *cursor = prev_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Right => {
+                        *cursor = next_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Home => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::End => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('a') if ctrl => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Char('e') if ctrl => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        input.drain(..*cursor);
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Backspace => {
+                        if *cursor > 0 {
+                            let prev = prev_char_idx(input, *cursor);
+                            input.drain(prev..*cursor);
+                            *cursor = prev;
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Delete => {
+                        if *cursor < input.len() {
+                            let next = next_char_idx(input, *cursor);
+                            input.drain(*cursor..next);
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        input.insert(*cursor, c);
+                        *cursor += c.len_utf8();
+                        Step::Stay
+                    }
+                    _ => Step::Stay,
+                },
+                BranchMenuMode::Push { remotes, remote_idx, force, sel } => {
+                    if remotes.is_empty() {
+                        if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+                            Step::Close
+                        } else {
+                            Step::Stay
+                        }
+                    } else {
+                        match k.code {
+                            KeyCode::Esc => Step::Close,
+                            KeyCode::Up | KeyCode::BackTab => {
+                                *sel = (*sel + 3) % 4;
+                                Step::Stay
+                            }
+                            KeyCode::Down | KeyCode::Tab => {
+                                *sel = (*sel + 1) % 4;
+                                Step::Stay
+                            }
+                            KeyCode::Left if *sel == 0 && !remotes.is_empty() => {
+                                *remote_idx = (*remote_idx + remotes.len() - 1) % remotes.len();
+                                Step::Stay
+                            }
+                            KeyCode::Right if *sel == 0 && !remotes.is_empty() => {
+                                *remote_idx = (*remote_idx + 1) % remotes.len();
+                                Step::Stay
+                            }
+                            KeyCode::Char(' ') if *sel == 1 => {
+                                *force = !*force;
+                                Step::Stay
+                            }
+                            KeyCode::Enter => match *sel {
+                                0 if remotes.len() > 1 => {
+                                    *remote_idx = (*remote_idx + 1) % remotes.len();
+                                    Step::Stay
+                                }
+                                0 => {
+                                    *sel = 2;
+                                    Step::Stay
+                                }
+                                1 => {
+                                    *force = !*force;
+                                    Step::Stay
+                                }
+                                2 => Step::Confirm,
+                                _ => Step::Close,
+                            },
+                            _ => Step::Stay,
+                        }
+                    }
+                }
+                BranchMenuMode::Archive { input, cursor, format_idx, sel } => match k.code {
+                    KeyCode::Esc => Step::Close,
+                    KeyCode::Tab => {
+                        *sel = (*sel + 1) % 4;
+                        Step::Stay
+                    }
+                    KeyCode::BackTab => {
+                        *sel = (*sel + 3) % 4;
+                        Step::Stay
+                    }
+                    KeyCode::Up if *sel > 0 => {
+                        *sel -= 1;
+                        Step::Stay
+                    }
+                    KeyCode::Down if *sel < 3 => {
+                        *sel += 1;
+                        Step::Stay
+                    }
+                    KeyCode::Enter => match *sel {
+                        0 | 2 => Step::Confirm,
+                        1 => {
+                            *format_idx = 1 - *format_idx;
+                            set_archive_extension(input, cursor, *format_idx);
+                            Step::Stay
+                        }
+                        _ => Step::Close,
+                    },
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *sel == 1 => {
+                        *format_idx = 1 - *format_idx;
+                        set_archive_extension(input, cursor, *format_idx);
+                        Step::Stay
+                    }
+                    KeyCode::Left if *sel == 0 => {
+                        *cursor = prev_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Right if *sel == 0 => {
+                        *cursor = next_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Home if *sel == 0 => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::End if *sel == 0 => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('a') if ctrl && *sel == 0 => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Char('e') if ctrl && *sel == 0 => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('u') if ctrl && *sel == 0 => {
+                        input.drain(..*cursor);
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Backspace if *sel == 0 => {
+                        if *cursor > 0 {
+                            let prev = prev_char_idx(input, *cursor);
+                            input.drain(prev..*cursor);
+                            *cursor = prev;
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Delete if *sel == 0 => {
+                        if *cursor < input.len() {
+                            let next = next_char_idx(input, *cursor);
+                            input.drain(*cursor..next);
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Char(c) if *sel == 0 && !ctrl && !alt => {
+                        input.insert(*cursor, c);
+                        *cursor += c.len_utf8();
+                        Step::Stay
+                    }
+                    _ => Step::Stay,
+                },
+            }
+        };
+        match step {
+            Step::Stay => {}
+            Step::Close => self.branch_menu = None,
+            Step::Confirm => self.branch_menu_confirm(),
+            Step::Act(idx) => self.branch_menu_act(idx),
+        }
+    }
+
+    fn branches_dropdown_key(&mut self, k: KeyEvent) {
+        enum DropAct {
+            None,
+            Close,
+            All,
+            Current,
+            Toggle(String),
+        }
+        let act = {
+            let Some(dd) = self.branches_dropdown.as_mut() else { return };
+            let View::GitGraph(st) = &self.view else {
+                self.branches_dropdown = None;
+                return;
+            };
+            let total = 2 + st.available_refs.len();
+            match k.code {
+                KeyCode::Esc => DropAct::Close,
+                KeyCode::Up | KeyCode::BackTab => {
+                    dd.sel = (dd.sel + total - 1) % total;
+                    dd.snap = true;
+                    DropAct::None
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    dd.sel = (dd.sel + 1) % total;
+                    dd.snap = true;
+                    DropAct::None
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if dd.sel == 0 {
+                        DropAct::All
+                    } else if dd.sel == 1 {
+                        DropAct::Current
+                    } else if let Some(r) = st.available_refs.get(dd.sel - 2) {
+                        DropAct::Toggle(r.name.clone())
+                    } else {
+                        DropAct::None
+                    }
+                }
+                _ => DropAct::None,
+            }
+        };
+        match act {
+            DropAct::None => {}
+            DropAct::Close => self.branches_dropdown = None,
+            DropAct::All => self.click(Hit::GraphBranchFilterAll, 0, 0),
+            DropAct::Current => self.click(Hit::GraphBranchFilterCurrent, 0, 0),
+            DropAct::Toggle(name) => self.toggle_branch_filter(&name),
+        }
+    }
+
     /// Project the usage view scopes to: the focused room's repo, else cwd's.
     pub fn usage_project(&self) -> String {
         let dir = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
@@ -8604,7 +9179,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_))).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard)).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -8632,6 +9207,23 @@ impl App {
             }
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
+            }
+            Event::Paste(s) if self.branch_menu.as_ref().is_some_and(|m| matches!(m.mode, BranchMenuMode::Rename { .. } | BranchMenuMode::Archive { .. })) => {
+                let clean = s.trim().replace(['\r', '\n'], "");
+                if let Some(m) = self.branch_menu.as_mut() {
+                    match &mut m.mode {
+                        BranchMenuMode::Rename { input, cursor } => {
+                            input.insert_str(*cursor, &clean);
+                            *cursor += clean.len();
+                        }
+                        BranchMenuMode::Archive { input, cursor, sel, .. } => {
+                            *sel = 0;
+                            input.insert_str(*cursor, &clean);
+                            *cursor += clean.len();
+                        }
+                        _ => {}
+                    }
+                }
             }
             Event::Paste(s) if self.workspace_view_open() => {
                 if let View::GitGraph(st) = &mut self.view && st.searching {
@@ -8699,6 +9291,12 @@ impl App {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         self.clear_selection();
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                        if let Some(dd) = self.branches_dropdown.as_mut()
+                            && dd.area.as_ref().is_some_and(hit)
+                        {
+                            dd.scroll = dd.scroll.saturating_add_signed(-d);
+                            return;
+                        }
                         if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
                             self.scroll_sidebar(-d);
                             return;
@@ -8798,10 +9396,20 @@ impl App {
                         return;
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
-                        // Right-click a room: its menu, where you clicked.
                         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
                             return;
                         }
+                        if matches!(self.view, View::GitGraph(_))
+                            && let Some(gref) = self.hits.iter().rev().find_map(|(r, h)| match h {
+                                Hit::GraphRef(gref) if hit(r) => Some(gref.clone()),
+                                _ => None,
+                            })
+                        {
+                            self.open_branch_menu(gref, m.column, m.row);
+                            return;
+                        }
+                        self.branch_menu = None;
+                        self.branches_dropdown = None;
                         let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
                             .or_else(|| self.hits.iter().rev().find_map(|(r, h)| match h {
                                 Hit::Focus(i) if hit(r) => Some(*i),
@@ -8814,6 +9422,29 @@ impl App {
                             }
                             _ => None,
                         };
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.branch_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(h @ (Hit::GraphBranchAct(_)
+                                | Hit::GraphBranchModalOpt(_)
+                                | Hit::GraphBranchModalConfirm
+                                | Hit::GraphBranchModalCancel
+                                | Hit::GraphBranchModalCard)) => {
+                                self.click(h, m.column, m.row);
+                            }
+                            _ => self.branch_menu = None,
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.branches_dropdown.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(h @ (Hit::GraphBranchFilterAll
+                                | Hit::GraphBranchFilterCurrent
+                                | Hit::GraphBranchFilterToggle(_))) => {
+                                self.click(h, m.column, m.row);
+                            }
+                            Some(Hit::GraphBranchesMenu) => self.branches_dropdown = None,
+                            _ => self.branches_dropdown = None,
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Left) if self.room_menu.is_some() => {
                         match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
@@ -9061,6 +9692,12 @@ impl App {
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.branch_menu.is_some() {
+            return self.branch_menu_key(k);
+        }
+        if self.branches_dropdown.is_some() {
+            return self.branches_dropdown_key(k);
         }
         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
             return self.menu_key(k);
@@ -9918,7 +10555,7 @@ impl App {
         let (weather_desc, weather_dot) = match &self.weather {
             Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
             None => (
-                self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to a city".into()),
+                self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to local weather".into()),
                 ratatui::style::Color::Rgb(106, 170, 224),
             ),
         };
@@ -11175,7 +11812,6 @@ impl App {
                     self.begin_todo_edit(id);
                 }
             }
-            Hit::OpenChanges => self.open_changes(),
             Hit::RefreshChanges => {
                 if let View::Diff { tid, .. } = self.view {
                     self.refresh_live(tid);
@@ -11257,6 +11893,7 @@ impl App {
             Hit::WorktreePruneOrphaned => self.worktree_prune_orphaned(),
             Hit::WorktreeRefresh => self.refresh_worktrees(),
             Hit::GraphSelect(idx) => self.select_graph_commit(idx, true),
+            Hit::GraphRef(_) => {}
             Hit::GraphToggleDetail => {
                 let open = if let View::GitGraph(st) = &mut self.view {
                     st.detail_open = !st.detail_open;
@@ -11269,6 +11906,8 @@ impl App {
                 }
             }
             Hit::GraphToggleBranches => {
+                self.branches_dropdown = None;
+                self.branch_menu = None;
                 if let View::GitGraph(st) = &mut self.view {
                     st.all_branches = !st.all_branches;
                     st.sel = 0;
@@ -11276,6 +11915,47 @@ impl App {
                 }
                 self.refresh_git_graph();
             }
+            Hit::GraphBranchesMenu => {
+                self.branch_menu = None;
+                if self.branches_dropdown.is_some() {
+                    self.branches_dropdown = None;
+                } else if matches!(self.view, View::GitGraph(_)) {
+                    let anchor = self.hits.iter().rev().find_map(|(r, h)| {
+                        matches!(h, Hit::GraphBranchesMenu).then_some((r.x, r.bottom()))
+                    }).unwrap_or((col, row + 1));
+                    self.branches_dropdown = Some(BranchesDropdown {
+                        x: anchor.0,
+                        y: anchor.1,
+                        sel: 0,
+                        scroll: 0,
+                        snap: false,
+                        area: None,
+                    });
+                }
+            }
+            Hit::GraphBranchFilterAll => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.all_branches = true;
+                    st.hidden_branches.clear();
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                }
+                self.refresh_git_graph();
+            }
+            Hit::GraphBranchFilterCurrent => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.all_branches = false;
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                }
+                self.refresh_git_graph();
+            }
+            Hit::GraphBranchFilterToggle(name) => self.toggle_branch_filter(&name),
+            Hit::GraphBranchAct(k) => self.branch_menu_act(k),
+            Hit::GraphBranchModalOpt(opt) => self.branch_menu_modal_opt(opt),
+            Hit::GraphBranchModalConfirm => self.branch_menu_confirm(),
+            Hit::GraphBranchModalCancel => self.branch_menu = None,
+            Hit::GraphBranchModalCard => {}
             Hit::GraphRefresh => self.refresh_git_graph(),
             Hit::GraphSearch => {
                 if let View::GitGraph(st) = &mut self.view {
@@ -11763,23 +12443,21 @@ impl App {
                     self.say("landscape off");
                 } else if arg == "weather" || arg.starts_with("weather ") {
                     let loc = arg.strip_prefix("weather").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                    if loc.is_none() && self.weather.is_none() && self.weather_loc.is_none() {
-                        self.say("name a place: /scene weather <city>");
-                    } else {
-                        if loc.is_some() && loc != self.weather_loc {
-                            self.weather_loc = loc;
-                            self.weather = None;
-                            self.weather_at = None;
-                        }
-                        self.weather_sync = true;
-                        self.set_scene(true, None);
+                    if loc.is_some() && loc != self.weather_loc {
+                        self.weather_loc = loc;
+                        self.weather = None;
                         self.weather_at = None;
-                        self.refresh_weather(true);
-                        if let Some(w) = &self.weather {
-                            self.say(format!("weather: {}", w.summary()));
-                        } else if let Some(place) = &self.weather_loc {
-                            self.say(format!("syncing weather for {place}…"));
-                        }
+                    }
+                    self.weather_sync = true;
+                    self.set_scene(true, None);
+                    self.weather_at = None;
+                    self.refresh_weather(true);
+                    if let Some(w) = &self.weather {
+                        self.say(format!("weather: {}", w.summary()));
+                    } else if let Some(place) = &self.weather_loc {
+                        self.say(format!("syncing weather for {place}…"));
+                    } else {
+                        self.say("syncing local weather…");
                     }
                 } else if arg == "next" {
                     self.tick_look();
@@ -12727,6 +13405,8 @@ mod tests {
             rekindle_at: None,
             side_hidden: false,
             room_menu: None,
+            branch_menu: None,
+            branches_dropdown: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -15056,8 +15736,8 @@ index 111..222 100644
         assert!(app.animating());
     }
 
-    #[test]
-    fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
+    #[tokio::test]
+    async fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
         app.scenery = true;
@@ -15105,6 +15785,19 @@ index 111..222 100644
         assert!(app.weather_sync);
         assert!(app.scene_pin.is_none());
         assert!(app.look.weather.is_some());
+
+        let (v1, s1) = crate::scene::for_room(1);
+        let (v2, s2) = crate::scene::for_room(7);
+        assert_ne!((v1, s1), (v2, s2));
+
+        let default_app = App::new(Pal::night(), tmp.path().to_path_buf(), tx_unused(), None);
+        if std::env::var_os("KILN_SCENE").is_none() {
+            assert!(default_app.weather_sync);
+        }
+    }
+
+    fn tx_unused() -> tokio::sync::mpsc::UnboundedSender<Msg> {
+        tokio::sync::mpsc::unbounded_channel().0
     }
 
     #[test]
@@ -15532,6 +16225,35 @@ fn write_json<T: serde::Serialize>(name: &str, v: &T) {
             let _ = std::fs::rename(tmp, dir.join(name));
         }
     }
+}
+
+fn prev_char_idx(s: &str, at: usize) -> usize {
+    let at = floor_char(s, at);
+    s[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+}
+
+fn next_char_idx(s: &str, at: usize) -> usize {
+    let at = floor_char(s, at);
+    s[at..].chars().next().map_or(s.len(), |c| at + c.len_utf8())
+}
+
+fn set_archive_extension(input: &mut String, cursor: &mut usize, format_idx: usize) {
+    let trimmed = input.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = if lower.ends_with(".tar.gz") {
+        &trimmed[..trimmed.len() - 7]
+    } else if lower.ends_with(".tgz") {
+        &trimmed[..trimmed.len() - 4]
+    } else if lower.ends_with(".zip") {
+        &trimmed[..trimmed.len() - 4]
+    } else if lower.ends_with(".tar") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let ext = if format_idx == 1 { ".tar.gz" } else { ".zip" };
+    *input = format!("{stem}{ext}");
+    *cursor = (*cursor).min(input.len());
 }
 
 /// Byte index at or before `at` that starts a character.

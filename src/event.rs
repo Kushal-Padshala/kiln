@@ -149,12 +149,18 @@ pub enum Msg {
     GitGraph {
         repo: std::path::PathBuf,
         all_branches: bool,
-        res: Result<(Vec<crate::git::GraphCommit>, Vec<crate::git::GraphRow>), String>,
+        hidden: std::collections::BTreeSet<String>,
+        res: Result<(Vec<crate::git::GraphCommit>, Vec<crate::git::GraphRow>, Vec<crate::git::GraphRef>), String>,
     },
     GitGraphDetail {
         repo: std::path::PathBuf,
         hash: String,
         res: Result<crate::git::CommitDetail, String>,
+    },
+    GitBranchDone {
+        repo: std::path::PathBuf,
+        renamed: Option<(String, String)>,
+        res: Result<String, String>,
     },
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.

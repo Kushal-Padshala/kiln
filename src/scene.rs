@@ -230,6 +230,22 @@ fn weather_palette(w: Weather) -> ([Rgb; 6], f32, (f32, f32), bool) {
     (sky, cover, sun_pos, stars)
 }
 
+fn match_luminance(src: Rgb, target: Rgb) -> Rgb {
+    let lum = |c: Rgb| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.01);
+    let scale = (lum(target) / lum(src)).clamp(0.25, 2.2);
+    src.map(|v| (v * scale).clamp(0.0, 1.0))
+}
+
+fn blend_mood_under_weather(mut sky: [Rgb; 6], pr: &Preset, wx: Weather) -> [Rgb; 6] {
+    let tint = pr.sky.map(pix::rgb);
+    let k = if wx.storm || wx.fog > 0.7 { 0.08 } else { 0.16 };
+    for i in 0..6 {
+        let matched = match_luminance(tint[i], sky[i]);
+        sky[i] = lerp(sky[i], matched, k);
+    }
+    sky
+}
+
 /// The sky a room gets: picked from its id so each new chat differs from the
 /// last, with a seed so two rooms on the same sky still differ.
 pub fn for_room(id: u64) -> (u8, i32) {
@@ -303,8 +319,12 @@ impl Scene {
         let night = is_night(pal.ground);
         let pr = &PRESETS[look.variant as usize % PRESETS.len()];
         let (mut sky, cover, sun_norm, mood) = if let Some(wx) = look.weather {
-            let (sky, cover, sun_norm, _) = weather_palette(wx);
-            (sky, cover, sun_norm, Mood::Dusk)
+            let (sky, mut cover, sun_norm, _) = weather_palette(wx);
+            let sky = blend_mood_under_weather(sky, pr, wx);
+            if pr.mood == Mood::Storm {
+                cover = (cover + 0.06).min(0.95);
+            }
+            (sky, cover, sun_norm, pr.mood)
         } else {
             (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, 0.98), pr.mood)
         };
@@ -414,20 +434,34 @@ impl Scene {
                     col = lerp(col, [0.95, 0.96, 1.0], ease(edge) * 0.90 * vis);
                 }
             }
-        } else {
+        }
         match self.mood {
             Mood::Aurora => {
-                let v = y / self.h;
-                let band = (-((v - 0.31) / 0.22).powi(2)).exp();
-                let u = x / self.w.max(1.0);
-                let wave = (u * 7.5 + self.drift * 0.45 + v * 3.2).sin() * 0.5 + 0.5;
-                let wave2 = (u * 12.0 - self.drift * 0.30 + 1.4).sin() * 0.5 + 0.5;
-                let curtain = (pix::noise(x / (self.w * 0.16).max(1.0) + self.drift * 0.14, v * 2.1, self.seed + 71) * 1.2 - 0.32).clamp(0.0, 1.0);
-                let veil = band * curtain * (0.30 + 0.45 * wave + 0.25 * wave2);
-                let ribbon = lerp(low, rim, wave * 0.65 + wave2 * 0.35);
-                col = lerp(col, ribbon, (veil * 0.82).clamp(0.0, 0.82));
+                let aurora_vis = match self.weather {
+                    Some(wx) if wx.day_frac < -0.05 && !wx.storm && wx.fog < 0.75 => {
+                        ((-wx.day_frac - 0.05) / 0.45).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover * 0.6)
+                    }
+                    Some(_) => 0.0,
+                    None => 1.0,
+                };
+                if aurora_vis > 0.0 {
+                    let v = y / self.h;
+                    let band = (-((v - 0.31) / 0.22).powi(2)).exp();
+                    let u = x / self.w.max(1.0);
+                    let wave = (u * 7.5 + self.drift * 0.45 + v * 3.2).sin() * 0.5 + 0.5;
+                    let wave2 = (u * 12.0 - self.drift * 0.30 + 1.4).sin() * 0.5 + 0.5;
+                    let curtain = (pix::noise(x / (self.w * 0.16).max(1.0) + self.drift * 0.14, v * 2.1, self.seed + 71) * 1.2 - 0.32).clamp(0.0, 1.0);
+                    let veil = band * curtain * (0.30 + 0.45 * wave + 0.25 * wave2);
+                    let aurora_pal = if self.weather.is_some() {
+                        (pix::rgb(0x3CE6B0), pix::rgb(0x8A78FF))
+                    } else {
+                        (low, rim)
+                    };
+                    let ribbon = lerp(aurora_pal.0, aurora_pal.1, wave * 0.65 + wave2 * 0.35);
+                    col = lerp(col, ribbon, (veil * 0.82 * aurora_vis).clamp(0.0, 0.82));
+                }
             }
-            Mood::Night => {
+            Mood::Night if self.weather.is_none() => {
                 // Crescent moon high in clear evening sky with soft halo.
                 let (mx, my) = (self.w * 0.78, self.horizon * 0.36);
                 let mr = (self.h * 0.085).max(3.2);
@@ -442,17 +476,18 @@ impl Scene {
             }
             Mood::Dawn => {
                 let mist = (-((y - self.horizon) / (self.h * 0.14).max(1.0)).powi(2)).exp();
-                col = lerp(col, lit, mist * 0.32);
+                col = lerp(col, lit, mist * if self.weather.is_some() { 0.24 } else { 0.32 });
             }
             Mood::Ember => {
                 let hearth = (-((y - self.horizon * 1.05) / (self.h * 0.18).max(1.0)).powi(2)).exp();
-                col = lerp(col, rim, hearth * (0.28 + 0.16 * self.warm));
+                let warm_glow = if self.weather.is_some() { lerp(rim, pix::rgb(0xFF8848), 0.35) } else { rim };
+                let k = if self.weather.is_some() { 0.20 + 0.12 * self.warm } else { 0.28 + 0.16 * self.warm };
+                col = lerp(col, warm_glow, hearth * k);
             }
             _ => {}
         }
-        }
         for l in &self.layers {
-            if self.weather.is_none() && self.mood == Mood::Sea && y > self.horizon * 0.98 {
+            if self.mood == Mood::Sea && y > self.horizon * 0.98 {
                 continue;
             }
             let d = self.density(l, x, y);
@@ -486,10 +521,11 @@ impl Scene {
                 col = lerp(col, lit, (mist * wisp * wx.fog * 0.56).clamp(0.0, 0.65));
             }
         }
-        if self.weather.is_none() {
-        // Landscape foregrounds and coastal ocean below horizon.
         match self.mood {
             Mood::Peaks => {
+                let snow_cap = self.weather.map_or(0.0, |wx| {
+                    (wx.snow_intensity * 0.65 + ((1.5 - wx.temp_c) / 10.0).clamp(0.0, 0.35)).clamp(0.0, 0.7)
+                });
                 let u0 = x / self.w.max(1.0) + self.pan * 0.002;
                 let ridge0 = self.horizon * 0.78
                     + (pix::noise(u0 * 4.5, 1.7, self.seed + 11) - 0.5) * self.h * 0.24
@@ -497,7 +533,7 @@ impl Scene {
                 if y >= ridge0 {
                     let rim_k = (1.0 - (y - ridge0) / 3.2).clamp(0.0, 1.0);
                     let m_far = lerp(shadow, self.sky[1], 0.45);
-                    col = lerp(m_far, lit, rim_k * 0.55);
+                    col = lerp(m_far, lerp(lit, [0.95, 0.97, 1.0], snow_cap), rim_k * (0.55 + snow_cap * 0.3));
                 }
                 let u1 = x / self.w.max(1.0) + self.pan * 0.006;
                 let ridge1 = self.horizon * 0.98
@@ -506,7 +542,7 @@ impl Scene {
                 if y >= ridge1 {
                     let rim_k = (1.0 - (y - ridge1) / 2.6).clamp(0.0, 1.0);
                     let m_near = lerp(self.ground, shadow, 0.55);
-                    col = lerp(m_near, rim, rim_k * 0.45);
+                    col = lerp(m_near, lerp(rim, [0.95, 0.97, 1.0], snow_cap), rim_k * (0.45 + snow_cap * 0.3));
                 }
             }
             Mood::Dunes => {
@@ -532,20 +568,55 @@ impl Scene {
                     let d = ((y - self.horizon) / (self.h - self.horizon).max(1.0)).clamp(0.0, 1.0);
                     let deep = lerp(self.sky[1], self.ground, 0.45);
                     let mut water = lerp(lerp(self.sky[1], low, 0.45), deep, ease(d));
-                    let swell = (x * (0.14 - d * 0.05) + self.drift * 1.3 + y * 0.7).sin()
-                        + (x * 0.07 - self.drift * 0.8 + y * 0.35).cos() * 0.6;
+                    let swell_k = self.weather.map_or(1.0, |wx| (0.7 + wx.wind_kmh / 24.0).clamp(0.6, 2.2));
+                    let swell = (x * (0.14 - d * 0.05) + self.drift * 1.3 * swell_k + y * 0.7).sin()
+                        + (x * 0.07 - self.drift * 0.8 * swell_k + y * 0.35).cos() * 0.6;
                     let crest = ((swell - 0.75) / 0.85).clamp(0.0, 1.0);
                     let glint_path = (-((x - self.sun.0) / (self.w * (0.12 + d * 0.18)).max(1.0)).powi(2)).exp();
-                    water = lerp(water, lit, crest * 0.35 + glint_path * (0.28 + crest * 0.45));
+                    let glint_k = self.weather.map_or(1.0, |wx| (1.0 - wx.cloud_cover * 0.65) * (1.0 - wx.fog * 0.65));
+                    water = lerp(water, lit, crest * 0.35 + glint_path * (0.28 + crest * 0.45) * glint_k);
                     col = water;
+                }
+            }
+            Mood::Dawn if self.weather.is_some() => {
+                let u = x / self.w.max(1.0) + self.pan * 0.003;
+                let hill = self.horizon * 0.92 + (pix::noise(u * 3.2, 2.1, self.seed + 19) - 0.5) * self.h * 0.14;
+                if y >= hill {
+                    let depth = ((y - hill) / (self.h * 0.16).max(1.0)).clamp(0.0, 1.0);
+                    col = lerp(lerp(shadow, lit, 0.25), self.ground, ease(depth) * 0.75);
+                }
+            }
+            Mood::Ember if self.weather.is_some() => {
+                let u = x / self.w.max(1.0) + self.pan * 0.004;
+                let mesa = self.horizon * 0.95 + ((pix::noise(u * 4.0, 1.3, self.seed + 29) - 0.5) * 4.0).round() * self.h * 0.025;
+                if y >= mesa {
+                    let edge = (1.0 - (y - mesa) / 2.4).clamp(0.0, 1.0);
+                    col = lerp(lerp(self.ground, shadow, 0.5), lerp(rim, pix::rgb(0xFF9048), 0.3), edge * 0.42);
+                }
+            }
+            Mood::Night | Mood::Aurora | Mood::Storm if self.weather.is_some() => {
+                let u = x / self.w.max(1.0) + self.pan * 0.003;
+                let base_y = match self.mood {
+                    Mood::Aurora => self.horizon * 0.90,
+                    Mood::Night => self.horizon * 0.94,
+                    _ => self.horizon * 0.97,
+                };
+                let ridge = base_y + (pix::noise(u * 5.5, 4.1, self.seed + 61) - 0.5) * self.h * 0.12;
+                if y >= ridge {
+                    let edge = (1.0 - (y - ridge) / 2.2).clamp(0.0, 1.0);
+                    col = lerp(lerp(self.ground, shadow, 0.45), lit, edge * 0.35);
                 }
             }
             _ => {}
         }
-        }
-        // Sink into the ground toward the bottom, so text sits on dark.
         let v = y / self.h;
-        let sink_start = if self.weather.is_none() && matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea) { 0.56 } else { 0.48 };
+        let sink_start = if matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea)
+            || (self.weather.is_some() && !matches!(self.mood, Mood::Dusk))
+        {
+            0.56
+        } else {
+            0.48
+        };
         lerp(col, self.ground, ease(((v - sink_start) / (1.0 - sink_start)).clamp(0.0, 1.0)).powf(0.85) * 0.94)
     }
 
@@ -737,10 +808,11 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if weather.is_none() && pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
+            } else if pr.mood == Mood::Sea && weather.is_none_or(|w| w.cloud_cover < 0.75 && w.fog < 0.6 && w.rain_intensity <= 0.0 && w.snow_intensity <= 0.0) && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
                 let glint = pix::hash(x as i32 * 5 + (look.twinkle * 3.0) as i32, y as i32 * 13);
                 if glint > 0.988 {
-                    let sun_col = (frame.x as f32 + frame.width as f32 * pr.sun_x - x as f32).abs();
+                    let sun_norm_x = weather.map_or(pr.sun_x, |w| if w.day_frac >= -0.15 { w.sun_x } else { w.moon_x });
+                    let sun_col = (frame.x as f32 + frame.width as f32 * sun_norm_x - x as f32).abs();
                     if sun_col < frame.width as f32 * 0.16 {
                         let bg = lerp(top, low, 0.5);
                         let fg = lerp(bg, pix::rgb(0xD8FAFF), 0.72 * a);
@@ -853,6 +925,31 @@ mod tests {
         for y in prose.top()..prose.bottom() {
             for x in prose.left()..prose.right() {
                 assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn weather_keeps_each_chat_background_distinct() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 64, 24);
+        let clear_day = Weather { cloud_cover: 0.2, day_frac: 0.7, sun_x: 0.45, temp_c: 15.0, ..Weather::default() };
+        let snapshot = |room_id: u64| {
+            let (variant, seed) = for_room(room_id);
+            let mut buf = Buffer::empty(area);
+            buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+            paint(&mut buf, area, &pal, Look { variant, seed, weather: Some(clear_day), drift: 1.0, twinkle: 2.0, ..Look::default() }, 0.55, area, |_, _| 1.0);
+            (0..24).flat_map(|y| (0..64).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let c = buf.cell((x, y)).unwrap();
+                    (c.symbol().to_string(), c.fg, c.bg)
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames: Vec<_> = (0..PRESETS.len() as u64).map(snapshot).collect();
+        for i in 0..frames.len() {
+            for j in (i + 1)..frames.len() {
+                assert_ne!(frames[i], frames[j], "rooms {i} and {j} rendered identical weather scenes");
             }
         }
     }

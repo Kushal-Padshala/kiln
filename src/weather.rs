@@ -190,6 +190,30 @@ struct GeocodeHit {
 }
 
 #[derive(Deserialize)]
+struct IpWhoResp {
+    #[serde(default)]
+    success: bool,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    #[serde(default)]
+    city: String,
+    #[serde(default)]
+    region: String,
+}
+
+#[derive(Deserialize)]
+struct IpApiResp {
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    #[serde(default)]
+    city: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    country_name: String,
+}
+
+#[derive(Deserialize)]
 struct ForecastResp {
     #[serde(default)]
     utc_offset_seconds: i64,
@@ -305,9 +329,27 @@ async fn curl_text(url: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("invalid utf-8: {e}"))
 }
 
+async fn auto_locate() -> Result<(f64, f64, String, String), String> {
+    if let Ok(raw) = curl_text("https://ipwho.is/").await
+        && let Ok(resp) = serde_json::from_str::<IpWhoResp>(&raw)
+        && resp.success
+        && let (Some(lat), Some(lon)) = (resp.latitude, resp.longitude)
+    {
+        return Ok((lat, lon, resp.city, resp.region));
+    }
+    if let Ok(raw) = curl_text("https://ipapi.co/json/").await
+        && let Ok(resp) = serde_json::from_str::<IpApiResp>(&raw)
+        && let (Some(lat), Some(lon)) = (resp.latitude, resp.longitude)
+    {
+        let region = if resp.region.is_empty() { resp.country_name } else { resp.region };
+        return Ok((lat, lon, resp.city, region));
+    }
+    Err("could not detect location; try /scene weather <city>".into())
+}
+
 async fn locate(query: Option<&str>) -> Result<(f64, f64, String, String), String> {
     let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("name a place: /scene weather <city>".into());
+        return auto_locate().await;
     };
     if let Some((lat, lon)) = parse_coords(q) {
         return Ok((lat, lon, format!("{lat:.2}, {lon:.2}"), String::new()));

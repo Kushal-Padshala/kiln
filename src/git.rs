@@ -916,14 +916,24 @@ pub struct CommitDetail {
     pub diff: String,
 }
 
-fn ref_kinds(dir: &Path) -> std::collections::HashMap<String, RefKind> {
-    let mut map = std::collections::HashMap::new();
-    let Ok(raw) = run(dir, "git", &["for-each-ref", "--format=%(refname:short)%x09%(refname)"]) else {
-        return map;
+fn collect_refs(dir: &Path) -> Vec<(GraphRef, String)> {
+    let Ok(raw) = run(dir, "git", &["for-each-ref", "--format=%(refname:short)\t%(refname)\t%(symref)\t%(HEAD)"]) else {
+        return Vec::new();
     };
+    let mut out = Vec::new();
     for line in raw.lines() {
-        let Some((short, full)) = line.split_once('\t') else { continue };
-        let kind = if full.starts_with("refs/heads/") {
+        let mut cols = line.split('\t');
+        let Some(short) = cols.next() else { continue };
+        let Some(full) = cols.next() else { continue };
+        let sym = cols.next().unwrap_or("");
+        let head = cols.next().unwrap_or("");
+        if !sym.is_empty() {
+            continue;
+        }
+        let is_head = head.trim() == "*";
+        let kind = if is_head {
+            RefKind::Head
+        } else if full.starts_with("refs/heads/") {
             RefKind::Branch
         } else if full.starts_with("refs/remotes/") {
             RefKind::Remote
@@ -932,9 +942,21 @@ fn ref_kinds(dir: &Path) -> std::collections::HashMap<String, RefKind> {
         } else {
             continue;
         };
-        map.insert(short.to_string(), kind);
+        out.push((
+            GraphRef { kind, name: short.to_string(), is_head },
+            full.to_string(),
+        ));
     }
-    map
+    out.sort_by(|a, b| {
+        let rank = |k: RefKind| match k {
+            RefKind::Head => 0u8,
+            RefKind::Branch => 1,
+            RefKind::Remote => 2,
+            RefKind::Tag => 3,
+        };
+        rank(a.0.kind).cmp(&rank(b.0.kind)).then_with(|| a.0.name.cmp(&b.0.name))
+    });
+    out
 }
 
 fn parse_refs(raw: &str, kinds: &std::collections::HashMap<String, RefKind>) -> Vec<GraphRef> {
@@ -990,9 +1012,27 @@ fn count_uncommitted(dir: &Path) -> usize {
     count
 }
 
+#[cfg(test)]
 pub fn graph_log(dir: &Path, all_branches: bool, limit: usize) -> Result<(PathBuf, Vec<GraphCommit>), String> {
+    let hidden = std::collections::BTreeSet::new();
+    let (root, commits, _) = graph_log_filtered(dir, all_branches, &hidden, limit)?;
+    Ok((root, commits))
+}
+
+fn ref_kinds(dir: &Path) -> std::collections::HashMap<String, RefKind> {
+    collect_refs(dir).into_iter().map(|(r, _)| (r.name, r.kind)).collect()
+}
+
+pub fn graph_log_filtered(
+    dir: &Path,
+    all_branches: bool,
+    hidden: &std::collections::BTreeSet<String>,
+    limit: usize,
+) -> Result<(PathBuf, Vec<GraphCommit>, Vec<GraphRef>), String> {
     let root = repo_root(dir)?;
-    let kinds = ref_kinds(&root);
+    let all_refs = collect_refs(&root);
+    let kinds: std::collections::HashMap<String, RefKind> = all_refs.iter().map(|(r, _)| (r.name.clone(), r.kind)).collect();
+    let available_refs: Vec<GraphRef> = all_refs.iter().map(|(r, _)| r.clone()).collect();
     let uncommitted = count_uncommitted(&root);
     let head_hash = run(&root, "git", &["rev-parse", "--verify", "-q", "HEAD"]).ok().filter(|s| !s.is_empty());
     let mut commits = Vec::new();
@@ -1000,7 +1040,7 @@ pub fn graph_log(dir: &Path, all_branches: bool, limit: usize) -> Result<(PathBu
         commits.push(GraphCommit {
             hash: String::new(),
             short: "working".to_string(),
-            parents: head_hash.into_iter().collect(),
+            parents: head_hash.clone().into_iter().collect(),
             refs: Vec::new(),
             author: "Working Tree".to_string(),
             email: String::new(),
@@ -1010,11 +1050,31 @@ pub fn graph_log(dir: &Path, all_branches: bool, limit: usize) -> Result<(PathBu
         });
     }
     let lim = limit.max(1).to_string();
+    let mut included: Vec<String> = Vec::new();
+    if all_branches && !hidden.is_empty() {
+        for (r, full) in &all_refs {
+            if !hidden.contains(&r.name) {
+                included.push(full.clone());
+            }
+        }
+        if head_hash.is_some()
+            && run(&root, "git", &["symbolic-ref", "-q", "HEAD"]).is_err()
+            && !hidden.contains("HEAD")
+        {
+            included.push("HEAD".to_string());
+        }
+        if included.is_empty() {
+            return Ok((root, commits, available_refs));
+        }
+    }
     let mut args = vec!["log"];
-    if all_branches {
+    if all_branches && hidden.is_empty() {
         args.push("--all");
     }
     args.extend(["--topo-order", "--date-order", "-n", &lim, "--format=%x1e%H%x1f%P%x1f%D%x1f%an%x1f%ae%x1f%at%x1f%s"]);
+    for rev in &included {
+        args.push(rev.as_str());
+    }
     let raw = match run(&root, "git", &args) {
         Ok(s) => s,
         Err(e) if e.contains("does not have any commits yet") || e.contains("your current branch") => String::new(),
@@ -1045,7 +1105,141 @@ pub fn graph_log(dir: &Path, all_branches: bool, limit: usize) -> Result<(PathBu
             uncommitted: 0,
         });
     }
-    Ok((root, commits))
+    Ok((root, commits, available_refs))
+}
+
+pub fn list_remotes_for_branch(dir: &Path, branch: &str) -> (Vec<String>, usize) {
+    let Ok(root) = repo_root(dir) else {
+        return (Vec::new(), 0);
+    };
+    let remotes: Vec<String> = run(&root, "git", &["remote"])
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    if remotes.is_empty() {
+        return (remotes, 0);
+    }
+    let cfg_key = format!("branch.{branch}.remote");
+    let upstream = run(&root, "git", &["config", "--get", &cfg_key]).ok();
+    let idx = upstream
+        .as_deref()
+        .and_then(|u| remotes.iter().position(|r| r == u))
+        .or_else(|| remotes.iter().position(|r| r == "origin"))
+        .unwrap_or(0);
+    (remotes, idx)
+}
+
+pub fn rename_branch(dir: &Path, old: &str, new: &str) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let old = old.trim();
+    let new = new.trim();
+    if old.is_empty() || new.is_empty() {
+        return Err("branch name cannot be empty".into());
+    }
+    if old == new {
+        return Err("branch name unchanged".into());
+    }
+    if old.contains('\0') || new.contains('\0') {
+        return Err("invalid branch name".into());
+    }
+    if run(&root, "git", &["check-ref-format", "--branch", new]).is_err() {
+        return Err(format!("invalid branch name: {new}"));
+    }
+    run(&root, "git", &["branch", "-m", "--", old, new])?;
+    Ok(format!("renamed {old} → {new}"))
+}
+
+pub fn push_branch(dir: &Path, remote: &str, branch: &str, force_with_lease: bool) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let remote = remote.trim();
+    let branch = branch.trim();
+    if remote.is_empty() || branch.is_empty() || remote.starts_with('-') || branch.contains('\0') || remote.contains('\0') {
+        return Err("invalid remote or branch name".into());
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let mut args = vec!["push", "-u"];
+    if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    args.extend(["--", remote, refspec.as_str()]);
+    run(&root, "git", &args)?;
+    Ok(format!("pushed {branch} → {remote}"))
+}
+
+pub fn default_archive_path(repo: &Path, git_ref: &str, ext: &str) -> PathBuf {
+    let repo_name = repo
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo");
+    let safe_ref: String = git_ref
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | ' ' | '\t' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let safe_ref = safe_ref.trim_matches('-');
+    let safe_ref = if safe_ref.is_empty() { "archive" } else { safe_ref };
+    let base = repo.parent().unwrap_or(repo);
+    let ext = ext.trim_start_matches('.');
+    let candidate = base.join(format!("{repo_name}-{safe_ref}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..1000 {
+        let numbered = base.join(format!("{repo_name}-{safe_ref}-{n}.{ext}"));
+        if !numbered.exists() {
+            return numbered;
+        }
+    }
+    candidate
+}
+
+pub fn create_archive(dir: &Path, gref: &GraphRef, out_path: &Path) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    if gref.name.is_empty() || gref.name.contains('\0') || gref.name.starts_with('-') {
+        return Err("invalid git ref".into());
+    }
+    let full_ref = match gref.kind {
+        RefKind::Head if gref.name == "HEAD" => "HEAD".to_string(),
+        RefKind::Head | RefKind::Branch => format!("refs/heads/{}", gref.name),
+        RefKind::Remote => format!("refs/remotes/{}", gref.name),
+        RefKind::Tag => format!("refs/tags/{}", gref.name),
+    };
+    let resolved = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        root.join(out_path)
+    };
+    if let Some(parent) = resolved.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create archive folder: {e}"))?;
+    }
+    let name_lower = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let format = if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+        "tar.gz"
+    } else if name_lower.ends_with(".tar") {
+        "tar"
+    } else {
+        "zip"
+    };
+    let repo_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    let safe_ref: String = gref
+        .name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | ' ') { '-' } else { c })
+        .collect();
+    let prefix = format!("{repo_name}-{}/", safe_ref.trim_matches('-'));
+    let out_str = resolved.to_str().ok_or_else(|| "archive path is not valid utf-8".to_string())?;
+    let format_arg = format!("--format={format}");
+    let prefix_arg = format!("--prefix={prefix}");
+    let output_arg = format!("--output={out_str}");
+    run(&root, "git", &["archive", &format_arg, &prefix_arg, &output_arg, &full_ref])?;
+    Ok(format!("created {}", resolved.display()))
 }
 
 fn pick_branch_slot(active: &[Option<(String, usize)>], col: usize) -> usize {
@@ -2012,5 +2206,62 @@ mod tests {
         let c_conn = cross_rows[3].connector.as_deref().unwrap();
         let chars: String = c_conn.iter().map(|s| s.ch).collect();
         assert!(!chars.contains('┼'), "expected crossing-free slot selection, got {chars:?}");
+    }
+
+    #[test]
+    fn branch_operations_filter_rename_push_and_archive() {
+        let bare = tempfile::tempdir().unwrap();
+        let bare_status = Command::new("git")
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .current_dir(bare.path())
+            .status()
+            .unwrap();
+        assert!(bare_status.success());
+
+        let dir = init_repo();
+        let p = dir.path();
+        let g = |a: &[&str]| run(p, "git", a).unwrap();
+        g(&["config", "user.email", "dev@kiln.local"]);
+        g(&["config", "user.name", "Kiln Dev"]);
+        g(&["remote", "add", "origin", bare.path().to_str().unwrap()]);
+        std::fs::write(p.join("a.rs"), "fn main() {}\n").unwrap();
+        g(&["add", "a.rs"]);
+        g(&["commit", "-q", "-m", "root"]);
+
+        let main_branch = branch(p).unwrap();
+        g(&["checkout", "-q", "-b", "feat/demo"]);
+        std::fs::write(p.join("b.rs"), "pub fn demo() {}\n").unwrap();
+        g(&["add", "b.rs"]);
+        g(&["commit", "-q", "-m", "demo commit"]);
+
+        let mut hidden = std::collections::BTreeSet::new();
+        hidden.insert("feat/demo".to_string());
+        let (_, commits, refs) = graph_log_filtered(p, true, &hidden, 50).unwrap();
+        assert!(refs.iter().any(|r| r.name == "feat/demo"));
+        assert!(refs.iter().any(|r| r.name == main_branch));
+        assert!(!commits.iter().any(|c| c.subject == "demo commit"));
+        assert!(commits.iter().any(|c| c.subject == "root"));
+
+        assert!(rename_branch(p, "feat/demo", "bad branch name").is_err());
+        let renamed = rename_branch(p, "feat/demo", "feat/renamed").unwrap();
+        assert!(renamed.contains("feat/renamed"));
+        assert_eq!(branch(p).as_deref(), Some("feat/renamed"));
+
+        let (remotes, idx) = list_remotes_for_branch(p, "feat/renamed");
+        assert_eq!(remotes, vec!["origin".to_string()]);
+        assert_eq!(idx, 0);
+        let pushed = push_branch(p, "origin", "feat/renamed", false).unwrap();
+        assert!(pushed.contains("feat/renamed"));
+        let remote_heads = run(bare.path(), "git", &["branch", "--list"]).unwrap();
+        assert!(remote_heads.contains("feat/renamed"));
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let zip_path = out_dir.path().join("demo.zip");
+        let gref = GraphRef { kind: RefKind::Head, name: "feat/renamed".to_string(), is_head: true };
+        create_archive(p, &gref, &zip_path).unwrap();
+        assert!(std::fs::metadata(&zip_path).unwrap().len() > 0);
+        let tgz_path = out_dir.path().join("demo.tar.gz");
+        create_archive(p, &gref, &tgz_path).unwrap();
+        assert!(std::fs::metadata(&tgz_path).unwrap().len() > 0);
     }
 }

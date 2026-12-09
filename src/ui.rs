@@ -235,12 +235,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if !app.sel_moved && let Some(button) = app.hovered_control() {
         let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
-        let on_link = !app.launcher && app.panes.first().filter(|(pane, _)| pane.x == work.x)
-            .and_then(|(pane, _)| room_links_area(*pane))
-            .is_some_and(|links| links.contains(Position::new(button.x, button.y)));
         // Sky half-blocks under a highlight would turn into bright bars: flatten them first.
         flatten_sky(f.buffer_mut(), button);
-        if app.menu.is_some() || on_link {
+        if app.menu.is_some() {
             f.buffer_mut().set_style(button, Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
         } else {
             f.buffer_mut().set_style(button, Style::new().fg(pal.ink).bg(mix(pal.wall,pal.beacon,progress*0.24)).add_modifier(Modifier::BOLD));
@@ -251,6 +248,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.room_menu.is_some() {
         draw_room_menu(f.buffer_mut(), area, app, &pal);
+    }
+    if app.branches_dropdown.is_some() {
+        draw_branches_dropdown(f.buffer_mut(), area, app, &pal);
+    }
+    if app.branch_menu.is_some() {
+        if let Some(c) = draw_branch_menu(f.buffer_mut(), area, app, &pal) {
+            f.set_cursor_position(c);
+        }
     }
     if app.rekindling() {
         draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
@@ -317,9 +322,50 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(tab)));
         x += w + 1;
     }
-    let hint = "Ctrl+Tab  ";
-    if r.right().saturating_sub(x) > hint.width() as u16 {
-        buf.set_string(r.right() - hint.width() as u16, r.y, hint, rail);
+    if !app.threads.is_empty() {
+        let i = app.focus.min(app.threads.len() - 1);
+        let cwd = app.threads[i].meta.cwd.clone();
+        let lane_none = app.threads[i].meta.lane.is_none();
+        let drive_none = app.threads[app.root_of(i)].meta.drive.is_none();
+        let project = app.project_for(&cwd);
+        let open = app.todo_open(&project);
+        let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|td| td.id == *id && td.project == project));
+        let run = |cmd: &str| Hit::Run(cmd.into());
+        let todo_lbl = if open > 0 { format!("Todo ({open})") } else { "Todo".to_string() };
+        let panel_lbl = if app.split.is_some() || app.launcher { "Close panel" } else { "Details" };
+        let mut actions: Vec<(String, Hit)> = Vec::new();
+        if lane_none {
+            actions.extend([("Side chat".into(), run("side")), ("Fork".into(), run("fork"))]);
+            if drive_none {
+                actions.extend([("Loop".into(), Hit::Type("/loop ".into())), ("Goal".into(), Hit::Type("/goal ".into()))]);
+            }
+        }
+        actions.push((todo_lbl, run("todo")));
+        actions.push((panel_lbl.into(), Hit::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL))));
+        let gap = if r.width >= 96 { 2 } else { 1 };
+        let mut rx = r.right().saturating_sub(1);
+        for (label, hit) in actions.into_iter().rev() {
+            let w = label.width() as u16;
+            if rx < x + w + 1 {
+                break;
+            }
+            rx -= w;
+            let on = match &hit {
+                Hit::Run(cmd) if cmd == "todo" => matches!(app.view, View::Todo { .. }),
+                Hit::Key(k) if k.code == KeyCode::Char('\\') => app.split.is_some() || app.launcher,
+                _ => false,
+            };
+            let st = if ringing && matches!(&hit, Hit::Run(cmd) if cmd == "todo") {
+                rail.fg(pal.signal).add_modifier(Modifier::BOLD)
+            } else if on {
+                rail.fg(pal.beacon).add_modifier(Modifier::BOLD)
+            } else {
+                rail.fg(mix(pal.dim, pal.ink, 0.7))
+            };
+            buf.set_string(rx, r.y, label, st);
+            app.hits.push((Rect::new(rx, r.y, w, 1), hit));
+            rx = rx.saturating_sub(gap);
+        }
     }
 }
 
@@ -1867,8 +1913,7 @@ pub(crate) fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, p
 fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, mode: Tabs, pal: &Pal) {
     app.ensure_loaded(i);
     let step = app.step();
-    let links = if app.launcher || matches!(mode, Tabs::Panel) { None } else { room_links_area(r) };
-    let width = links.map_or(r.width, |area| area.x - r.x - 1);
+    let width = r.width;
     let header = Rect::new(r.x, r.y, width, 1);
     let tabs = r.height > 6 && lane_tabs(buf, Rect::new(r.x, r.y + 1, width, 1), app, i, mode, pal);
     let skip = 1 + tabs as u16;
@@ -1888,7 +1933,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     buf.set_string(header.x + 1, header.y, mark, mst);
     let mut x = header.x + 3;
     let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
-    let title = fit(&t.meta.title, (header.width as usize / 3).max(if links.is_some() { 8 } else { 12 }));
+    let title = fit(&t.meta.title, (header.width as usize * 2 / 5).clamp(12, 40));
     buf.set_string(x, header.y, &title, title_st);
     x += title.width() as u16 + 2;
     let mut meta = vec![t.meta.kind.name().to_string()];
@@ -1933,89 +1978,74 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         (_, n) if n > 0 && t.meta.prior < 0.005 => Some(format!("{} tok", crate::usage::tokens(n))),
         _ => None,
     };
-    let spent = match (links, spent) {
-        (Some(area), Some(s)) => {
-            let s = fit(&s, area.width as usize);
-            buf.set_string(area.x, header.y, &s, hs);
-            app.hits.push((Rect::new(area.x, header.y, s.width() as u16, 1), Hit::Run("cost".into())));
-            None
-        }
-        (_, spent) => spent,
-    };
     let spend_first = spent.is_some() || t.meta.prior >= 0.005;
     if spend_first {
         let mut g = Vec::new();
         if let Some(s) = spent {
-            g.push(Span::styled(format!(" {s}"), hs.fg(pal.ink)));
+            g.push(Span::styled(s, hs.fg(pal.ink)));
         }
         // Agents that report no cost show only what came before the switch.
         if t.meta.prior >= 0.005 {
             g.push(Span::styled(format!(" +${:.2} before", t.meta.prior), hs.fg(pal.dim)));
         }
-        g.push(Span::styled(" ", hs));
         groups.insert(0, g);
     }
-    // Leading chips that act when clicked: stop while working, the project's todos.
     let cwd = t.meta.cwd.clone();
-    let project = app.project_for(&cwd);
-    let open = app.todo_open(&project);
-    let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
     let app_auto = app.auto_of(i);
-    let docked = app.dock_open();
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
-    // The side panel, always one click away (⌘\ or ctrl-\ too).
-    if t.meta.parent.is_none() && !matches!(mode, Tabs::Panel) {
-        if docked {
-            lead.push((" ◧ panel × ".into(), hs.fg(pal.ink), Hit::DockClose));
-        } else {
-            lead.push((" ◧ panel ".into(), hs.fg(pal.dim), Hit::DockNew));
-        }
-    }
     if t.busy && t.meta.lane.is_none() {
         lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
     }
-    // The room's permission mode, always visible; a click flips it.
     if app_auto {
-        lead.push((" ⚡ full access ".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
+        lead.push(("⚡ full access".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
     } else if t.meta.lane.is_none() {
-        lead.push((" asks first ".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
+        lead.push(("asks first".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
     }
-    // Orchestrator rooms say so (a click turns it off); other rooms keep the header quiet.
     if t.meta.orchestrate && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" ◈ orchestrator ".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
+        lead.push(("◈ orchestrator".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
     }
     if t.meta.python && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" λ python ".into(), hs.fg(pal.ok), Hit::Run("python".into())));
+        lead.push(("λ python".into(), hs.fg(pal.ok), Hit::Run("python".into())));
     }
     if t.meta.octopus.on && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" octopus ".into(), hs.fg(pal.ok), Hit::Run("octopus".into())));
+        lead.push(("octopus".into(), hs.fg(pal.ok), Hit::Run("octopus".into())));
     }
-    if open > 0 || ringing {
-        let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
-        lead.push((format!(" ☐ {open} "), st, Hit::Run("todo".into())));
-    }
-    let lead_w: usize = lead.iter().map(|l| l.0.width() + 1).sum();
-    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4 + lead_w;
+    let lead_w: usize = lead.iter().map(|l| l.0.width()).sum::<usize>() + lead.len().saturating_sub(1) * 2;
+    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 6 + lead_w;
     let mut right: Vec<Span> = Vec::new();
     let mut rw = 0usize;
     let mut spend_w = None;
     for (gi, g) in groups.into_iter().enumerate() {
         let w: usize = g.iter().map(|s| s.content.width()).sum();
-        if keep + rw + w < header.width as usize {
+        let sep = usize::from(rw > 0);
+        if keep + rw + sep + w < header.width as usize {
             if gi == 0 && spend_first {
                 spend_w = Some(w);
+            }
+            if sep > 0 {
+                right.push(Span::styled(" ", hs));
+                rw += 1;
             }
             rw += w;
             right.extend(g);
         }
     }
-    let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
-    // Leave room for the lead chips (stop, todos, full access): they act, the meta only describes.
-    let room = room.saturating_sub(lead_w).max(room.min(12));
+    let sep_w = if !lead.is_empty() && rw > 0 { 3usize } else { 0 };
+    let reserved = rw + sep_w + lead_w + 3;
+    let room = (header.right().saturating_sub(x) as usize).saturating_sub(reserved).max(
+        (header.right().saturating_sub(x) as usize).saturating_sub(rw + 2).min(10),
+    );
     let meta = fit(&meta.join(" · "), room);
-    buf.set_string(x, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
-    // Model opens the picker; the spend chip opens the spend view.
+    let mut mx = x;
+    let kind_name = t.meta.kind.name();
+    if let Some(rest) = meta.strip_prefix(kind_name) {
+        buf.set_string(mx, header.y, kind_name, hs.fg(mix(hue, pal.ink, 0.35)));
+        mx += kind_name.width() as u16;
+        buf.set_string(mx, header.y, rest, hs.fg(pal.dim));
+    } else {
+        buf.set_string(mx, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
+    }
     let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
     app.hits.push((Rect::new(x, header.y, meta.width() as u16, 1), Hit::Key(ctrl_p)));
     if let Some(w) = spend_w {
@@ -2024,16 +2054,22 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     if rw > 0 {
         buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
     }
-    // Lead chips sit just left of the right-hand group.
     let mut lx = header.right().saturating_sub(rw as u16 + 1);
+    if !lead.is_empty() && rw > 0 && lx >= x + meta.width() as u16 + 5 {
+        lx -= 3;
+        buf.set_string(lx, header.y, " · ", hs.fg(pal.haze));
+    }
+    let mut first_lead = true;
     for (label, st, hit) in lead.into_iter().rev() {
         let w = label.width() as u16;
-        if lx < x + meta.width() as u16 + w + 1 {
+        let gap = if first_lead { 0 } else { 2 };
+        if lx < x + meta.width() as u16 + w + gap + 2 {
             break;
         }
-        lx -= w + 1;
+        lx -= w + gap;
         buf.set_string(lx, header.y, &label, st);
         app.hits.push((Rect::new(lx, header.y, w, 1), hit));
+        first_lead = false;
     }
 
     // Body.
@@ -2262,9 +2298,6 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             let x = body.right().saturating_sub(s.width() as u16 + 2);
             buf.set_string(x, body.y, s, Style::new().fg(pal.ink).bg(pal.haze));
         }
-    }
-    if let Some(area) = links {
-        draw_room_links(buf, area, app, i, pal);
     }
 }
 
@@ -3428,6 +3461,359 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x + 2, yy, fit(text, w as usize - 7), st.fg(if danger { pal.signal } else { pal.ink }).fg(if danger && confirm && on { pal.ground } else if danger { pal.signal } else { pal.ink }));
         buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
         hits.push((row, Hit::RoomAct(k)));
+    }
+    app.hits.extend(hits);
+}
+
+fn draw_popup_input(buf: &mut Buffer, r: Rect, text: &str, cursor: usize, focused: bool, pal: &Pal) -> Option<Position> {
+    if r.width < 4 || r.height == 0 {
+        return None;
+    }
+    let st = if focused {
+        Style::new().bg(pal.ground).fg(pal.ink)
+    } else {
+        Style::new().bg(mix(pal.ground, pal.wall, 0.5)).fg(pal.dim)
+    };
+    buf.set_style(r, st);
+    let inner_w = r.width.saturating_sub(2) as usize;
+    let cur_byte = cursor.min(text.len());
+    let cur_col = text[..cur_byte].width();
+    let scroll_col = (cur_col + 1).saturating_sub(inner_w);
+    let visible = crate::app::slice_cols(text, scroll_col, scroll_col + inner_w);
+    buf.set_string(r.x + 1, r.y, &visible, st);
+    if focused {
+        let dx = cur_col.saturating_sub(scroll_col).min(inner_w) as u16;
+        Some(Position::new(r.x + 1 + dx, r.y))
+    } else {
+        None
+    }
+}
+
+fn draw_branch_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) -> Option<Position> {
+    use crate::app::{branch_menu_actions, BranchAction, BranchMenuMode, View};
+    let Some(m) = app.branch_menu.as_ref() else { return None };
+    let hidden = match &app.view {
+        View::GitGraph(st) => Some(&st.hidden_branches),
+        _ => None,
+    };
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    let dim_st = base.fg(pal.dim);
+    let sep_st = base.fg(pal.haze);
+    let mut hits: Vec<(Rect, Hit)> = Vec::new();
+    let mut cursor_pos = None;
+
+    match &m.mode {
+        BranchMenuMode::Menu => {
+            let acts = branch_menu_actions(&m.target);
+            let has_top_group = acts.iter().any(|a| matches!(a, BranchAction::Rename | BranchAction::Push));
+            let has_copy = acts.iter().any(|a| matches!(a, BranchAction::CopyName));
+            let div_count = usize::from(has_top_group) + usize::from(has_copy && acts.len() > 1);
+            let w = 36u16.min(area.width);
+            let h = (4 + acts.len() + div_count) as u16;
+            let h = h.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let icon = if m.target.kind == crate::git::RefKind::Tag { "⚑" } else { "⎇" };
+            let title = format!("{icon} {}", m.target.name);
+            if y + 1 < card.bottom() {
+                buf.set_string(x + 2, y + 1, fit(&title, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            }
+            let mut yy = y + 2;
+            if yy < card.bottom() && w >= 4 {
+                buf.set_string(x + 1, yy, "─".repeat(w.saturating_sub(2) as usize), sep_st);
+                yy += 1;
+            }
+            for (k, act) in acts.iter().enumerate() {
+                if yy >= card.bottom().saturating_sub(1) {
+                    break;
+                }
+                if (*act == BranchAction::Archive && has_top_group)
+                    || (*act == BranchAction::CopyName && acts.len() > 1)
+                {
+                    if w >= 4 {
+                        buf.set_string(x + 1, yy, "─".repeat(w.saturating_sub(2) as usize), sep_st);
+                    }
+                    yy += 1;
+                    if yy >= card.bottom().saturating_sub(1) {
+                        break;
+                    }
+                }
+                let (label, key) = match act {
+                    BranchAction::Rename => ("Rename Branch…", "R"),
+                    BranchAction::Push => ("Push Branch…", "P"),
+                    BranchAction::Archive => ("Create Archive", "A"),
+                    BranchAction::ToggleFilter => {
+                        if hidden.is_some_and(|h| h.contains(&m.target.name)) {
+                            ("Select in Branches Dropdown", "U")
+                        } else {
+                            ("Unselect in Branches Dropdown", "U")
+                        }
+                    }
+                    BranchAction::CopyName => ("Copy Branch Name to Clipboard", "C"),
+                };
+                let row = Rect::new(x, yy, w, 1);
+                let st = if k == m.sel { base.bg(pal.wall) } else { base };
+                buf.set_style(row, st);
+                buf.set_string(x + 2, yy, fit(label, w.saturating_sub(6) as usize), st);
+                buf.set_string(x + w.saturating_sub(3), yy, key, st.fg(pal.dim));
+                hits.push((row, Hit::GraphBranchAct(k)));
+                yy += 1;
+            }
+        }
+        BranchMenuMode::Rename { input, cursor } => {
+            let w = 46u16.min(area.width);
+            let h = 7u16.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Rename {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if y + 3 < card.bottom() {
+                let inp_r = Rect::new(x + 2, y + 3, w.saturating_sub(4), 1);
+                cursor_pos = draw_popup_input(buf, inp_r, input, *cursor, true, pal);
+                hits.push((inp_r, Hit::GraphBranchModalOpt(0)));
+            }
+            if y + 5 < card.bottom() {
+                let save = " Rename ";
+                let cancel = " Cancel ";
+                let sr = Rect::new(x + 2, y + 5, save.width() as u16, 1);
+                let cr = Rect::new(sr.right() + 2, y + 5, cancel.width() as u16, 1);
+                buf.set_string(sr.x, sr.y, save, Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD));
+                if cr.right() < card.right() {
+                    buf.set_string(cr.x, cr.y, cancel, Style::new().bg(pal.wall).fg(pal.dim));
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+                hits.push((sr, Hit::GraphBranchModalConfirm));
+            }
+        }
+        BranchMenuMode::Push { remotes, remote_idx, force, sel } => {
+            let w = 42u16.min(area.width);
+            let h = if remotes.is_empty() { 6u16 } else { 9u16 }.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Push {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if remotes.is_empty() {
+                if y + 3 < card.bottom() {
+                    buf.set_string(x + 2, y + 3, "No git remotes configured.", dim_st);
+                }
+                if y + 4 < card.bottom() {
+                    let close = " Close ";
+                    let cr = Rect::new(x + 2, y + 4, close.width() as u16, 1);
+                    buf.set_string(cr.x, cr.y, close, Style::new().bg(pal.wall).fg(pal.ink));
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+            } else {
+                let remote_name = remotes.get(*remote_idx).map(String::as_str).unwrap_or("origin");
+                if y + 3 < card.bottom() {
+                    let row = Rect::new(x, y + 3, w, 1);
+                    let st = if *sel == 0 { base.bg(pal.wall) } else { base };
+                    buf.set_style(row, st);
+                    let val = if remotes.len() > 1 {
+                        format!("Remote   ◀ {remote_name} ▶")
+                    } else {
+                        format!("Remote   {remote_name}")
+                    };
+                    buf.set_string(x + 2, y + 3, fit(&val, w.saturating_sub(4) as usize), st);
+                    hits.push((row, Hit::GraphBranchModalOpt(0)));
+                }
+                if y + 4 < card.bottom() {
+                    let row = Rect::new(x, y + 4, w, 1);
+                    let st = if *sel == 1 { base.bg(pal.wall) } else { base };
+                    buf.set_style(row, st);
+                    let lbl = if *force { "[✓] Force with lease" } else { "[ ] Force with lease" };
+                    buf.set_string(x + 2, y + 4, fit(lbl, w.saturating_sub(4) as usize), st.fg(if *force { pal.signal } else { pal.ink }));
+                    hits.push((row, Hit::GraphBranchModalOpt(1)));
+                }
+                if y + 6 < card.bottom() {
+                    let push_lbl = " Push ";
+                    let cancel_lbl = " Cancel ";
+                    let pr = Rect::new(x + 2, y + 6, push_lbl.width() as u16, 1);
+                    let cr = Rect::new(pr.right() + 2, y + 6, cancel_lbl.width() as u16, 1);
+                    let pst = if *sel == 2 {
+                        Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+                    };
+                    let cst = if *sel == 3 {
+                        Style::new().bg(pal.wall).fg(pal.ink)
+                    } else {
+                        Style::new().bg(pal.wall).fg(pal.dim)
+                    };
+                    buf.set_string(pr.x, pr.y, push_lbl, pst);
+                    hits.push((pr, Hit::GraphBranchModalConfirm));
+                    if cr.right() < card.right() {
+                        buf.set_string(cr.x, cr.y, cancel_lbl, cst);
+                        hits.push((cr, Hit::GraphBranchModalCancel));
+                    }
+                }
+            }
+        }
+        BranchMenuMode::Archive { input, cursor, format_idx, sel } => {
+            let w = 56u16.min(area.width);
+            let h = 9u16.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Create archive · {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if y + 3 < card.bottom() {
+                let inp_r = Rect::new(x + 2, y + 3, w.saturating_sub(4), 1);
+                cursor_pos = draw_popup_input(buf, inp_r, input, *cursor, *sel == 0, pal);
+                hits.push((inp_r, Hit::GraphBranchModalOpt(0)));
+            }
+            if y + 5 < card.bottom() {
+                let row = Rect::new(x, y + 5, w, 1);
+                let fst = if *sel == 1 { base.bg(pal.wall) } else { base };
+                buf.set_style(row, fst);
+                let z_lbl = if *format_idx == 0 { " (•) .zip " } else { " ( ) .zip " };
+                let t_lbl = if *format_idx == 1 { " (•) .tar.gz " } else { " ( ) .tar.gz " };
+                let zr = Rect::new(x + 2, y + 5, z_lbl.width() as u16, 1);
+                let tr = Rect::new(zr.right() + 1, y + 5, t_lbl.width() as u16, 1);
+                buf.set_string(zr.x, zr.y, z_lbl, fst.fg(if *format_idx == 0 { pal.beacon } else { pal.dim }));
+                hits.push((zr, Hit::GraphBranchModalOpt(1)));
+                if tr.right() < card.right() {
+                    buf.set_string(tr.x, tr.y, t_lbl, fst.fg(if *format_idx == 1 { pal.beacon } else { pal.dim }));
+                    hits.push((tr, Hit::GraphBranchModalOpt(2)));
+                }
+            }
+            if y + 7 < card.bottom() {
+                let create_lbl = " Create Archive ";
+                let cancel_lbl = " Cancel ";
+                let ar = Rect::new(x + 2, y + 7, create_lbl.width() as u16, 1);
+                let cr = Rect::new(ar.right() + 2, y + 7, cancel_lbl.width() as u16, 1);
+                let ast = if *sel == 0 || *sel == 2 {
+                    Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+                };
+                let cst = if *sel == 3 {
+                    Style::new().bg(pal.wall).fg(pal.ink)
+                } else {
+                    Style::new().bg(pal.wall).fg(pal.dim)
+                };
+                buf.set_string(ar.x, ar.y, create_lbl, ast);
+                hits.push((ar, Hit::GraphBranchModalConfirm));
+                if cr.right() < card.right() {
+                    buf.set_string(cr.x, cr.y, cancel_lbl, cst);
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+            }
+        }
+    }
+    app.hits.extend(hits);
+    cursor_pos
+}
+
+fn draw_branches_dropdown(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    use crate::app::View;
+    let (all_branches, refs, hidden) = match &app.view {
+        View::GitGraph(st) => (st.all_branches, st.available_refs.clone(), st.hidden_branches.clone()),
+        _ => return,
+    };
+    let Some(dd) = app.branches_dropdown.as_mut() else { return };
+    let w = 40u16.min(area.width);
+    let max_vis = area.height.saturating_sub(6).clamp(4, 14) as usize;
+    let shown_refs = refs.len().min(max_vis);
+    let h = (5 + shown_refs + usize::from(refs.is_empty())) as u16;
+    let h = h.min(area.height);
+    let x = dd.x.min(area.right().saturating_sub(w));
+    let y = dd.y.min(area.bottom().saturating_sub(h)).max(area.y);
+    let card = Rect::new(x, y, w, h);
+    dd.area = Some(card);
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    for yy in card.top()..card.bottom() {
+        buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+    }
+
+    let mut hits = Vec::new();
+    let r0 = Rect::new(x, y + 1, w, 1);
+    let all_on = all_branches && hidden.is_empty();
+    let st0 = if dd.sel == 0 { base.bg(pal.wall) } else { base };
+    buf.set_style(r0, st0);
+    let mark0 = if all_on { "●" } else { "○" };
+    buf.set_string(x + 2, y + 1, format!("{mark0} All branches"), st0.fg(if all_on { pal.beacon } else { pal.ink }));
+    hits.push((r0, Hit::GraphBranchFilterAll));
+
+    if y + 2 < card.bottom() {
+        let r1 = Rect::new(x, y + 2, w, 1);
+        let st1 = if dd.sel == 1 { base.bg(pal.wall) } else { base };
+        buf.set_style(r1, st1);
+        let mark1 = if !all_branches { "●" } else { "○" };
+        buf.set_string(x + 2, y + 2, format!("{mark1} Current branch only"), st1.fg(if !all_branches { pal.beacon } else { pal.ink }));
+        hits.push((r1, Hit::GraphBranchFilterCurrent));
+    }
+
+    if y + 3 < card.bottom() && w >= 4 {
+        buf.set_string(x + 1, y + 3, "─".repeat(w.saturating_sub(2) as usize), base.fg(pal.haze));
+    }
+
+    if refs.is_empty() {
+        if y + 4 < card.bottom() {
+            buf.set_string(x + 2, y + 4, "No branches found.", base.fg(pal.dim));
+        }
+    } else {
+        let list_h = card.bottom().saturating_sub(y + 5).max(1) as usize;
+        if dd.snap {
+            if dd.sel >= 2 {
+                let ridx = dd.sel - 2;
+                if ridx < dd.scroll {
+                    dd.scroll = ridx;
+                } else if ridx >= dd.scroll + list_h {
+                    dd.scroll = ridx + 1 - list_h;
+                }
+            } else {
+                dd.scroll = 0;
+            }
+            dd.snap = false;
+        }
+        dd.scroll = dd.scroll.min(refs.len().saturating_sub(list_h));
+        for (n, gref) in refs.iter().enumerate().skip(dd.scroll).take(list_h) {
+            let yy = y + 4 + (n - dd.scroll) as u16;
+            if yy >= card.bottom().saturating_sub(1) {
+                break;
+            }
+            let row = Rect::new(x, yy, w, 1);
+            let on = dd.sel == 2 + n;
+            let st = if on { base.bg(pal.wall) } else { base };
+            buf.set_style(row, st);
+            let checked = !hidden.contains(&gref.name);
+            let box_ch = if checked { "[✓]" } else { "[ ]" };
+            let tag = match gref.kind {
+                crate::git::RefKind::Head => "head",
+                crate::git::RefKind::Branch => "branch",
+                crate::git::RefKind::Remote => "remote",
+                crate::git::RefKind::Tag => "tag",
+            };
+            let lbl = format!("{box_ch} {}", gref.name);
+            buf.set_string(x + 2, yy, fit(&lbl, w.saturating_sub(11) as usize), st.fg(if checked { pal.ink } else { pal.dim }));
+            buf.set_string(x + w.saturating_sub(8), yy, format!("{tag:>6}"), st.fg(pal.dim));
+            hits.push((row, Hit::GraphBranchFilterToggle(gref.name.clone())));
+        }
     }
     app.hits.extend(hits);
 }
@@ -4763,7 +5149,17 @@ fn graph_ref_style(r: &crate::git::GraphRef, pal: &Pal) -> Style {
     }
 }
 
-fn draw_ref_pills(buf: &mut Buffer, mut x: u16, y: u16, max_x: u16, refs: &[crate::git::GraphRef], cap_each: usize, pal: &Pal) -> u16 {
+fn draw_ref_pills(
+    buf: &mut Buffer,
+    mut x: u16,
+    y: u16,
+    max_x: u16,
+    refs: &[crate::git::GraphRef],
+    cap_each: usize,
+    hidden: Option<&std::collections::BTreeSet<String>>,
+    pal: &Pal,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> u16 {
     for (idx, r) in refs.iter().enumerate() {
         let label = if r.is_head && r.name != "HEAD" {
             format!(" HEAD → {} ", r.name)
@@ -4785,7 +5181,15 @@ fn draw_ref_pills(buf: &mut Buffer, mut x: u16, y: u16, max_x: u16, refs: &[crat
         }
         let shown = fit(&label, lim);
         let w = shown.width() as u16;
-        buf.set_string(x, y, &shown, graph_ref_style(r, pal));
+        let st = if hidden.is_some_and(|h| h.contains(&r.name)) {
+            Style::new().bg(pal.wall).fg(pal.dim)
+        } else {
+            graph_ref_style(r, pal)
+        };
+        buf.set_string(x, y, &shown, st);
+        if w > 0 {
+            hits.push((Rect::new(x, y, w, 1), Hit::GraphRef(r.clone())));
+        }
         x += w + 1;
     }
     x
@@ -4831,11 +5235,27 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(rx, r.y, det_lbl, hs.fg(if st.detail_open { pal.ink } else { pal.dim }));
         app.hits.push((Rect::new(rx, r.y, dw, 1), Hit::GraphToggleDetail));
     }
+    let total_refs = st.available_refs.len();
+    let shown_refs = st.available_refs.iter().filter(|r| !st.hidden_branches.contains(&r.name)).count();
+    let drop_lbl = if !st.all_branches {
+        " branches ▾ ".to_string()
+    } else if !st.hidden_branches.is_empty() && total_refs > 0 {
+        format!(" {shown_refs}/{total_refs} branches ▾ ")
+    } else {
+        " branches ▾ ".to_string()
+    };
+    let drw = drop_lbl.width() as u16;
+    if rx > r.x + drw + 14 {
+        rx -= drw + 1;
+        let active = app.branches_dropdown.is_some() || (st.all_branches && !st.hidden_branches.is_empty());
+        buf.set_string(rx, r.y, &drop_lbl, hs.fg(if active { pal.beacon } else { pal.dim }));
+        app.hits.push((Rect::new(rx, r.y, drw, 1), Hit::GraphBranchesMenu));
+    }
     let br_lbl = if st.all_branches { " all " } else { " current " };
     let bw = br_lbl.width() as u16;
     if rx > r.x + bw + 14 {
         rx -= bw + 1;
-        buf.set_string(rx, r.y, br_lbl, hs.fg(if st.all_branches { pal.beacon } else { pal.ink }));
+        buf.set_string(rx, r.y, br_lbl, hs.fg(if st.all_branches && st.hidden_branches.is_empty() { pal.beacon } else { pal.ink }));
         app.hits.push((Rect::new(rx, r.y, bw, 1), Hit::GraphToggleBranches));
     }
 
@@ -5015,7 +5435,7 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
                 if !c.refs.is_empty() && lx + 20 < right_edge {
                     let pill_max = right_edge.saturating_sub(18).max(lx);
-                    lx = draw_ref_pills(buf, lx, y, pill_max, &c.refs, 22, pal);
+                    lx = draw_ref_pills(buf, lx, y, pill_max, &c.refs, 22, Some(&st.hidden_branches), pal, &mut app.hits);
                 }
                 if lx < right_edge {
                     let msg_st = if c.uncommitted > 0 {
@@ -5116,7 +5536,7 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(hx, dy, &shown_hash, info_bg.fg(pal.beacon).add_modifier(Modifier::BOLD));
         hx += shown_hash.width() as u16 + 1;
         if !detail.refs.is_empty() && hx + 6 < hdr_end {
-            draw_ref_pills(buf, hx, dy, hdr_end, &detail.refs, 0, pal);
+            draw_ref_pills(buf, hx, dy, hdr_end, &detail.refs, 0, Some(&st.hidden_branches), pal, &mut app.hits);
         }
         dy += 1;
 
@@ -5634,41 +6054,6 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
     }
     push_row(&mut row, &mut lines);
     (lines, cursor)
-}
-
-fn room_links_area(pane: Rect) -> Option<Rect> {
-    let width = 12;
-    (pane.width >= 28 && pane.height > 1).then(||
-        Rect::new(pane.right() - width - 1, pane.y + 1, width, pane.height - 1))
-}
-
-fn draw_room_links(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) {
-    let t = &app.threads[i];
-    let run = |cmd: &str| Hit::Run(cmd.into());
-    let mut links = vec![("Changes", Hit::OpenChanges), ("Files", run("files"))];
-    if t.meta.lane.is_none() {
-        links.extend([("Side chat", run("side")), ("Fork", run("fork"))]);
-        if app.threads[app.root_of(i)].meta.drive.is_none() {
-            links.extend([("Loop", Hit::Type("/loop ".into())), ("Goal", Hit::Type("/goal ".into()))]);
-        }
-    }
-    links.push(("Todo", run("todo")));
-    links.push((if app.split.is_some() { "Close panel" } else { "Details" },
-        Hit::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL))));
-    let rows = usize::from(r.height);
-    let step = if rows >= 2 * links.len() { 2 } else { 1 };
-    let height = 1 + step * links.len().saturating_sub(1);
-    let top = r.top() + rows.saturating_sub(height) as u16 / 2;
-    for ((label, hit), y) in links.into_iter().zip((top..r.bottom()).step_by(step)) {
-        let active = match &hit {
-            Hit::OpenChanges => matches!(app.view, View::Diff { .. }),
-            Hit::Run(cmd) if cmd == "files" => matches!(app.view, View::Files),
-            _ => false,
-        };
-        let style = if active { Style::new().fg(pal.beacon).add_modifier(Modifier::BOLD) } else { Style::new().fg(pal.ink) };
-        buf.set_string(r.x, y, label, style);
-        app.hits.push((Rect::new(r.x, y, label.width() as u16, 1), hit));
-    }
 }
 
 fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) -> Vec<(Rect, Hit)> {
@@ -6210,38 +6595,38 @@ mod tests {
             kind, column: r.x, row: r.y, modifiers: KeyModifiers::NONE,
         });
 
-        let links: Vec<_> = app.hits.iter().filter_map(|(r, h)| match h {
-            Hit::OpenChanges => Some(*r),
-            Hit::Run(cmd) if matches!(cmd.as_str(), "files" | "side" | "fork" | "todo") => Some(*r),
+        let files_tab = tab(&app, WorkspaceTab::Files);
+        let top_actions: Vec<_> = app.hits.iter().filter_map(|(r, h)| (r.y == files_tab.y).then_some(()).and_then(|_| match h {
+            Hit::Run(cmd) if matches!(cmd.as_str(), "side" | "fork" | "todo") => Some(*r),
             Hit::Key(k) if k.code == KeyCode::Char('\\') && k.modifiers == KeyModifiers::CONTROL => Some(*r),
             Hit::Type(cmd) if matches!(cmd.as_str(), "/loop " | "/goal ") => Some(*r),
             _ => None,
-        }).collect();
+        })).collect();
         let usage = |app: &App| app.hits.iter().find_map(|(r, h)|
             matches!(h, Hit::Run(cmd) if cmd == "cost").then_some(*r)).unwrap();
         let counter = usage(&app);
         let text: String = (counter.x..counter.right())
             .map(|x| terminal.backend().buffer()[(x, counter.y)].symbol()).collect();
-        assert_eq!(text, "6.8M tok");
-        assert_eq!(links.len(), 8);
-        let area = room_links_area(app.panes[0].0).unwrap();
-        let changes = links[0];
-        let last = links.last().unwrap();
-        assert!(changes.y.saturating_sub(area.y).abs_diff(area.bottom() - last.bottom()) <= 1);
-        for (n, link) in links.iter().enumerate() {
-            assert_eq!((link.x, link.y), (counter.x, changes.y + 2 * n as u16));
-        }
-        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: changes.x, row: changes.y, modifiers: KeyModifiers::NONE });
+        assert_eq!(text.trim(), "6.8M tok");
+        assert_eq!(counter.y, app.panes[0].0.y);
+        assert_eq!(top_actions.len(), 6);
+        assert!(top_actions.iter().all(|r| r.x >= files_tab.right()));
+        let meta_r = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::Key(k) if k.code == KeyCode::Char('p') && r.y == counter.y => Some(*r),
+            _ => None,
+        }).unwrap();
+        let auto_r = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::Run(c) if c == "auto" && r.y == counter.y => Some(*r),
+            _ => None,
+        }).unwrap();
+        assert!(meta_r.right() + 2 <= auto_r.x);
+        assert!(!app.hits.iter().any(|(r, h)| r.y == counter.y && matches!(h, Hit::DockNew | Hit::DockClose)));
+        let changes_tab = tab(&app, WorkspaceTab::Changes);
+        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: changes_tab.x + 1, row: changes_tab.y, modifiers: KeyModifiers::NONE });
         app.on_event(mouse(MouseEventKind::Moved));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let cell = &terminal.backend().buffer()[(changes.x, changes.y)];
-        let ground = match pal.ground {
-            Color::Rgb(r, g, b) if !crate::theme::truecolor() => Color::Indexed(crate::theme::to_256(r, g, b)),
-            c => c,
-        };
-        assert_eq!(cell.symbol(), "C");
-        assert_eq!(cell.bg, ground);
-        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        let cell = &terminal.backend().buffer()[(changes_tab.x + 1, changes_tab.y)];
+        assert!(cell.modifier.contains(Modifier::BOLD));
 
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left)));
         assert!(matches!(app.view, View::Diff { .. }));
@@ -6353,11 +6738,6 @@ mod tests {
         click(&mut app, tabs[0]);
         narrow.draw(|f| draw(f, &mut app)).unwrap();
         assert!(matches!(app.view, View::Chat));
-
-        let compact = Rect::new(0, 0, 12, 8);
-        app.hits.clear();
-        draw_room_links(&mut Buffer::empty(compact), compact, &mut app, 0, &pal);
-        assert_eq!(app.hits.iter().map(|(r, _)| r.y).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
     }
 
     #[test]
@@ -7353,6 +7733,203 @@ new file mode 100644
         assert!(!joined.contains('…'), "diff lines should wrap instead of truncating:\n{joined}");
         assert!(joined.contains("truncating"), "wrapped tail missing:\n{joined}");
         assert!(texts.len() > 4, "expected wrapped continuation rows, got:\n{joined}");
+    }
+
+    #[tokio::test]
+    async fn git_graph_right_click_branch_menu_actions_and_branches_dropdown() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@kiln.local"]);
+        run_git(&["config", "user.name", "Kiln Dev"]);
+        std::fs::write(p.join("a.rs"), "fn alpha() {}\n").unwrap();
+        run_git(&["add", "a.rs"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        run_git(&["checkout", "-q", "-b", "feature/graph"]);
+        std::fs::write(p.join("b.rs"), "pub fn graph() -> i32 { 42 }\n").unwrap();
+        run_git(&["add", "b.rs"]);
+        run_git(&["commit", "-q", "-m", "add graph feature"]);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), p.to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Graph room".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: p.to_path_buf(),
+            branch: Some("feature/graph".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            octopus: Default::default(),
+            folder: None,
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("hi".into())], true));
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::GitGraph)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab.x + 1,
+            row: tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+
+        async fn recv_graph(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>, app: &mut App) {
+            let m = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::GitGraph { .. }) {
+                        return m;
+                    }
+                }
+            }).await.unwrap();
+            app.on_msg(m);
+        }
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ref_rect = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphRef(gref) if gref.name == "feature/graph" => Some(*r),
+            _ => None,
+        }).expect("feature/graph ref pill");
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.branch_menu.is_some());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("Rename Branch…"), "{rendered}");
+        assert!(rendered.contains("Push Branch…"), "{rendered}");
+        assert!(rendered.contains("Create Archive"), "{rendered}");
+        assert!(rendered.contains("Unselect in Branches Dropdown"), "{rendered}");
+        assert!(rendered.contains("Copy Branch Name to Clipboard"), "{rendered}");
+
+        let copy_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(4)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy_btn.x + 1,
+            row: copy_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.branch_menu.is_none());
+        assert_eq!(app.flash.as_ref().map(|(s, _)| s.as_str()), Some("copied feature/graph"));
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let unsel_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(3)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: unsel_btn.x + 1,
+            row: unsel_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("1/2 branches ▾"), "{rendered}");
+        assert!(!rendered.contains("add graph feature"), "{rendered}");
+
+        let drop_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchesMenu).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: drop_btn.x + 1,
+            row: drop_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let toggle_feat = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphBranchFilterToggle(n) if n == "feature/graph" => Some(*r),
+            _ => None,
+        }).expect("feature/graph in dropdown");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_feat.x + 1,
+            row: toggle_feat.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        recv_graph(&mut rx, &mut app).await;
+        app.branches_dropdown = None;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ref_rect = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphRef(gref) if gref.name == "feature/graph" => Some(*r),
+            _ => None,
+        }).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rename_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(0)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rename_btn.x + 1,
+            row: rename_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        for _ in 0.."graph".len() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        }
+        for c in "renamed".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+        let done_msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::GitBranchDone { .. }) {
+                    return m;
+                }
+            }
+        }).await.unwrap();
+        app.on_msg(done_msg);
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("feature/renamed"), "{rendered}");
     }
 }
 
