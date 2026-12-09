@@ -174,6 +174,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             let req = match (&spec.resume, can_resume, can_load) {
                                 // `session/resume` reattaches without replaying history.
                                 (Some(r), true, _) => {
+                                    loading = true;
                                     resuming = true;
                                     session = Some(r.clone());
                                     send_req(&mut pending, "session/resume",
@@ -199,7 +200,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             if err.is_some() && was_resume {
                                 // The old session is gone (or came from another CLI): start fresh.
                                 session = None;
-                                emit.send(AgentEvent::Notice("previous session not found, starting a new one".into()));
+                                let notice = if spec.kind == Kind::Agy {
+                                    "Antigravity couldn't resume the previous session. Starting a new session; use /handoff agy to carry its context forward."
+                                } else {
+                                    "previous session not found, starting a new one"
+                                };
+                                emit.send(AgentEvent::Notice(notice.into()));
                                 let req = send_req(&mut pending, "session/new",
                                     json!({"cwd":spec.cwd,"mcpServers":mcp}), Purpose::Session);
                                 p.send(&req).await?;
@@ -709,6 +715,59 @@ mod own_tool_tests {
         let plain = super::models(&no_thought);
         assert!(plain[0].efforts.is_empty());
         assert_eq!(plain[0].default_effort, None);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_waits_for_resume_and_uses_the_fallback_session() {
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/resume"'*'"sessionId":"old"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}'
+            IFS= read -r line
+            case "$line" in *'"id":99'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"session unavailable"}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/new"'*) ;; *) exit 4 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"new"}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/prompt"'*'"text":"continue"'*'"sessionId":"new"'*) ;; *) exit 5 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+        "#;
+        let dir = tempfile::tempdir().unwrap();
+        let spec = super::Spec {
+            kind: super::Kind::Acp { name: "test-acp".into(), cmd: vec!["sh".into(), "-ec".into(), script.into()] },
+            cwd: dir.path().to_path_buf(),
+            model: None,
+            bili: false,
+            resume: Some("old".into()),
+            effort: None,
+            fork: false,
+            instructions: None,
+            harness: None,
+            link: Vec::new(),
+            full: false,
+            orchestrate: false,
+            python: false,
+            native: true,
+            discover: false,
+        };
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::provider::spawn(1, spec, out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd, Msg};
+            let Some(Msg::Agent(_, AgentEvent::Approval(req))) = events.recv().await else {
+                panic!("expected a request while resume was pending");
+            };
+            tx.send(Cmd::Prompt { text: "continue".into(), images: Vec::new() }).unwrap();
+            tx.send(Cmd::Answer { token: req.token, value: json!("ok") }).unwrap();
+            assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::Notice(_)))));
+            assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::Ready { session, .. })) if session == "new"));
+            assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::ApprovalGone))));
+            assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::TurnDone { .. }))));
+        }).await.unwrap();
     }
 
     #[test]

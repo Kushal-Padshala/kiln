@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),
     ("agent", "", "fixer · every 30m [agent] <job> · run · pause · autopilot · stop", "a standing agent that checks on schedule and brings you cards"),
     ("connect", "", "linear <key> · slack <webhook> · mcp <name>", "GitHub, Linear, Slack and your MCP servers"),
+    ("account", "", "agy [reload]", "switch Antigravity accounts or reload your CLI login"),
     ("goal", "", "[x8] <goal> [check: cmd]", "keep going until a goal is met"),
     ("delegate", "", "", "toggle handing big tasks to subagents"),
     ("orchestrate", "", "", "main agent only plans and delegates; workers do the work"),

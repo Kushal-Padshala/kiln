@@ -246,8 +246,12 @@ async fn run() -> anyhow::Result<()> {
             if app.quit {
                 break;
             }
-            if let Some(name) = app.login_request.take() {
-                if let Some((program, args)) = app.login_cmd(&name) {
+            if let Some(request) = app.login_request.take() {
+                let (name, account, login) = match &request {
+                    app::LoginRequest::Provider(name) => (name.as_str(), false, app.login_cmd(name)),
+                    app::LoginRequest::AgyAccount => ("agy", true, Some(("agy".into(), &[][..]))),
+                };
+                if let Some((program, args)) = login {
                     // The provider owns browser auth and credentials. Give its login
                     // process the real terminal, then rebuild our input stream.
                     app.save_sessions();
@@ -255,7 +259,12 @@ async fn run() -> anyhow::Result<()> {
                     if enhanced { let _ = execute!(stdout(), PopKeyboardEnhancementFlags); }
                     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
                     ratatui::restore();
-                    println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
+                    if account {
+                        println!("Antigravity account · use /logout if signed in, then sign in with the account you want.");
+                        println!("Use /exit to return to Kiln. If /logout exits Antigravity, run /account agy again to sign in.\n");
+                    } else {
+                        println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
+                    }
                     let child = tokio::process::Command::new(&program).args(args)
                         .stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit())
                         .stderr(std::process::Stdio::inherit()).kill_on_drop(true).spawn();
@@ -284,7 +293,9 @@ async fn run() -> anyhow::Result<()> {
                     }
                     app.refresh_connections();
                     app.refresh_linked();
-                    if name == "github" && ok {
+                    if account && ok && !app.quit {
+                        app.reload_agy_account();
+                    } else if name == "github" && ok {
                         app.flash = Some(("GitHub connected · agents can now file issues and open PRs".into(), Instant::now()));
                     }
                     last_draw = Instant::now() - FRAME;

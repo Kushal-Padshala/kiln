@@ -146,6 +146,16 @@ pub enum Msg {
     Doc(u64, crate::doc::Load),
     Worktrees(Result<Vec<crate::git::Worktree>, String>),
     WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
+    GitGraph {
+        repo: std::path::PathBuf,
+        all_branches: bool,
+        res: Result<(Vec<crate::git::GraphCommit>, Vec<crate::git::GraphRow>), String>,
+    },
+    GitGraphDetail {
+        repo: std::path::PathBuf,
+        hash: String,
+        res: Result<crate::git::CommitDetail, String>,
+    },
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.
     Check(ThreadId, u64, bool, String),
