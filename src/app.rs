@@ -10134,9 +10134,16 @@ impl App {
     }
 
     fn open_folders(&mut self, page: Folders) {
+        self.open_folders_at(page, None);
+    }
+
+    fn open_folders_at(&mut self, page: Folders, anchor: Option<Rect>) {
         self.welcome = false;
         self.view = View::Chat;
         self.open_menu(MenuKind::Folders(page));
+        if let Some(m) = self.menu.as_mut() {
+            m.anchor = anchor;
+        }
     }
 
     fn folder_data(&self, page: Folders, query: &str) -> MenuData {
@@ -10919,9 +10926,16 @@ impl App {
             KeyCode::Enter => {
                 if let Some(it) = data.items.get(m.sel) {
                     let effort = m.effort.clone();
+                    let anchor = m.anchor;
                     let act = it.act.clone();
                     self.menu = None;
                     self.act(act, effort);
+                    if let Some(next) = self.menu.as_mut()
+                        && matches!(next.kind, MenuKind::Folders(_))
+                        && next.anchor.is_none()
+                    {
+                        next.anchor = anchor;
+                    }
                 }
                 return;
             }
@@ -11743,7 +11757,13 @@ impl App {
                 self.slash(&c)
             }
             Hit::RoomAct(k) => self.room_act(k),
-            Hit::Folders(page) => self.open_folders(page),
+            Hit::Folders(page) => {
+                let pos = ratatui::layout::Position::new(col, row);
+                let anchor = self.hits.iter().rev()
+                    .find_map(|(r, h)| matches!(h, Hit::Folders(p) if *p == page && r.contains(pos)).then_some(*r))
+                    .or_else(|| self.hits.iter().rev().find_map(|(r, h)| matches!(h, Hit::Folders(p) if *p == page).then_some(*r)));
+                self.open_folders_at(page, anchor);
+            }
             Hit::FolderToggle(id) => self.toggle_folder(id),
             Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,

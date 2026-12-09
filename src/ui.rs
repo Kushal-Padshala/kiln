@@ -8717,6 +8717,53 @@ index 111..222 100644
         assert!(rendered.contains("┬"), "{rendered}");
         assert!(rendered.contains("Line 70"), "{rendered}");
     }
+
+    #[tokio::test]
+    async fn folder_ellipsis_menu_opens_next_to_button_and_keeps_anchor_on_subpages() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("."), tx, None);
+        app.welcome = false;
+        app.side_hidden = false;
+        app.folders.push(crate::store::Folder {
+            id: 7,
+            name: "Bing-transit".into(),
+            cwd: Some(std::path::PathBuf::from("/tmp/Bing-transit")),
+            collapsed: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ellipsis = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::Folders(Folders::Open(7))).then_some(*r))
+            .expect("folder ellipsis button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ellipsis.x + 1,
+            row: ellipsis.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let first_row = app.menu_rows.first().expect("folder menu rows").0;
+        assert!(first_row.x >= ellipsis.right(), "menu should open next to button, got x={} vs button right={}", first_row.x, ellipsis.right());
+        assert!(first_row.y <= ellipsis.y + 5 && first_row.y >= ellipsis.y, "menu should open near button y={}, got {}", ellipsis.y, first_row.y);
+
+        let rename_row = app.menu_rows.iter().nth(1).expect("rename row").0;
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rename_row.x + 1,
+            row: rename_row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let sub_row = app.menu_rows.first().expect("rename submenu rows").0;
+        assert!(sub_row.x >= ellipsis.right(), "submenu should stay anchored next to button, got x={}", sub_row.x);
+        assert!(sub_row.y <= ellipsis.y + 5 && sub_row.y >= ellipsis.y, "submenu should stay near button y={}, got {}", ellipsis.y, sub_row.y);
+    }
 }
 
 fn human_bytes(n: u64) -> String {

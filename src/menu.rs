@@ -155,11 +155,12 @@ pub struct Menu {
     pub tab: usize,
     /// Model picker: reasoning level chosen for the selected model.
     pub effort: Option<String>,
+    pub anchor: Option<Rect>,
 }
 
 impl Menu {
     pub fn new(kind: Kind) -> Menu {
-        Menu { kind, query: String::new(), sel: 0, top: 0, tab: 0, effort: None }
+        Menu { kind, query: String::new(), sel: 0, top: 0, tab: 0, effort: None, anchor: None }
     }
 
     pub fn step(&mut self, d: isize, len: usize) {
@@ -252,21 +253,41 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     let search = m.kind != Kind::Slash;
     let extras = v.info.len() as u16 + u16::from(!v.efforts.is_empty()) * 2;
     let chrome = 2 + u16::from(model) * 2 + u16::from(search) * 2 + extras + u16::from(extras > 0) + 1;
-    let room = anchor_y.saturating_sub(bounds.y);
+    let room = if m.anchor.is_some() { bounds.height } else { anchor_y.saturating_sub(bounds.y) };
     let want = v.items.len().max(1) as u16;
     let list_h = want.min(if model { 9 } else { 10 }).min(room.saturating_sub(chrome)).max(1);
     let h = (list_h + chrome).min(room);
-    let (rx, w) = if m.kind == Kind::Slash {
-        (bounds.x, bounds.width)
+    let (rx, ry, w) = if m.kind == Kind::Slash {
+        (bounds.x, anchor_y.saturating_sub(h), bounds.width)
     } else {
-        let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Search { 88 } else { 72 }).max(20).min(bounds.width);
-        (bounds.x + 1, w)
+        let w_want = bounds.width.saturating_sub(2).min(if m.kind == Kind::Search { 88 } else { 72 }).max(20).min(bounds.width);
+        if let Some(btn) = m.anchor {
+            let right_x = btn.right().saturating_add(1);
+            let right_w = bounds.right().saturating_sub(right_x);
+            if right_w >= 36 {
+                let w = w_want.min(right_w);
+                let ry = btn.y.clamp(bounds.y, bounds.bottom().saturating_sub(h).max(bounds.y));
+                (right_x, ry, w)
+            } else {
+                let rx = btn.x.min(bounds.right().saturating_sub(w_want)).max(bounds.x);
+                let ry = if btn.bottom().saturating_add(h) <= bounds.bottom() {
+                    btn.bottom()
+                } else if btn.y >= bounds.y.saturating_add(h) {
+                    btn.y - h
+                } else {
+                    bounds.bottom().saturating_sub(h).max(bounds.y)
+                };
+                (rx, ry, w_want)
+            }
+        } else {
+            (bounds.x + 1, anchor_y.saturating_sub(h), w_want)
+        }
     };
     if h < 4 || w < 12 {
         return Vec::new();
     }
     let mut rows = Vec::new();
-    let r = Rect::new(rx, anchor_y - h, w, h);
+    let r = Rect::new(rx, ry, w, h);
     let (bg, edge) = surface(pal);
     let base = Style::new().bg(bg).fg(pal.ink);
     // Wipe what's underneath, wide glyphs included.
