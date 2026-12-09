@@ -347,6 +347,8 @@ pub struct Thread {
     sent_at: Option<Instant>,
     first_at: Option<Instant>,
     out_bytes: usize,
+    turn_tokens: u64,
+    turn_from: usize,
     /// Target scroll (lines up from the bottom) and the eased position drawn.
     pub scroll: usize,
     pub shown: f32,
@@ -476,6 +478,8 @@ impl Thread {
             sent_at: None,
             first_at: None,
             out_bytes: 0,
+            turn_tokens: 0,
+            turn_from: 0,
             scroll: 0,
             shown: 0.0,
             jump_block: None,
@@ -5325,10 +5329,16 @@ impl App {
                 t.busy = false;
                 t.since = Instant::now();
                 t.updated = unix_now();
-                if let (Some(sent), Some(first)) = (t.sent_at.take(), t.first_at.take()) {
+                let sent = t.sent_at.take();
+                let first = t.first_at.take();
+                let elapsed = sent.map(|s| t.since.duration_since(s).as_secs_f32());
+                let out_bytes = t.out_bytes;
+                let token_delta = t.meta.tokens.saturating_sub(t.turn_tokens);
+                let usage_tok = parse_usage_tokens(usage.as_deref());
+                if let (Some(sent), Some(first)) = (sent, first) {
                     let secs = t.since.duration_since(first).as_secs_f32();
                     // ~4 bytes per token: an estimate, labelled as one.
-                    let rate = if secs > 0.3 { format!(" · ~{:.0} tok/s", t.out_bytes as f32 / 4.0 / secs) } else { String::new() };
+                    let rate = if secs > 0.3 { format!(" · ~{:.0} tok/s", out_bytes as f32 / 4.0 / secs) } else { String::new() };
                     t.pace = Some(format!("first word {:.1}s{rate}", first.duration_since(sent).as_secs_f32()));
                 }
                 if usage.is_some() {
@@ -5366,6 +5376,28 @@ impl App {
                     }
                 }
                 let t = &mut self.threads[i];
+                if !stopped {
+                    if let Some(secs) = elapsed {
+                        let has_answer = t.blocks.get(t.turn_from..).is_some_and(|bs| {
+                            bs.iter().any(|b| matches!(b, Block::Assistant(_) | Block::Tool { .. } | Block::Thinking(_)))
+                        });
+                        if has_answer {
+                            let (tokens, estimated) = if token_delta > 0 {
+                                (token_delta, false)
+                            } else if let Some(tok) = usage_tok {
+                                (tok, false)
+                            } else if out_bytes > 0 {
+                                ((out_bytes as u64).div_ceil(4), true)
+                            } else {
+                                (0, false)
+                            };
+                            let seed = t.blocks.len().wrapping_add(secs as usize);
+                            t.push(Block::Notice(format_turn_summary(seed, secs, tokens, estimated)));
+                        }
+                    }
+                }
+                t.turn_tokens = t.meta.tokens;
+                t.turn_from = t.blocks.len();
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
                 self.refresh_live(id);
@@ -5801,6 +5833,7 @@ impl App {
         t.sent_at = Some(t.since);
         t.first_at = None;
         t.out_bytes = 0;
+        t.turn_tokens = t.meta.tokens;
         t.scroll = 0;
         t.heard = Instant::now();
         t.trail.add(bucket, 20.0);
@@ -5812,6 +5845,7 @@ impl App {
         for p in &images {
             t.push(Block::Image(p.clone()));
         }
+        t.turn_from = t.blocks.len();
         // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
         if t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
             t.live = None;
@@ -16236,6 +16270,110 @@ index 111..222 100644
             cmd_rx.try_recv(),
             Ok(Cmd::Answer { token, value }) if token == serde_json::json!(42) && value == serde_json::json!("allow_once")
         ));
+    }
+
+    #[test]
+    fn turn_summary_formats_creative_duration_and_tokens() {
+        assert_eq!(format_turn_summary(0, 0.4, 1200, false), "cooked for 0.4s · 1.2k tok");
+        assert_eq!(format_turn_summary(1, 18.0, 640, true), "brewed for 18s · ~640 tok");
+        assert_eq!(format_turn_summary(2, 600.0, 12500, false), "forged for 10m · 12.5k tok");
+        assert_eq!(format_turn_summary(3, 194.0, 0, false), "baked for 3m 14s");
+        assert_eq!(format_turn_summary(4, 3900.0, 50, true), "crafted for 1h 5m · ~50 tok");
+    }
+
+    #[tokio::test]
+    async fn turn_done_appends_summary_notice_across_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let meta = test_meta(1, "Test", None, None);
+        let mut t = Thread::new(meta, Vec::new(), true);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        t.resumable = true;
+        app.threads.push(t);
+
+        app.send_as(0, "explain this".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("All set, here is the summary.".into()));
+        app.on_agent(1, AgentEvent::Spend { cost: 0.0, tokens: Some(1500) });
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected summary notice, got {other:?}"),
+        };
+        assert!(last.contains(" for ") && last.ends_with(" · 1.5k tok"), "{last}");
+
+        app.send_as(0, "second question".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("Done.".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: Some("420 tok out · 1.0s".into()) });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected summary notice, got {other:?}"),
+        };
+        assert!(last.ends_with(" · 420 tok"), "{last}");
+
+        app.send_as(0, "acp turn".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("abcdefgh".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected estimated notice, got {other:?}"),
+        };
+        assert!(last.ends_with(" · ~2 tok"), "{last}");
+
+        let before = app.threads[0].blocks.len();
+        app.send_as(0, "stop me".into(), Vec::new(), None);
+        app.threads[0].interrupting = true;
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        assert_eq!(app.threads[0].blocks.len(), before + 2);
+        assert!(matches!(app.threads[0].blocks.last(), Some(Block::Notice(s)) if s == "interrupted"));
+    }
+}
+
+const TURN_VERBS: &[&str] = &[
+    "cooked",
+    "brewed",
+    "forged",
+    "baked",
+    "crafted",
+    "simmered",
+    "stewed",
+    "whisked",
+];
+
+fn format_turn_duration(secs: f32) -> String {
+    let secs = secs.max(0.0);
+    if secs < 1.0 {
+        return format!("{:.1}s", secs.max(0.1));
+    }
+    let total = secs.round() as u64;
+    if total < 60 {
+        return format!("{total}s");
+    }
+    if total < 3600 {
+        let (m, s) = (total / 60, total % 60);
+        return if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") };
+    }
+    let (h, m) = (total / 3600, (total % 3600) / 60);
+    if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+}
+
+fn parse_usage_tokens(usage: Option<&str>) -> Option<u64> {
+    let u = usage?.trim();
+    let (num, rest) = u.split_once(' ')?;
+    if !rest.starts_with("tok") {
+        return None;
+    }
+    num.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn format_turn_summary(seed: usize, secs: f32, tokens: u64, estimated: bool) -> String {
+    let verb = TURN_VERBS[seed % TURN_VERBS.len()];
+    let time = format_turn_duration(secs);
+    if tokens > 0 {
+        let prefix = if estimated { "~" } else { "" };
+        format!("{verb} for {time} · {prefix}{} tok", crate::usage::tokens(tokens))
+    } else {
+        format!("{verb} for {time}")
     }
 }
 

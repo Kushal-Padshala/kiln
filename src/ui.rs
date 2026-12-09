@@ -5402,6 +5402,41 @@ fn draw_ref_pills(
     x
 }
 
+fn commit_message_lines(subject: &str, body: &str, width: usize, info_bg: Style, pal: &Pal) -> Vec<Line<'static>> {
+    let w = width.max(12);
+    let subj_st = info_bg.fg(pal.ink).add_modifier(Modifier::BOLD);
+    let mut out = md::wrap(&[Span::styled(subject.to_string(), subj_st)], w, Span::raw(""), Span::raw(""));
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let body_st = info_bg.fg(pal.dim);
+    let mut prev_blank = false;
+    for raw in trimmed.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            if !prev_blank {
+                out.push(Line::default());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+        let indent = if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") {
+            "  "
+        } else {
+            ""
+        };
+        out.extend(md::wrap(
+            &[Span::styled(line.to_string(), body_st)],
+            w,
+            Span::raw(""),
+            Span::styled(indent.to_string(), body_st),
+        ));
+    }
+    out
+}
+
 fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::app::{GraphFocus, View};
     if r.height < 4 || r.width < 20 {
@@ -5527,8 +5562,10 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
     st.sel = st.sel.min(filtered.len() - 1);
     let show_detail = st.detail_open && body.height >= 12;
+    let has_body = st.detail.as_ref().is_some_and(|d| !d.body.trim().is_empty());
     let graph_h = if show_detail {
-        (body.height * 42 / 100).clamp(4, body.height.saturating_sub(7))
+        let pct = if has_body { 34 } else { 42 };
+        (body.height * pct / 100).clamp(4, body.height.saturating_sub(7))
     } else {
         body.height
     };
@@ -5685,19 +5722,46 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let mut dy = detail_body.y;
     let info_bg = Style::new().bg(pal.wall).fg(pal.ink);
     let is_wt = detail.hash.is_empty();
-    let header_h = if is_wt {
-        1u16.min(detail_body.height.saturating_sub(2))
+    let has_sep = detail_body.height >= 6;
+    let dt = if is_wt { String::new() } else { format_commit_time(detail.time, off) };
+    let rel = if is_wt { String::new() } else { clock(now.saturating_sub(detail.time).max(0) as u64) };
+    let when = if dt.is_empty() { rel } else { format!("{dt} ({rel})") };
+    let who = if detail.email.is_empty() {
+        detail.author.clone()
     } else {
-        let mut info_rows = 3u16;
-        if !detail.parents.is_empty() {
-            info_rows += 1;
-        }
-        if !detail.body.is_empty() && detail_body.height >= 12 {
-            info_rows += 1;
-        }
-        (info_rows + 1).min(detail_body.height.saturating_sub(2))
+        format!("{} <{}>", detail.author, detail.email)
     };
-    buf.set_style(Rect::new(detail_body.x, dy, detail_body.width, header_h), info_bg);
+    let meta = format!("{who}  ·  {when}");
+    let parent_pills: Vec<(String, String)> = detail.parents.iter()
+        .map(|p| (p.clone(), format!(" {} ", p.chars().take(7).collect::<String>())))
+        .collect();
+    let parents_w: usize = if parent_pills.is_empty() {
+        0
+    } else {
+        "parents ".len() + parent_pills.iter().map(|(_, lbl)| lbl.width() + 1).sum::<usize>()
+    };
+    let inline_parents = !is_wt && !parent_pills.is_empty()
+        && detail_body.width as usize >= meta.width() + parents_w + 6;
+    let separate_parents = !is_wt && !parent_pills.is_empty() && !inline_parents;
+
+    let msg_w = detail_body.width.saturating_sub(4) as usize;
+    let all_msg = if is_wt {
+        Vec::new()
+    } else {
+        commit_message_lines(&detail.subject, &detail.body, msg_w, info_bg, pal)
+    };
+    let min_split = 5u16.min(detail_body.height / 2);
+    let (card_h, shown_msg) = if is_wt {
+        (1u16.min(detail_body.height.saturating_sub(2)), 0usize)
+    } else {
+        let meta_rows = 2u16 + u16::from(separate_parents);
+        let msg_cap = (detail_body.height.saturating_sub(meta_rows + 1 + u16::from(has_sep) + min_split) as usize).max(1);
+        let shown = all_msg.len().min(msg_cap);
+        let h = (meta_rows + shown as u16 + 1).min(detail_body.height.saturating_sub(2 + u16::from(has_sep)));
+        (h, shown)
+    };
+    let header_h = card_h + u16::from(has_sep);
+    buf.set_style(Rect::new(detail_body.x, dy, detail_body.width, card_h), info_bg);
 
     let close_lbl = " × ";
     let close_r = Rect::new(detail_body.right().saturating_sub(close_lbl.width() as u16), dy, close_lbl.width() as u16, 1);
@@ -5747,48 +5811,58 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         dy += 1;
 
-        if dy < detail_body.y + header_h {
-            let dt = format_commit_time(detail.time, off);
-            let rel = clock(now.saturating_sub(detail.time).max(0) as u64);
-            let when = if dt.is_empty() { rel } else { format!("{dt} ({rel})") };
-            let who = if detail.email.is_empty() {
-                detail.author.clone()
+        let card_bottom = detail_body.y + card_h;
+        if dy < card_bottom {
+            let meta_max = if inline_parents {
+                detail_body.width.saturating_sub(4 + parents_w as u16) as usize
             } else {
-                format!("{} <{}>", detail.author, detail.email)
+                detail_body.width.saturating_sub(4) as usize
             };
-            let meta = format!("{who}  ·  {when}");
-            buf.set_string(detail_body.x + 2, dy, fit(&meta, detail_body.width.saturating_sub(3) as usize), info_bg.fg(pal.dim));
+            buf.set_string(detail_body.x + 2, dy, fit(&meta, meta_max), info_bg.fg(pal.dim));
+            if inline_parents {
+                let mut px = detail_body.right().saturating_sub(parents_w as u16 + 1);
+                buf.set_string(px, dy, "parents ", info_bg.fg(pal.dim));
+                px += 8;
+                for (p, lbl) in &parent_pills {
+                    let pw = lbl.width() as u16;
+                    buf.set_string(px, dy, lbl, info_bg.fg(pal.hues[1]).add_modifier(Modifier::UNDERLINED));
+                    app.hits.push((Rect::new(px, dy, pw, 1), Hit::GraphJumpHash(p.clone())));
+                    px += pw + 1;
+                }
+            }
             dy += 1;
         }
 
-        if !detail.parents.is_empty() && dy < detail_body.y + header_h {
+        if separate_parents && dy < card_bottom {
             buf.set_string(detail_body.x + 2, dy, "parents ", info_bg.fg(pal.dim));
             let mut px = detail_body.x + 10;
-            for p in &detail.parents {
-                let short: String = p.chars().take(7).collect();
-                let lbl = format!(" {short} ");
+            for (p, lbl) in &parent_pills {
                 let pw = lbl.width() as u16;
                 if px + pw >= detail_body.right() {
                     break;
                 }
-                buf.set_string(px, dy, &lbl, info_bg.fg(pal.hues[1]).add_modifier(Modifier::UNDERLINED));
+                buf.set_string(px, dy, lbl, info_bg.fg(pal.hues[1]).add_modifier(Modifier::UNDERLINED));
                 app.hits.push((Rect::new(px, dy, pw, 1), Hit::GraphJumpHash(p.clone())));
                 px += pw + 1;
             }
             dy += 1;
         }
 
-        if dy < detail_body.y + header_h {
-            buf.set_string(detail_body.x + 2, dy, fit(&detail.subject, detail_body.width.saturating_sub(3) as usize), info_bg.fg(pal.ink).add_modifier(Modifier::BOLD));
+        let truncated_msg = all_msg.len() > shown_msg;
+        for (idx, line) in all_msg.iter().take(shown_msg).enumerate() {
+            if dy >= card_bottom {
+                break;
+            }
+            if truncated_msg && idx + 1 == shown_msg && shown_msg >= 2 {
+                let rem = all_msg.len() - (shown_msg - 1);
+                buf.set_string(detail_body.x + 2, dy, fit(&format!("… +{rem} more lines"), msg_w), info_bg.fg(pal.haze));
+            } else {
+                buf.set_line(detail_body.x + 2, dy, line, msg_w as u16);
+            }
             dy += 1;
         }
 
-        if !detail.body.is_empty() && dy + 1 < detail_body.y + header_h {
-            buf.set_string(detail_body.x + 2, dy, fit(&one_line(&detail.body, 200), detail_body.width.saturating_sub(3) as usize), info_bg.fg(pal.dim));
-            dy += 1;
-        }
-
-        if dy < detail_body.y + header_h {
+        if dy < card_bottom {
             let total_adds: usize = detail.files.iter().map(|f| f.adds).sum();
             let total_dels: usize = detail.files.iter().map(|f| f.dels).sum();
             let fc = detail.files.len();
@@ -5811,6 +5885,16 @@ fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 
     let split_area = Rect::new(detail_body.x, detail_body.y + header_h, detail_body.width, detail_body.height.saturating_sub(header_h));
+    if has_sep {
+        let sep_y = detail_body.y + card_h;
+        for x in detail_body.left()..detail_body.right() {
+            buf.set_string(x, sep_y, "─", plain.fg(pal.haze));
+        }
+        if split_area.width >= 66 {
+            let fw = (split_area.width / 3).clamp(22, 34);
+            buf.set_string(split_area.x + fw, sep_y, "┬", plain.fg(pal.haze));
+        }
+    }
     if split_area.height < 2 {
         return;
     }
@@ -8561,6 +8645,66 @@ new file mode 100644
         }));
         assert!(app.attach.is_empty());
         assert!(app.image_popup.is_none());
+    }
+
+    #[tokio::test]
+    async fn git_graph_commit_details_shows_full_wrapped_description() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        app.welcome = false;
+        app.scenery = false;
+        let mut st = crate::app::GitGraphState::new(Some(std::path::PathBuf::from("/tmp")));
+        st.busy = false;
+        st.commits = vec![crate::git::GraphCommit {
+            hash: "75d0e60a9557128e7d69cd9bb7028a75026a35be".into(),
+            short: "75d0e60".into(),
+            parents: vec!["0170003".into()],
+            refs: Vec::new(),
+            author: "Kushal".into(),
+            email: "kushalp5454@gmail.com".into(),
+            time: 1_700_000_000,
+            subject: "Add workspace tabs, Git Graph view, /account agy, and quiet auto-allow".into(),
+            uncommitted: 0,
+        }];
+        st.detail = Some(crate::git::CommitDetail {
+            hash: "75d0e60a9557128e7d69cd9bb7028a75026a35be".into(),
+            parents: vec!["0170003".into()],
+            refs: Vec::new(),
+            author: "Kushal".into(),
+            email: "kushalp5454@gmail.com".into(),
+            time: 1_700_000_000,
+            subject: "Add workspace tabs, Git Graph view, /account agy, and quiet auto-allow".into(),
+            body: "- Replace chat-area file/diff switching with a top WorkspaceTab bar that preserves drafts and open dock panels.\n- Add interactive Git Graph with commit lane rendering, ref pills, filtering, and wrapped diff views.\n- Add /account agy [reload] and quiet auto-allow notices.".into(),
+            files: vec![crate::git::CommitFile {
+                status: 'M',
+                path: "src/app.rs".into(),
+                old_path: None,
+                adds: 834,
+                dels: 85,
+                diff_line: 0,
+            }],
+            diff: "diff --git a/src/app.rs b/src/app.rs
+@@ -70,1 +70,2 @@ pub enum Hit {
++    PreviewImage(String),".into(),
+        });
+        app.view = View::GitGraph(Box::new(st));
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 38)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..38)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("preserves drafts and open dock"), "{rendered}");
+        assert!(rendered.contains("    panels."), "{rendered}");
+        assert!(rendered.contains("filtering, and wrapped diff views."), "{rendered}");
+        assert!(rendered.contains("quiet auto-allow notices."), "{rendered}");
+        assert!(rendered.contains("┬"), "{rendered}");
+        assert!(rendered.contains("Line 70"), "{rendered}");
     }
 }
 
