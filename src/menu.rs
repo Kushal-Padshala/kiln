@@ -256,12 +256,17 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     let want = v.items.len().max(1) as u16;
     let list_h = want.min(if model { 9 } else { 10 }).min(room.saturating_sub(chrome)).max(1);
     let h = (list_h + chrome).min(room);
-    if h < 4 {
+    let (rx, w) = if m.kind == Kind::Slash {
+        (bounds.x, bounds.width)
+    } else {
+        let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Search { 88 } else { 72 }).max(20).min(bounds.width);
+        (bounds.x + 1, w)
+    };
+    if h < 4 || w < 12 {
         return Vec::new();
     }
     let mut rows = Vec::new();
-    let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Slash { 64 } else if m.kind == Kind::Search { 88 } else { 72 }).max(20);
-    let r = Rect::new(bounds.x + 1, anchor_y - h, w, h);
+    let r = Rect::new(rx, anchor_y - h, w, h);
     let (bg, edge) = surface(pal);
     let base = Style::new().bg(bg).fg(pal.ink);
     // Wipe what's underneath, wide glyphs included.
@@ -360,22 +365,25 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
             x += 2;
         }
         let hint_w = it.hint.width() as u16 + if it.star { 2 } else { 0 };
-        let avail = inner.right().saturating_sub(x + hint_w + 1) as usize;
+        let max_w = inner.right().saturating_sub(x) as usize;
+        let avail = inner.right().saturating_sub(x).saturating_sub(hint_w + 1) as usize;
         let lab_st = if on { st.fg(pal.ink).add_modifier(Modifier::BOLD) } else { st.fg(pal.ink) };
-        let label = fit(&it.label, avail);
+        let label = fit(&it.label, if avail > 0 { avail } else { max_w });
         buf.set_string(x, y, &label, lab_st);
         let used = label.width() as u16;
         if !it.detail.is_empty() && (used as usize) + 3 < avail {
             let d = fit(&it.detail, avail - used as usize - 2);
             buf.set_string(x + used + 2, y, d, st.fg(pal.dim));
         }
-        let mut hx = inner.right() - hint_w;
-        if !it.hint.is_empty() {
-            buf.set_string(hx, y, &it.hint, st.fg(if on { pal.ink } else { pal.dim }));
-            hx += it.hint.width() as u16 + 1;
-        }
-        if it.star {
-            buf.set_string(hx, y, "★", st.fg(pal.beacon));
+        let mut hx = inner.right().saturating_sub(hint_w);
+        if hx >= x + used + 1 {
+            if !it.hint.is_empty() {
+                buf.set_string(hx, y, &it.hint, st.fg(if on { pal.ink } else { pal.dim }));
+                hx += it.hint.width() as u16 + 1;
+            }
+            if it.star {
+                buf.set_string(hx, y, "★", st.fg(pal.beacon));
+            }
         }
         rows.push((row, k));
         y += 1;

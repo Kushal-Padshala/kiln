@@ -148,7 +148,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     // A dedicated run sheet makes live state visible alongside the conversation.
     // A user-opened split always has priority over this summary.
-    app.sheet_clock = app.launcher && app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
+    app.sheet_clock = app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
     if app.focused().is_some() {
         // First look at a room this session: ask git once what it has changed.
         let r = app.root_of(app.focus);
@@ -160,7 +160,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
-        && !app.launcher && panel.is_none() && app.focused().is_some() && sheet_has_work(app) {
+        && !app.launcher && panel.is_none() && app.focused().is_some() && !app.sheet_hidden && sheet_has_work(app) {
         let width = compact_panel_width(work.width);
         let rail = Rect::new(work.right() - width, work.y, width, work.height);
         work.width -= width;
@@ -341,6 +341,9 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             }
         }
         actions.push((todo_lbl, run("todo")));
+        if app.sheet_hidden && matches!(app.view, View::Chat) && !app.launcher && app.split.is_none() && sheet_has_work(app) {
+            actions.push(("Activity".into(), Hit::RunSheet));
+        }
         actions.push((panel_lbl.into(), Hit::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL))));
         let gap = if r.width >= 96 { 2 } else { 1 };
         let mut rx = r.right().saturating_sub(1);
@@ -1240,7 +1243,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     };
     let rd = reading(Rect::new(r.x, r.y, r.width, 1));
     let aligned = ti.is_some() && rd.gutter > 0;
-    let (bx, bw) = if aligned { (rd.x, rd.gutter + rd.text) } else { (r.x, r.width) };
+    let (bx, bw) = if aligned { (rd.x + rd.gutter, rd.text) } else { (r.x, r.width) };
     let pad = 4u16;
     let (approval, input_lines, cur, attach) = if stack.is_some() {
         let approval = ti.map(|i| approval_lines(app, i, r.width.saturating_sub(2))).unwrap_or_default();
@@ -1255,12 +1258,18 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let chips = attachment_chips(&attach, bw, (r.height / 6).clamp(1, 3));
     let attach_h = if attach.is_empty() { 0 } else { chips.last().map_or(1, |&(_, row, _)| row + 1) };
     let appr_h = (approval.len() as u16).min(r.height / 2);
+    let tray = if live && matches!(body, Body::Room(..)) && r.height >= 12 {
+        ti.and_then(|i| plan_composer_tray(app, i, (r.height / 3).min(10)))
+    } else {
+        None
+    };
+    let tray_h = tray.as_ref().map_or(0, |t| t.rows);
     // The composer is one block under the reading column: the fire line on top,
     // what you type, then the room's controls inside the same slab.
     let controls = live && ti.is_some();
     let ctrl_h = u16::from(controls);
     let air = u16::from(stack.is_some() && r.height >= 24);
-    let bottom_h = if stack.is_some() { appr_h + attach_h + 1 + input_h + ctrl_h + air } else { 0 };
+    let bottom_h = if stack.is_some() { tray_h + appr_h + attach_h + 1 + input_h + ctrl_h + air } else { 0 };
     let mut body_r = Rect::new(r.x, r.y, r.width, r.height.saturating_sub(bottom_h));
     // A fresh room keeps its composer in the middle of the sky, like the
     // welcome; the first message sends it gliding down to its place, and the
@@ -1289,6 +1298,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     }
     // The spare row goes between the transcript and the composer, not under it.
     let mut y = r.y + body_r.height + air;
+    let tray_r = Rect::new(bx, y, bw, tray_h);
+    y += tray_h;
     // Approval and attachments sit on the composer block, same edges.
     let appr = if aligned { Rect::new(bx, y, bw, appr_h) } else { Rect::new(r.x + 1, y, r.width.saturating_sub(2), appr_h) };
     y += appr_h;
@@ -1359,6 +1370,9 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     if stack.is_none() {
         return None;
     }
+    if let Some(tray) = &tray {
+        draw_composer_tray(buf, tray_r, app, tray, pal);
+    }
     for (k, l) in approval.iter().take(appr_h as usize).enumerate() {
         buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
     }
@@ -1396,7 +1410,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
     // Menus float over the transcript, docked to the composer; never over an approval.
     if !pending {
-        let bounds = Rect::new(r.x, r.y, r.width, rule.y.saturating_sub(r.y));
+        let bounds = Rect::new(bx, r.y, bw, rule.y.saturating_sub(r.y));
         if app.menu.is_some() {
             // Global menus are rendered after the columns.
         } else {
@@ -1436,16 +1450,227 @@ fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: cr
     });
 }
 
-/// Summarize the focused room; drill-down rows open the existing detail views.
-/// The run sheet earns its column only while something is going on beside the
-/// conversation: subagents, background processes, side chats, a loop, a plan.
+struct ComposerTray {
+    root: usize,
+    show_procs: bool,
+    show_files: bool,
+    gap: bool,
+    proc_cap: usize,
+    proc_tails: bool,
+    file_cap: usize,
+    rows: u16,
+}
+
+fn plan_composer_tray(app: &App, i: usize, max_h: u16) -> Option<ComposerTray> {
+    if max_h < 2 {
+        return None;
+    }
+    let root = app.root_of(i);
+    let rt = &app.threads[root];
+    let t = &app.threads[i];
+    let lane_busy = app.threads.iter().any(|l| l.meta.parent == Some(rt.meta.id) && l.meta.lane.is_some() && l.busy);
+    let task_busy = t.busy || t.starting || rt.busy || rt.starting || lane_busy;
+    let show_procs = !rt.procs.is_empty();
+    let show_files = !task_busy && !rt.files.is_empty() && (!rt.blocks.is_empty() || rt.base.is_some() || !rt.touched.is_empty());
+    if !show_procs && !show_files {
+        return None;
+    }
+    let limit = max_h as usize;
+    let mut used = 0usize;
+    let mut proc_cap = 0usize;
+    let mut proc_tails = false;
+    if show_procs {
+        used += 1;
+        proc_cap = rt.procs.len().min(4).min(limit.saturating_sub(used));
+        used += proc_cap;
+        if rt.procs.len() > proc_cap && used < limit {
+            used += 1;
+        }
+        let tail_rows = rt.procs.iter().take(proc_cap)
+            .filter(|(k, _, _)| rt.proc_tail.get(k).is_some_and(|l| !l.1.is_empty()))
+            .count();
+        if tail_rows > 0 && used + tail_rows + if show_files { 3 } else { 0 } <= limit {
+            proc_tails = true;
+            used += tail_rows;
+        }
+    }
+    let mut file_cap = 0usize;
+    let mut show_files_final = false;
+    let mut has_gap = false;
+    if show_files {
+        let gap = usize::from(proc_cap > 0 && used + 3 <= limit);
+        if used + gap + 2 <= limit {
+            used += gap + 1;
+            let avail = limit.saturating_sub(used);
+            let want = rt.files.len().min(6);
+            file_cap = if rt.files.len() > avail.min(6) && avail > 1 {
+                (avail - 1).min(6)
+            } else {
+                want.min(avail)
+            };
+            used += file_cap;
+            if rt.files.len() > file_cap && used < limit {
+                used += 1;
+            }
+            show_files_final = file_cap > 0;
+            has_gap = show_files_final && gap > 0;
+        }
+    }
+    if proc_cap == 0 && !show_files_final {
+        return None;
+    }
+    Some(ComposerTray {
+        root,
+        show_procs: proc_cap > 0,
+        show_files: show_files_final,
+        gap: has_gap,
+        proc_cap,
+        proc_tails,
+        file_cap,
+        rows: used as u16,
+    })
+}
+
+fn draw_composer_tray(buf: &mut Buffer, r: Rect, app: &mut App, tray: &ComposerTray, pal: &Pal) {
+    if r.height == 0 || r.width < 12 {
+        return;
+    }
+    let bg = mix(pal.ground, pal.wall, 0.45);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(r, base);
+    let bar = if tray.show_procs { pal.signal } else { pal.haze };
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.x, y, "▎", base.fg(bar));
+    }
+    let x = r.x + 2;
+    let width = r.width.saturating_sub(4);
+    if width == 0 {
+        return;
+    }
+    let mut y = r.y;
+    let rt = &app.threads[tray.root];
+    if tray.show_procs && y < r.bottom() {
+        let head = if rt.procs.len() == 1 {
+            "running".to_string()
+        } else {
+            format!("running · {}", rt.procs.len())
+        };
+        buf.set_string(x, y, fit(&head, width as usize), base.fg(pal.dim));
+        y += 1;
+        for (key, cmd, since) in rt.procs.iter().take(tray.proc_cap) {
+            if y >= r.bottom() { break; }
+            let elapsed = clock(since.elapsed().as_secs());
+            let stop_lbl = " ■ ";
+            let stop_w = stop_lbl.width() as u16;
+            let time_txt = format!("{elapsed}  ");
+            let cmd_room = width.saturating_sub(2 + time_txt.width() as u16 + stop_w + 1) as usize;
+            buf.set_string(x, y, "◌ ", base.fg(pal.beacon));
+            buf.set_string(x + 2, y, &time_txt, base.fg(pal.dim));
+            buf.set_string(x + 2 + time_txt.width() as u16, y, fit(cmd, cmd_room), base.fg(pal.ink));
+            let sx = x + width.saturating_sub(stop_w);
+            buf.set_string(sx, y, stop_lbl, base.fg(pal.dim));
+            app.hits.push((Rect::new(sx, y, stop_w, 1), Hit::StopProc(tray.root, key.clone())));
+            y += 1;
+            if tray.proc_tails && y < r.bottom() {
+                if let Some((_, last)) = rt.proc_tail.get(key).filter(|l| !l.1.is_empty()) {
+                    buf.set_string(x + 2, y, fit(&format!("› {last}"), width.saturating_sub(2) as usize), base.fg(pal.dim));
+                    y += 1;
+                }
+            }
+        }
+        if rt.procs.len() > tray.proc_cap && y < r.bottom() {
+            buf.set_string(x, y, fit(&format!("+{} more running", rt.procs.len() - tray.proc_cap), width as usize), base.fg(pal.dim));
+            y += 1;
+        }
+        if tray.gap && y < r.bottom() {
+            y += 1;
+        }
+    }
+    if tray.show_files && y < r.bottom() {
+        let turn = rt.base.is_some() && !app.rail_all;
+        let (fa, fd) = rt.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+        let count = rt.files.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        let hy = y;
+        buf.set_string(x, hy, "edited", base.fg(pal.dim));
+        let stat = format!("+{fa}");
+        let sx = x + 7;
+        buf.set_string(sx, hy, &stat, base.fg(pal.ok));
+        let dx = sx + stat.width() as u16 + 1;
+        let del = format!("−{fd}");
+        buf.set_string(dx, hy, &del, base.fg(pal.ember));
+        let cx = dx + del.width() as u16 + 1;
+        let cnt = format!("· {count} {noun}");
+        let after = if cx + cnt.width() as u16 <= x + width {
+            buf.set_string(cx, hy, &cnt, base.fg(pal.dim));
+            cx + cnt.width() as u16 + 1
+        } else {
+            dx + del.width() as u16 + 1
+        };
+        let mut rx = x + width;
+        let open_lbl = "diff ↗";
+        let ow = open_lbl.width() as u16;
+        if rx >= after + ow {
+            rx -= ow;
+            buf.set_string(rx, hy, open_lbl, base.fg(pal.dim));
+            app.hits.push((Rect::new(rx, hy, ow, 1), Hit::Run("diff".into())));
+            if rt.base.is_some() {
+                let mode = if turn { "this turn ▾" } else { "uncommitted ▾" };
+                let mode = if rx >= after + mode.width() as u16 + 2 { mode } else if turn { "turn ▾" } else { "all ▾" };
+                let mw = mode.width() as u16;
+                if rx >= after + mw + 2 {
+                    rx -= mw + 2;
+                    buf.set_string(rx, hy, mode, base.fg(pal.dim));
+                    app.hits.push((Rect::new(rx, hy, mw, 1), Hit::Run("rail".into())));
+                }
+            }
+        }
+        y += 1;
+        for (path, a, d) in rt.files.iter().take(tray.file_cap) {
+            if y >= r.bottom() { break; }
+            let who = crate::app::touched_by(rt, path);
+            let mut gx = x;
+            let mut gw = 0usize;
+            for (k, role) in who.iter().take(2) {
+                let g = match role { 1 => "⤷", 2 => "⑂", 3 => "⇢", _ => agent_mark(k, false, 0) };
+                buf.set_string(gx, y, g, base.fg(pal.hue(k)));
+                let w = g.width();
+                gx += w as u16;
+                gw += w;
+            }
+            if gw == 0 {
+                buf.set_string(x, y, "·", base.fg(pal.haze));
+            }
+            let nums = format!("+{a} −{d}");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let dir = path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
+            let room = (width as usize).saturating_sub(3 + nums.width() + 1);
+            let nx = x + 3.max(gw as u16 + 1);
+            let nm = fit(name, room);
+            buf.set_string(nx, y, &nm, base.fg(pal.ink));
+            if !dir.is_empty() && nm.width() + 2 < room {
+                buf.set_string(nx + nm.width() as u16 + 1, y, fit(dir, room - nm.width() - 1), base.fg(pal.haze));
+            }
+            let ax = x + width.saturating_sub(nums.width() as u16);
+            let pa = format!("+{a}");
+            buf.set_string(ax, y, &pa, base.fg(mix(pal.ok, pal.dim, 0.3)));
+            buf.set_string(ax + pa.width() as u16 + 1, y, format!("−{d}"), base.fg(mix(pal.ember, pal.dim, 0.3)));
+            app.hits.push((Rect::new(x, y, width, 1), Hit::Run(format!("file {path}"))));
+            y += 1;
+        }
+        if rt.files.len() > tray.file_cap && y < r.bottom() {
+            buf.set_string(x, y, fit(&format!("+{} more · open all", rt.files.len() - tray.file_cap), width as usize), base.fg(pal.dim));
+            app.hits.push((Rect::new(x, y, width, 1), Hit::Run("diff".into())));
+        }
+    }
+}
+
 fn sheet_has_work(app: &App) -> bool {
     let root = app.root_of(app.focus);
     let r = &app.threads[root];
-    if !r.files.is_empty() || !r.procs.is_empty() || r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
+    if r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
         return true;
     }
-    // Side chats stay listed; a subagent keeps the column only while it runs.
     let id = r.meta.id;
     app.threads.iter().any(|t| t.meta.parent == Some(id) && (t.meta.lane.is_none() || t.busy))
 }
@@ -1463,104 +1688,16 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
     let width = r.width.saturating_sub(5);
     let mut y = r.y + 1;
     let mut hits = Vec::new();
-    // Small buttons at a row's right end; pushed after the row hits so they win.
     let mut extra: Vec<(Rect, Hit)> = Vec::new();
     let stop_at = |y: u16| Rect::new(x + width.saturating_sub(1), y, 1, 1);
     let head = base.fg(pal.dim);
     let t = &app.threads[root];
-    // Changes first: git says what changed, kiln says who changed it.
-    if !t.files.is_empty() {
-        let turn = t.base.is_some() && !app.rail_all;
-        let (fa, fd) = t.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
-        let mode = if turn { "this turn ▾" } else if t.base.is_some() { "uncommitted ▾" } else { "uncommitted" };
-        let hy = y;
-        buf.set_string(x, hy, "changes", head);
-        let stat = format!("+{fa}");
-        let sx = x + 8;
-        buf.set_string(sx, hy, &stat, base.fg(pal.ok));
-        let dx = sx + stat.width() as u16 + 1;
-        let del = format!("−{fd}");
-        buf.set_string(dx, hy, &del, base.fg(pal.ember));
-        let after = dx + del.width() as u16 + 1;
-        let mode = if after + mode.width() as u16 <= x + width { mode } else if turn { "turn ▾" } else if t.base.is_some() { "all ▾" } else { "all" };
-        let mx = x + width.saturating_sub(mode.width() as u16);
-        // Without a turn baseline (after a relaunch) there is only one view: no toggle.
-        if mx >= after && t.base.is_some() {
-            buf.set_string(mx, hy, mode, base.fg(pal.dim));
-            hits.push((Rect::new(mx, hy, mode.width() as u16, 1), Hit::Run("rail".into())));
-        }
-        y += 1;
-        let room_kind = t.meta.kind.clone();
-        let mut legend: Vec<(String, Color, String)> = Vec::new();
-        let cap = 12usize;
-        for (path, a, d) in t.files.iter().take(cap) {
-            if y >= r.bottom() { break; }
-            let who = crate::app::touched_by(t, path);
-            let mut marks: Vec<Span> = Vec::new();
-            for (k, role) in who.iter().take(2) {
-                let g = match role { 1 => "⤷", 2 => "⑂", 3 => "⇢", _ => agent_mark(k, false, 0) };
-                let c = pal.hue(k);
-                let what = match role { 1 => "subagent", 2 => "side chat", 3 => "helper", _ => k.name() }.to_string();
-                if !legend.iter().any(|l| l.0 == g && l.1 == c) {
-                    legend.push((g.to_string(), c, what));
-                }
-                marks.push(Span::styled(g.to_string(), base.fg(c)));
-            }
-            let _ = &room_kind;
-            let gw: usize = marks.iter().map(|m| m.content.width()).sum();
-            let mut gx = x;
-            for m in &marks {
-                buf.set_string(gx, y, m.content.as_ref(), m.style);
-                gx += m.content.width() as u16;
-            }
-            if marks.is_empty() {
-                buf.set_string(x, y, "·", base.fg(pal.haze));
-            }
-            let nums = format!("+{a} −{d}");
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let dir = path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
-            let room = (width as usize).saturating_sub(3 + nums.width() + 1);
-            let nx = x + 3.max(gw as u16 + 1);
-            let nm = fit(name, room);
-            buf.set_string(nx, y, &nm, base.fg(pal.ink));
-            if !dir.is_empty() && nm.width() + 2 < room {
-                buf.set_string(nx + nm.width() as u16 + 1, y, fit(dir, room - nm.width() - 1), base.fg(pal.haze));
-            }
-            let ax = x + width.saturating_sub(nums.width() as u16);
-            let pa = format!("+{a}");
-            buf.set_string(ax, y, &pa, base.fg(mix(pal.ok, pal.dim, 0.3)));
-            buf.set_string(ax + pa.width() as u16 + 1, y, format!("−{d}"), base.fg(mix(pal.ember, pal.dim, 0.3)));
-            hits.push((Rect::new(x, y, width, 1), Hit::Run(format!("file {path}"))));
-            y += 1;
-        }
-        if t.files.len() > cap {
-            if y < r.bottom() {
-                buf.set_string(x, y, format!("{} more · open all", t.files.len() - cap), base.fg(pal.dim));
-                hits.push((Rect::new(x, y, width, 1), Hit::Run("diff".into())));
-                y += 1;
-            }
-        }
-        if !legend.is_empty() && y < r.bottom() {
-            let mut lx = x;
-            for (g, c, what) in &legend {
-                let piece = format!("{g} {what}  ");
-                if lx > x && lx + piece.width() as u16 > x + width {
-                    y += 1;
-                    lx = x;
-                    if y >= r.bottom() { break; }
-                }
-                buf.set_string(lx, y, g, base.fg(*c));
-                buf.set_string(lx + g.width() as u16 + 1, y, what.as_str(), base.fg(pal.haze));
-                lx += piece.width() as u16;
-            }
-            y += 1;
-        }
-        y += 1;
-    }
+    let close_rect = (r.height > 1 && width >= 4).then(|| Rect::new(x + width - 3, r.y + 1, 3, 1));
     let mut line = |label: &str, style: Style, action: Option<Hit>| -> u16 {
         if y >= r.bottom() { return u16::MAX; }
-        buf.set_string(x, y, fit(label, width as usize), style);
-        if let Some(action) = action { hits.push((Rect::new(x,y,width,1), action)); }
+        let max_w = if y == r.y + 1 && close_rect.is_some() { width.saturating_sub(4) } else { width };
+        buf.set_string(x, y, fit(label, max_w as usize), style);
+        if let Some(action) = action { hits.push((Rect::new(x,y,max_w,1), action)); }
         y += 1;
         y - 1
     };
@@ -1601,20 +1738,6 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
         }
         line("", base, None);
     }
-    let procs = &app.threads[root].procs;
-    if !procs.is_empty() {
-        line("processes", head, None);
-        for (key, cmd, since) in procs.iter().take(6) {
-            let row = line(&format!("◌ {}  {}", clock(since.elapsed().as_secs()), cmd), base, Some(Hit::Run("open".into())));
-            if row != u16::MAX {
-                extra.push((stop_at(row), Hit::StopProc(root, key.clone())));
-            }
-            if let Some((_, last)) = app.threads[root].proc_tail.get(key).filter(|l| !l.1.is_empty()) {
-                line(&format!("  › {last}"), base.fg(pal.dim), None);
-            }
-        }
-        line("", base, None);
-    }
     let sides: Vec<usize> = lanes.iter().copied().filter(|&j| app.threads[j].meta.lane.is_none()).collect();
     if !sides.is_empty() {
         line("side chats", head, None);
@@ -1624,12 +1747,16 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
         }
         line("+ another side chat", base.fg(pal.dim), Some(Hit::Run("side".into())));
     }
-    app.sheet_clock = !app.threads[root].procs.is_empty();
+    app.sheet_clock |= !app.threads[root].procs.is_empty();
     for (r, _) in &extra {
         buf.set_string(r.x, r.y, "■", base.fg(pal.dim));
     }
     app.hits.extend(hits);
     app.hits.extend(extra);
+    if let Some(cr) = close_rect {
+        buf.set_string(cr.x, cr.y, " × ", Style::new().bg(pal.wall).fg(pal.dim));
+        app.hits.push((cr, Hit::RunSheet));
+    }
 }
 
 /// The empty panel: what can open beside this room, and the lanes it has.
@@ -1936,12 +2063,9 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let title = fit(&t.meta.title, (header.width as usize * 2 / 5).clamp(12, 40));
     buf.set_string(x, header.y, &title, title_st);
     x += title.width() as u16 + 2;
-    let mut meta = vec![t.meta.kind.name().to_string()];
+    let mut meta: Vec<String> = Vec::new();
     if t.asleep {
         meta.push("asleep".into());
-    }
-    if let Some(m) = &t.meta.model {
-        meta.push(m.clone());
     }
     if let Some(b) = &t.meta.branch {
         meta.push(format!("⑂ {b}"));
@@ -1949,12 +2073,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     if t.meta.bili {
         meta.push("bili".into());
     }
-    // Right side, most useful first; each group shows only if it still leaves
-    // the title and kind readable.
     let mut groups: Vec<Vec<Span>> = Vec::new();
-    if let (Some(p), false) = (&t.pace, t.busy) {
-        groups.push(vec![Span::styled(format!(" {p} "), hs.fg(pal.dim))]);
-    }
     if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
         let pct = (used * 100 / size).min(100);
         let cells = 8usize;
@@ -2012,7 +2131,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         lead.push(("octopus".into(), hs.fg(pal.ok), Hit::Run("octopus".into())));
     }
     let lead_w: usize = lead.iter().map(|l| l.0.width()).sum::<usize>() + lead.len().saturating_sub(1) * 2;
-    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 6 + lead_w;
+    let keep = (x as usize - header.x as usize) + lead_w + 4;
     let mut right: Vec<Span> = Vec::new();
     let mut rw = 0usize;
     let mut spend_w = None;
@@ -2037,17 +2156,12 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         (header.right().saturating_sub(x) as usize).saturating_sub(rw + 2).min(10),
     );
     let meta = fit(&meta.join(" · "), room);
-    let mut mx = x;
-    let kind_name = t.meta.kind.name();
-    if let Some(rest) = meta.strip_prefix(kind_name) {
-        buf.set_string(mx, header.y, kind_name, hs.fg(mix(hue, pal.ink, 0.35)));
-        mx += kind_name.width() as u16;
-        buf.set_string(mx, header.y, rest, hs.fg(pal.dim));
-    } else {
-        buf.set_string(mx, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
+    if !meta.is_empty() {
+        buf.set_string(x, header.y, &meta, hs.fg(pal.dim));
     }
     let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.hits.push((Rect::new(x, header.y, meta.width() as u16, 1), Hit::Key(ctrl_p)));
+    let head_end = if meta.is_empty() { header.x + 3 + title.width() as u16 } else { x + meta.width() as u16 };
+    app.hits.push((Rect::new(header.x + 3, header.y, head_end.saturating_sub(header.x + 3), 1), Hit::Key(ctrl_p)));
     if let Some(w) = spend_w {
         app.hits.push((Rect::new(header.right() - rw as u16 - 1, header.y, w as u16, 1), Hit::Run("cost".into())));
     }
@@ -2325,7 +2439,7 @@ struct Reading {
 }
 
 const GUTTER: u16 = 11;
-const MEASURE: u16 = 96;
+const MEASURE: u16 = 107;
 
 fn reading(body: Rect) -> Reading {
     // One column on the right stays free for the scrollbar.
@@ -6448,8 +6562,8 @@ mod tests {
     #[test]
     fn reading_column_is_centred_and_capped() {
         let r = reading(Rect::new(0, 0, 200, 10));
-        assert_eq!(r.gutter + r.text, 107);
-        assert_eq!(r.x, 1 + (198 - 107) / 2);
+        assert_eq!(r.gutter + r.text, 118);
+        assert_eq!(r.x, 1 + (198 - 118) / 2);
         let n = reading(Rect::new(0, 0, 50, 10));
         assert_eq!(n.gutter, 0);
         assert_eq!(n.text, 46);
@@ -7237,6 +7351,15 @@ new file mode 100644
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(box_r.x + 2, box_r.y)].symbol(), "›");
         assert_eq!(buf[(box_r.x + 4, box_r.y)].symbol(), "h");
+        let you_row = (0..box_r.y).find(|&y| {
+            let line: String = (0..114).map(|x| buf[(x, y)].symbol()).collect();
+            line.contains("you") && line.contains("Hi")
+        }).expect("user turn row");
+        let you_x = (0..114).find(|&x| buf[(x, you_row)].symbol() == "y").unwrap();
+        assert!(you_x < box_r.x, "gutter label should sit left of textbox: {you_x} vs {}", box_r.x);
+        assert_eq!(buf[(box_r.x, you_row)].symbol(), " ");
+        assert_eq!(buf[(box_r.x + 2, you_row)].symbol(), "H");
+        assert_eq!(buf[(box_r.right() - 1, you_row - 1)].symbol(), "▄");
     }
 
     #[tokio::test]
@@ -7415,7 +7538,7 @@ new file mode 100644
             Color::Indexed(crate::theme::to_256(0xF3, 0xE6, 0xD4))
         };
         assert!(!buf[(0, y1)].modifier.contains(Modifier::REVERSED));
-        assert_ne!(buf[(0, y1)].fg, plate_ink);
+        assert!(!(buf[(0, y1)].fg == plate_ink && buf[(0, y1)].bg == buf[(x1, y1)].bg));
         assert!(!buf[(bounds.x.saturating_sub(1), y2)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(bounds.right(), y1)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(x1, y1)].modifier.contains(Modifier::REVERSED));
@@ -7930,6 +8053,284 @@ new file mode 100644
         let buf = terminal.backend().buffer();
         let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("feature/renamed"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn composer_tray_shows_procs_then_edited_files_without_opening_right_sidebar() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(p.join("main.rs"), "fn main() {}
+").unwrap();
+        run_git(&["add", "main.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), p.to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Room".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: p.to_path_buf(),
+            branch: Some("main".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        let mut thread = Thread::new(meta, vec![Block::User("edit main.rs".into())], true);
+        thread.rail_seen = true;
+        thread.busy = true;
+        thread.procs.push(("p1".into(), "cargo test --quiet".into(), std::time::Instant::now()));
+        thread.proc_tail.insert("p1".into(), (None, "running 12 tests".into()));
+        thread.files = vec![("main.rs".into(), 3, 1)];
+        app.threads.push(thread);
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!sheet_has_work(&app));
+        assert!(app.sheet_clock);
+        let pane_w_running = app.panes[0].0.width;
+        let composer_y = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(r.y)).unwrap();
+        let stop_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::StopProc(0, k) if k == "p1").then_some(*r)).expect("stop button above composer");
+        assert!(stop_hit.y < composer_y);
+        let buf = terminal.backend().buffer();
+        let screen_running: String = (0..34).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(screen_running.contains("cargo test --quiet"), "{screen_running}");
+        assert!(screen_running.contains("running 12 tests"), "{screen_running}");
+        assert!(!screen_running.contains("edited"), "{screen_running}");
+
+        app.threads[0].procs.clear();
+        app.threads[0].proc_tail.clear();
+        app.threads[0].busy = false;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!sheet_has_work(&app));
+        assert!(!app.sheet_clock);
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+        let buf = terminal.backend().buffer();
+        let screen_done: String = (0..34).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(!screen_done.contains("cargo test --quiet"), "{screen_done}");
+        assert!(screen_done.contains("edited +3 −1"), "{screen_done}");
+        assert!(screen_done.contains("main.rs"), "{screen_done}");
+        let file_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(c) if c == "file main.rs").then_some(*r)).expect("edited file row hit");
+        let composer_y_done = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(r.y)).unwrap();
+        assert!(file_hit.y < composer_y_done);
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file_hit.x + 1,
+            row: file_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::Diff { .. }));
+        assert_eq!(app.diff_jump.as_deref(), Some("main.rs"));
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let chat_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Chat)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chat_tab.x + 1,
+            row: chat_tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.threads[0].meta.drive = Some(crate::drive::Drive::Goal {
+            text: "keep going".into(),
+            check: None,
+            turns: 1,
+            budget: 8,
+            status: "running".into(),
+            paused: false,
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(sheet_has_work(&app));
+        assert!(app.sheet_hidden);
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+
+        let open_sheet = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::RunSheet).then_some(*r)).expect("open run sheet button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: open_sheet.x + 1,
+            row: open_sheet.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.sheet_hidden);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.panes[0].0.width < pane_w_running);
+
+        let close_sheet = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::RunSheet).then_some(*r)).expect("run sheet close button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: close_sheet.x + 1,
+            row: close_sheet.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.sheet_hidden);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+    }
+
+    #[tokio::test]
+    async fn slash_menu_matches_composer_width_and_shows_full_descriptions() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Slash".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("hi".into())], true));
+        app.welcome = false;
+        app.scenery = false;
+        app.side_hidden = true;
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let composer = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(*r)).unwrap();
+        let first_row = app.menu_rows.first().expect("slash menu rows").0;
+        assert_eq!(first_row.x, composer.x + 1);
+        assert_eq!(first_row.width, composer.width - 2);
+        let buf = terminal.backend().buffer();
+        let bottom_border_y = composer.y - 2;
+        assert_eq!(buf[(composer.x, bottom_border_y)].symbol(), "╰");
+        assert_eq!(buf[(composer.right() - 1, bottom_border_y)].symbol(), "╯");
+        let rendered: String = (0..32).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(rendered.contains("organize chats or open a chat in a project"), "{rendered}");
+        assert!(rendered.contains("open a side chat, on this agent or another"), "{rendered}");
+        assert!(rendered.contains("branch this conversation, on this agent or another"), "{rendered}");
+        assert!(rendered.contains("pass this conversation to another agent"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn new_chat_keeps_left_sidebar_open_and_right_column_closed() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("/tmp"), tx, None);
+        assert!(!app.side_hidden);
+        assert!(app.sheet_hidden);
+        for c in "/new agy".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!app.side_hidden);
+        assert!(app.sheet_hidden);
+        assert!(!app.threads.is_empty());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::NewMenu)));
+    }
+
+    #[tokio::test]
+    async fn room_header_omits_pace_agent_and_model_names() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let mut meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Header".into(),
+            kind: crate::provider::Kind::Agy,
+            model: Some("Gemini 4 Hydrogen".into()),
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: Some("main".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        meta.spend = 0.25;
+        let mut thread = Thread::new(meta, vec![Block::User("hi".into())], true);
+        thread.pace = Some("first word 0.8s · ~45 tok/s".into());
+        thread.ctx = Some((20, 100));
+        app.threads.push(thread);
+
+        let area = Rect::new(0, 0, 140, 12);
+        let mut buf = Buffer::empty(area);
+        draw_pane(&mut buf, area, &mut app, 0, true, Tabs::Chip, &pal);
+        let header: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header.contains("Header"), "{header}");
+        assert!(header.contains("⑂ main"), "{header}");
+        assert!(header.contains("$0.25"), "{header}");
+        assert!(header.contains("ctx"), "{header}");
+        assert!(!header.contains("agy"), "{header}");
+        assert!(!header.contains("Gemini 4 Hydrogen"), "{header}");
+        assert!(!header.contains("first word"), "{header}");
+        assert!(!header.contains("tok/s"), "{header}");
     }
 }
 

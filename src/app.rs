@@ -66,6 +66,7 @@ pub enum Hit {
     RoomAct(usize),
     /// Toggle the rooms sidebar.
     Sidebar,
+    RunSheet,
     /// The side panel's + (its Open list) and × (close it).
     DockNew,
     DockClose,
@@ -1129,6 +1130,7 @@ pub struct App {
     pub rekindle_at: Option<Instant>,
     /// The rooms sidebar, hidden with ⌘B / ctrl-b.
     pub side_hidden: bool,
+    pub sheet_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
     pub branch_menu: Option<BranchMenu>,
@@ -1444,6 +1446,7 @@ impl App {
             entrance_at: None,
             rekindle_at: None,
             side_hidden: false,
+            sheet_hidden: true,
             room_menu: None,
             branch_menu: None,
             branches_dropdown: None,
@@ -5802,6 +5805,9 @@ impl App {
         // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
         if t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
             t.live = None;
+            if !self.rail_all {
+                t.files.clear();
+            }
             let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
             tokio::task::spawn_blocking(move || {
                 if let Ok(tree) = git::snapshot(&dir) {
@@ -11630,6 +11636,7 @@ impl App {
             Hit::FolderToggle(id) => self.toggle_folder(id),
             Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
+            Hit::RunSheet => self.sheet_hidden = !self.sheet_hidden,
             Hit::DockNew => self.open_dock(),
             Hit::WorkspaceTab(tab) => self.select_workspace_tab(tab),
             Hit::DockTab(i) => {
@@ -13404,6 +13411,7 @@ mod tests {
             entrance_at: None,
             rekindle_at: None,
             side_hidden: false,
+            sheet_hidden: true,
             room_menu: None,
             branch_menu: None,
             branches_dropdown: None,
