@@ -150,6 +150,8 @@ pub enum Hit {
     Range(usize),
     /// Remove the composer's nth attachment.
     Unattach(usize),
+    PreviewImage(String),
+    CloseImagePopup,
     /// Take room's last queued message back into the composer.
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
@@ -951,6 +953,12 @@ pub struct BranchMenu {
     pub mode: BranchMenuMode,
 }
 
+pub struct ImagePopup {
+    pub name: String,
+    pub area: Option<Rect>,
+    pub res: Result<crate::explorer::Picture, String>,
+}
+
 pub struct BranchesDropdown {
     pub x: u16,
     pub y: u16,
@@ -1135,6 +1143,7 @@ pub struct App {
     pub room_menu: Option<RoomMenu>,
     pub branch_menu: Option<BranchMenu>,
     pub branches_dropdown: Option<BranchesDropdown>,
+    pub image_popup: Option<ImagePopup>,
     /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
     pub dock_keys: bool,
     pub dock_sel: usize,
@@ -1450,6 +1459,7 @@ impl App {
             room_menu: None,
             branch_menu: None,
             branches_dropdown: None,
+            image_popup: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -9183,6 +9193,9 @@ impl App {
         if let Some((r, _)) = self.menu_rows.iter().find(|(r, _)| inside(r)) {
             return Some(*r);
         }
+        if self.image_popup.is_some() {
+            return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseImagePopup)).map(|(r, _)| *r);
+        }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
         (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard)).then_some(*r)
@@ -9263,6 +9276,25 @@ impl App {
                     return;
                 }
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+                if self.image_popup.is_some() {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let on_close = self.hits.iter().rev().any(|(r, h)| matches!(h, Hit::CloseImagePopup) && hit(r));
+                            let outside = self.image_popup.as_ref().and_then(|p| p.area).is_some_and(|r| !hit(&r));
+                            if on_close || outside {
+                                self.image_popup = None;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            if self.image_popup.as_ref().and_then(|p| p.area).is_some_and(|r| !hit(&r)) {
+                                self.image_popup = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
                 match (m.kind, on_menu) {
                     (MouseEventKind::Drag(MouseButton::Left), Some(k)) if k >= menu::EFFORT => {
@@ -9617,6 +9649,26 @@ impl App {
 
     /// Attach files to the next message. The first document among them opens in the
     /// Docs reader too, so you can look at what you are asking about.
+    pub fn open_image_popup(&mut self, path: &str) {
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.focused().map(|t| t.meta.cwd.join(p)).unwrap_or_else(|| self.cwd.join(p))
+        };
+        let name = full.file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
+        let under = match self.pal.wall {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [23, 24, 27],
+        };
+        let res = crate::explorer::load_picture(&full, under);
+        self.image_popup = Some(ImagePopup {
+            name,
+            area: None,
+            res,
+        });
+    }
+
     pub fn attach_files(&mut self, files: Vec<String>) {
         let files: Vec<String> = files.into_iter().filter(|f| !self.attach.contains(f)).collect();
         if files.is_empty() {
@@ -9692,6 +9744,18 @@ impl App {
         }
         if self.secret_for.is_some() {
             return self.secret_key(k);
+        }
+        if self.image_popup.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.image_popup = None;
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit = true;
+                }
+                _ => {}
+            }
+            return;
         }
         if self.copy_key(k) {
             return;
@@ -11790,6 +11854,8 @@ impl App {
                     self.attach.remove(k);
                 }
             }
+            Hit::PreviewImage(path) => self.open_image_popup(&path),
+            Hit::CloseImagePopup => self.image_popup = None,
             Hit::Unqueue(i) => {
                 if let Some((text, images)) = self.threads.get_mut(i).and_then(|t| t.queue.pop()) {
                     self.set_focus(i);
@@ -13415,6 +13481,7 @@ mod tests {
             room_menu: None,
             branch_menu: None,
             branches_dropdown: None,
+            image_popup: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,

@@ -243,7 +243,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             f.buffer_mut().set_style(button, Style::new().fg(pal.ink).bg(mix(pal.wall,pal.beacon,progress*0.24)).add_modifier(Modifier::BOLD));
         }
     }
-    if let Some(c) = cursor {
+    if app.image_popup.is_none()
+        && let Some(c) = cursor
+    {
         f.set_cursor_position(c);
     }
     if app.room_menu.is_some() {
@@ -261,6 +263,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
     }
     draw_video(f.buffer_mut(), area, app, &pal);
+    draw_image_popup(f.buffer_mut(), area, app, &pal);
     draw_update_overlay(f.buffer_mut(), area, app, &pal);
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
@@ -1379,6 +1382,11 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     if attach_h > 0 {
         let hits = draw_attach(buf, attach_r, &chips, attach.len(), pal);
         if live {
+            for (k, (x, y, label)) in chips.iter().enumerate() {
+                if crate::app::is_image(&attach[k]) {
+                    app.hits.push((Rect::new(attach_r.x + x, attach_r.y + y, label.width() as u16, 1), Hit::PreviewImage(attach[k].clone())));
+                }
+            }
             app.hits.extend(hits);
         }
     }
@@ -2113,9 +2121,6 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     let app_auto = app.auto_of(i);
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
-    if t.busy && t.meta.lane.is_none() {
-        lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
-    }
     if app_auto {
         lead.push(("⚡ full access".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
     } else if t.meta.lane.is_none() {
@@ -2337,6 +2342,10 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         let streaming = t.busy && k + 1 == n;
         // Code blocks in replies copy on click: count runs of code lines.
         let reply = matches!(t.blocks[k], Block::Assistant(_));
+        let image_path = match &t.blocks[k] {
+            Block::Image(path) => Some(path.clone()),
+            _ => None,
+        };
         let label = if spine { spine_label(&t.blocks, k, &who, hue, pal) } else { None };
         let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
@@ -2360,6 +2369,11 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
+            }
+            if let Some(path) = &image_path
+                && j == gap
+            {
+                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::PreviewImage(path.clone())));
             }
             y += 1;
         }
@@ -3355,6 +3369,85 @@ fn draw_video(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         }
     } else {
         buf.set_string(panel.x + 1, panel.y + 2, "opening\u{2026}", bg.fg(pal.dim));
+    }
+}
+
+fn draw_image_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(pop) = app.image_popup.as_mut() else { return };
+    if area.width < 14 || area.height < 6 {
+        pop.area = None;
+        return;
+    }
+    let max_w = area.width.saturating_sub(6).max(16).min(area.width);
+    let max_h = area.height.saturating_sub(4).max(6).min(area.height);
+    let inner_max_w = max_w.saturating_sub(4).max(8);
+    let inner_max_h = max_h.saturating_sub(3).max(1);
+    let (w, h, cols, dims) = match &mut pop.res {
+        Ok(pic) => {
+            let dims = pic.dims();
+            let (cols, lines) = pic.fit_lines(inner_max_w, inner_max_h);
+            let dim_txt = format!("  {}×{}", dims.0, dims.1);
+            let title_w = (pop.name.width() + dim_txt.width() + 10) as u16;
+            let w = (cols + 4).max(title_w.min(max_w)).clamp(20.min(max_w), max_w);
+            let h = (lines.len() as u16 + 3).clamp(5.min(max_h), max_h);
+            (w, h, cols, Some(dims))
+        }
+        Err(err) => {
+            let title_w = (pop.name.width() + 10) as u16;
+            let msg_w = (err.width() + 4) as u16;
+            let w = title_w.max(msg_w).clamp(24.min(max_w), max_w);
+            (w, 5.min(max_h), 0, None)
+        }
+    };
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let panel = Rect::new(x, y, w, h);
+    pop.area = Some(panel);
+    for yy in panel.top()..panel.bottom() {
+        for xx in panel.left()..panel.right() {
+            if let Some(c) = buf.cell_mut((xx, yy)) {
+                c.reset();
+            }
+        }
+    }
+    let bg = pal.wall;
+    let edge = mix(pal.ground, pal.ink, 0.28);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(panel, base);
+    let bar = |l: &str, mid: &str, rr: &str| format!("{l}{}{rr}", mid.repeat(panel.width.saturating_sub(2) as usize));
+    buf.set_string(panel.x, panel.y, bar("╭", "─", "╮"), base.fg(edge));
+    buf.set_string(panel.x, panel.bottom() - 1, bar("╰", "─", "╯"), base.fg(edge));
+    for yy in panel.y + 1..panel.bottom() - 1 {
+        buf.set_string(panel.x, yy, "│", base.fg(edge));
+        buf.set_string(panel.right() - 1, yy, "│", base.fg(edge));
+    }
+    let close_r = Rect::new(panel.right().saturating_sub(4), panel.y + 1, 3, 1);
+    let close_st = Style::new().bg(mix(bg, pal.ink, 0.14)).fg(pal.ink).add_modifier(Modifier::BOLD);
+    buf.set_string(close_r.x, close_r.y, " × ", close_st);
+    app.hits.push((close_r, Hit::CloseImagePopup));
+    let head_room = close_r.x.saturating_sub(panel.x + 3) as usize;
+    let dim_txt = dims.map(|(pw, ph)| format!("  {pw}×{ph}")).unwrap_or_default();
+    let name_room = head_room.saturating_sub(2 + dim_txt.width());
+    let head_name = format!("▣ {}", fit(&pop.name, name_room));
+    let hw = head_name.width() as u16;
+    buf.set_string(panel.x + 2, panel.y + 1, &head_name, base.add_modifier(Modifier::BOLD));
+    if !dim_txt.is_empty() && (hw as usize + dim_txt.width() <= head_room) {
+        buf.set_string(panel.x + 2 + hw, panel.y + 1, &dim_txt, base.fg(pal.dim));
+    }
+    let body_top = panel.y + 2;
+    let body_h = panel.bottom().saturating_sub(1).saturating_sub(body_top);
+    match &mut pop.res {
+        Ok(pic) => {
+            let (_, lines) = pic.fit_lines(inner_max_w, inner_max_h);
+            let img_x = panel.x + 2 + panel.width.saturating_sub(4 + cols) / 2;
+            let draw_w = cols.min(panel.width.saturating_sub(4));
+            for (row_i, line) in lines.iter().take(body_h as usize).enumerate() {
+                buf.set_line(img_x, body_top + row_i as u16, line, draw_w);
+            }
+        }
+        Err(err) => {
+            buf.set_string(panel.x + 2, body_top, fit(err, panel.width.saturating_sub(4) as usize), base.fg(pal.ember));
+        }
     }
 }
 
@@ -8317,6 +8410,7 @@ new file mode 100644
         let mut thread = Thread::new(meta, vec![Block::User("hi".into())], true);
         thread.pace = Some("first word 0.8s · ~45 tok/s".into());
         thread.ctx = Some((20, 100));
+        thread.busy = true;
         app.threads.push(thread);
 
         let area = Rect::new(0, 0, 140, 12);
@@ -8327,10 +8421,146 @@ new file mode 100644
         assert!(header.contains("⑂ main"), "{header}");
         assert!(header.contains("$0.25"), "{header}");
         assert!(header.contains("ctx"), "{header}");
+        assert!(!header.contains("■ stop"), "{header}");
         assert!(!header.contains("agy"), "{header}");
         assert!(!header.contains("Gemini 4 Hydrogen"), "{header}");
         assert!(!header.contains("first word"), "{header}");
         assert!(!header.contains("tok/s"), "{header}");
+    }
+
+    #[tokio::test]
+    async fn clicking_attached_or_sent_image_opens_preview_popup_and_closes_on_cross_outside_or_esc() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([220, 120, 40, 255]));
+        image::DynamicImage::ImageRgba8(img).save(&img_path).unwrap();
+        let path_str = img_path.to_string_lossy().into_owned();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), dir.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Images".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("look".into()), Block::Image(path_str.clone())], true));
+        app.welcome = false;
+        app.scenery = false;
+        app.attach = vec![path_str.clone()];
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let chip_hit = app.hits.iter().filter_map(|(r, h)| matches!(h, Hit::PreviewImage(p) if p == &path_str).then_some(*r))
+            .max_by_key(|r| r.y)
+            .expect("attached image chip preview hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip_hit.x + 1,
+            row: chip_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+        assert_eq!(app.attach.len(), 1);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let pop_area = app.image_popup.as_ref().unwrap().area.unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (pop_area.y..pop_area.bottom())
+            .map(|y| (pop_area.x..pop_area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(rendered.contains("shot.png"), "{rendered}");
+        assert!(rendered.contains("40×20"), "{rendered}");
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pop_area.x + 2,
+            row: pop_area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::CloseImagePopup).then_some(*r)).expect("popup close button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: close_btn.x + 1,
+            row: close_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_none());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let sent_hit = app.hits.iter().filter_map(|(r, h)| matches!(h, Hit::PreviewImage(p) if p == &path_str).then_some(*r))
+            .min_by_key(|r| r.y)
+            .expect("sent image block hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sent_hit.x + 1,
+            row: sent_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let pop_area = app.image_popup.as_ref().unwrap().area.unwrap();
+        let out_x = if pop_area.x > 0 { pop_area.x - 1 } else { pop_area.right() + 1 };
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: out_x,
+            row: pop_area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_none());
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sent_hit.x + 1,
+            row: sent_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.image_popup.is_none());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let unattach_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Unattach(0)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: unattach_btn.x + 1,
+            row: unattach_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.attach.is_empty());
+        assert!(app.image_popup.is_none());
     }
 }
 
