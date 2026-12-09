@@ -181,5 +181,5 @@ pub enum Msg {
     UpdateAvailable(crate::update::ReleaseInfo),
     /// In-app upgrade progress stage update.
     UpdateStage(crate::update::Stage),
-    Weather(Result<crate::weather::LiveWeather, String>),
+    Weather { query: Option<String>, result: Result<crate::weather::LiveWeather, String> },
 }

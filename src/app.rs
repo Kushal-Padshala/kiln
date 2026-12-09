@@ -26,11 +26,13 @@ pub const GLIDE_S: f32 = 0.62;
 pub const REKINDLE_S: f32 = 1.9;
 /// Seconds of a landscape toggle or switch crossfade.
 pub const SCENE_FADE_S: f32 = 0.45;
+const WEATHER_REFRESH: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
 struct SceneFade {
     at: Instant,
     from_scenery: bool,
+    from_pin: Option<u8>,
     from_look: crate::scene::Look,
 }
 
@@ -761,7 +763,7 @@ pub enum View {
         tid: ThreadId,
         text: String,
         scroll: usize,
-        cache: Option<(u16, Vec<Line<'static>>)>,
+        cache: Option<(u16, Vec<(usize, Line<'static>)>)>,
         mode: DiffMode,
         sel: usize,
         preview: bool,
@@ -1272,7 +1274,6 @@ pub struct App {
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
     pub scene_pin: Option<u8>,
-    pub weather_sync: bool,
     pub weather: Option<crate::weather::LiveWeather>,
     pub weather_loc: Option<String>,
     weather_at: Option<Instant>,
@@ -1420,9 +1421,6 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
-            weather_sync: std::env::var("KILN_SCENE").map_or(true, |v| {
-                v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
-            }),
             weather: None,
             weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
             weather_at: None,
@@ -1686,21 +1684,17 @@ impl App {
         let dt = now.duration_since(self.look_at).as_secs_f32().min(0.25);
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
-        let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
-        let weather_active = self.weather_sync && self.scene_pin.is_none();
-        let wind_step = if weather_active {
-            self.weather.as_ref().map_or(1.0, |w| {
-                let sw = w.to_scene_weather(unix_now());
-                let dir = if sw.wind_vx < -0.05 { -1.0 } else { 1.0 };
+        let live_scene = self.scenery && self.motion_ok && (working || self.last_input.elapsed() < Duration::from_secs(45));
+        self.look.weather = self.weather.as_ref()
+            .filter(|_| self.weather_sync())
+            .map(|w| w.to_scene_weather(unix_now()));
+        if live_scene {
+            let wind_step = self.look.weather.map_or(1.0, |w| {
+                let dir = if w.wind_vx < -0.05 { -1.0 } else { 1.0 };
                 dir * (0.4 + w.wind_kmh / 18.0).clamp(0.35, 2.6)
-            })
-        } else {
-            1.0
-        };
-        if working {
-            self.look.drift += dt * wind_step;
-        } else if live_scene {
-            self.look.drift += dt * 0.35 * wind_step;
+            });
+            self.look.drift += dt * wind_step * if working { 1.0 } else { 0.35 };
+            self.look.twinkle += dt;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1708,78 +1702,79 @@ impl App {
         if !working && (self.look.warm - target).abs() < 0.02 {
             self.look.warm = target;
         }
-        self.look.pan = self.focused().map_or(0.0, |t| t.shown);
-        // Every room gets its own landscape, picked from its id; the welcome
-        // screen previews the one the next room will get.
-        let id = if self.welcome || self.threads.is_empty() {
-            self.next_id
-        } else {
-            self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
-        };
-        self.look.twinkle = if self.welcome || live_scene { self.kiln_clock() } else { 0.0 };
-        let (v, seed) = crate::scene::for_room(id);
-        self.look.variant = self.scene_pin.unwrap_or(v);
-        self.look.seed = seed;
-        self.look.weather = if weather_active {
-            self.weather.as_ref().map(|w| w.to_scene_weather(unix_now()))
-        } else {
-            None
-        };
-        if !cfg!(test)
-            && self.scenery
-            && self.weather_sync
-            && self.scene_pin.is_none()
-            && !self.weather_in_flight
-            && self.weather_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
-        {
-            self.refresh_weather(false);
-        }
+        self.look = self.look_for(self.look, self.scene_pin, (!self.welcome).then_some(self.focus));
         if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
             self.scene_fade = None;
         }
     }
 
-    /// Active landscape look and reveal strength (0..1), including any live toggle/switch fade.
-    pub fn scene_paint(&self) -> Option<(crate::scene::Look, f32)> {
+    fn look_for(&self, mut look: crate::scene::Look, pin: Option<u8>, room: Option<usize>) -> crate::scene::Look {
+        let thread = room.and_then(|i| self.threads.get(i));
+        // The welcome previews the landscape that the next room will get.
+        let (variant, seed) = crate::scene::for_room(thread.map_or(self.next_id, |t| t.meta.id));
+        look.variant = pin.unwrap_or(variant);
+        look.seed = seed;
+        look.pan = thread.map_or(0.0, |t| t.shown);
+        look
+    }
+
+    /// This pane's landscape and reveal strength (0..1), including any toggle/switch fade.
+    pub fn scene_paint(&self, room: Option<usize>) -> Option<(crate::scene::Look, f32)> {
+        let look = self.look_for(self.look, self.scene_pin, room);
         if let Some(f) = self.scene_fade {
             let p = (f.at.elapsed().as_secs_f32() / SCENE_FADE_S).clamp(0.0, 1.0);
             if p < 1.0 {
+                let from = self.look_for(f.from_look, f.from_pin, room);
                 return match (f.from_scenery, self.scenery) {
-                    (false, true) => Some((self.look, crate::pix::ease(p))),
-                    (true, false) => Some((f.from_look, 1.0 - crate::pix::ease(p))),
+                    (false, true) => Some((look, crate::pix::ease(p))),
+                    (true, false) => Some((from, 1.0 - crate::pix::ease(p))),
                     (true, true) => {
                         if p < 0.5 {
-                            Some((f.from_look, 1.0 - crate::pix::ease(p * 2.0)))
+                            Some((from, 1.0 - crate::pix::ease(p * 2.0)))
                         } else {
-                            Some((self.look, crate::pix::ease((p - 0.5) * 2.0)))
+                            Some((look, crate::pix::ease((p - 0.5) * 2.0)))
                         }
                     }
                     (false, false) => None,
                 };
             }
         }
-        self.scenery.then_some((self.look, 1.0))
+        self.scenery.then_some((look, 1.0))
     }
 
     fn set_scene(&mut self, scenery: bool, pin: Option<u8>) {
         self.tick_look();
-        let (prev_scenery, prev_look) = (self.scenery, self.look);
+        let (prev_scenery, prev_pin, prev_look) = (self.scenery, self.scene_pin, self.look);
         self.scenery = scenery;
         self.scene_pin = pin;
         self.tick_look();
         if self.motion_ok
             && (prev_scenery != self.scenery
+                || prev_pin != self.scene_pin
                 || prev_look.variant != self.look.variant
                 || prev_look.seed != self.look.seed
                 || prev_look.weather != self.look.weather)
         {
-            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
+            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_pin: prev_pin, from_look: prev_look });
         }
     }
 
+    fn weather_sync(&self) -> bool {
+        self.scene_pin.is_none_or(crate::scene::is_landscape)
+    }
+
+    pub fn weather_refresh_in(&self) -> Option<Duration> {
+        (self.scenery && self.weather_sync() && !self.weather_in_flight).then(|| {
+            self.weather_at.map_or(Duration::ZERO, |t| WEATHER_REFRESH.saturating_sub(t.elapsed()))
+        })
+    }
+
     pub fn refresh_weather(&mut self, announce: bool) {
+        if cfg!(test) || !self.scenery || !self.weather_sync() {
+            return;
+        }
         self.weather_announce |= announce;
-        if cfg!(test) || !self.scenery || !self.weather_sync || self.weather_in_flight {
+        if self.weather_in_flight {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -1789,10 +1784,10 @@ impl App {
         self.weather_at = Some(Instant::now());
         let out = self.out.clone();
         let query = self.weather_loc.clone();
-        let cached = self.weather.as_ref().filter(|_| query.is_none()).map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
+        let cached = self.weather.as_ref().map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
         handle.spawn(async move {
-            let res = crate::weather::fetch(query, cached).await;
-            let _ = out.send(Msg::Weather(res));
+            let result = crate::weather::fetch(query.as_deref(), cached).await;
+            let _ = out.send(Msg::Weather { query, result });
         });
     }
 
@@ -5030,12 +5025,18 @@ impl App {
                     if *tid == id && *view_mode == mode && *shown != text {
                         let old = diff_targets(shown);
                         let path = old.get(*sel).map(|t| &t.path);
-                        let offset = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p))
-                            .map_or(0, |file| scroll.saturating_sub(file.line));
+                        let old_file = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p));
+                        let offset = old_file.map_or(0, |file| {
+                            let base = cache.as_ref().map_or(file.line, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
+                            scroll.saturating_sub(base)
+                        });
                         let next = diff_targets(&text);
                         if let Some((i, file)) = next.iter().enumerate().find(|(_, t)| t.kind == DiffKind::File && path == Some(&t.path)) {
                             *sel = i;
-                            *scroll = file.line + offset;
+                            let base = cache.as_ref()
+                                .filter(|_| old_file.is_some_and(|f| f.line == file.line))
+                                .map_or(file.line, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
+                            *scroll = base + offset;
                         } else {
                             *sel = 0;
                             *scroll = 0;
@@ -5162,19 +5163,27 @@ impl App {
                 self.update_stage = Some(st);
                 self.dirty = true;
             }
-            Msg::Weather(res) => {
+            Msg::Weather { query, result } => {
                 self.weather_in_flight = false;
+                if query != self.weather_loc {
+                    // A location change supersedes an in-flight fetch; its data
+                    // must never become the cached location for future refreshes.
+                    self.weather_at = None;
+                    return;
+                }
+                self.weather_at = Some(Instant::now());
                 let announce = std::mem::take(&mut self.weather_announce);
-                match res {
+                match result {
                     Ok(w) => {
                         let summary = w.summary();
                         let prev = self.look.weather;
                         self.weather = Some(w);
                         self.tick_look();
-                        if self.motion_ok && self.scenery && prev != self.look.weather {
+                        if self.motion_ok && self.scenery && prev.is_none() && self.look.weather.is_some() {
                             self.scene_fade = Some(SceneFade {
                                 at: Instant::now(),
                                 from_scenery: true,
+                                from_pin: self.scene_pin,
                                 from_look: crate::scene::Look { weather: prev, ..self.look },
                             });
                         }
@@ -7490,7 +7499,7 @@ impl App {
     }
 
     pub(crate) fn resolve_diff_jump(&mut self) {
-        let View::Diff { text, sel, scroll, preview, .. } = &mut self.view else { return };
+        let View::Diff { text, sel, scroll, cache, preview, .. } = &mut self.view else { return };
         if text == "looking at changes…" {
             return;
         }
@@ -7499,7 +7508,7 @@ impl App {
             t.kind == DiffKind::File && (t.path == path || t.rename_from.as_deref() == Some(path.as_str()))
         }) {
             *sel = idx;
-            *scroll = file.line;
+            *scroll = cache.as_ref().map_or(0, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
             *preview = true;
         }
     }
@@ -7785,12 +7794,12 @@ impl App {
     }
 
     fn diff_file_preview(&mut self, k: usize) {
-        if let View::Diff { text, sel, scroll, preview, confirm, .. } = &mut self.view {
+        if let View::Diff { text, sel, scroll, cache, preview, confirm, .. } = &mut self.view {
             let targets = diff_targets(text);
             if let Some(file) = targets.get(k).filter(|t| t.kind == DiffKind::File) {
                 *preview = !(*preview && targets.get(*sel).is_some_and(|t| t.path == file.path));
                 *sel = k;
-                *scroll = file.line;
+                *scroll = cache.as_ref().map_or(0, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
                 *confirm = false;
             }
         }
@@ -7815,7 +7824,7 @@ impl App {
             return;
         }
         self.diff_list_top = None;
-        if let View::Diff { sel, scroll, preview, confirm, .. } = &mut self.view {
+        if let View::Diff { sel, scroll, cache, preview, confirm, .. } = &mut self.view {
             *sel = (*sel).min(targets.len() - 1);
             if !*preview {
                 let is_file = |k: &usize| targets[*k].kind == DiffKind::File;
@@ -7829,7 +7838,8 @@ impl App {
                 *sel = (*sel + 1).min(targets.len() - 1);
             }
             *confirm = false;
-            let line = targets[*sel].line;
+            let raw_line = targets[*sel].line;
+            let line = cache.as_ref().map_or(raw_line, |(_, lines)| lines.partition_point(|(r, _)| *r < raw_line));
             if view_h > 0 {
                 if line < *scroll {
                     *scroll = line;
@@ -10656,8 +10666,11 @@ impl App {
                     .dot(crate::scene::preview_color(i as u8))
             })
             .collect();
-        let (weather_desc, weather_dot) = match &self.weather {
-            Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
+        let (weather_desc, weather_dot) = match self.weather.as_ref().filter(|_| self.weather_sync()) {
+            Some(w) => {
+                let status = if unix_now().saturating_sub(w.fetched_at) > WEATHER_REFRESH.as_secs() * 2 { "last known" } else { "live" };
+                (format!("{status} · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now())))
+            }
             None => (
                 self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to local weather".into()),
                 ratatui::style::Color::Rgb(106, 170, 224),
@@ -10665,7 +10678,7 @@ impl App {
         };
         v.push(Item::new("weather", weather_desc, Act::Run("scene weather".into())).dot(weather_dot));
         v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
-        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
+        v.push(Item::new("mix", "one landscape per room · live local sky", Act::Run("scene mix".into())));
         v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
         v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
         v
@@ -12535,13 +12548,13 @@ impl App {
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
                     self.set_scene(!self.scenery, self.scene_pin);
-                    if self.scenery && self.weather_sync && self.weather.is_none() {
+                    if self.scenery && self.weather_sync() && self.weather.is_none() {
                         self.refresh_weather(false);
                     }
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
                 } else if arg == "on" {
                     self.set_scene(true, self.scene_pin);
-                    if self.weather_sync && self.weather.is_none() {
+                    if self.weather_sync() && self.weather.is_none() {
                         self.refresh_weather(false);
                     }
                     self.say("landscape on");
@@ -12555,13 +12568,10 @@ impl App {
                         self.weather = None;
                         self.weather_at = None;
                     }
-                    self.weather_sync = true;
-                    self.set_scene(true, None);
-                    self.weather_at = None;
+                    let pin = self.scene_pin.filter(|&v| crate::scene::is_landscape(v));
+                    self.set_scene(true, pin);
                     self.refresh_weather(true);
-                    if let Some(w) = &self.weather {
-                        self.say(format!("weather: {}", w.summary()));
-                    } else if let Some(place) = &self.weather_loc {
+                    if let Some(place) = &self.weather_loc {
                         self.say(format!("syncing weather for {place}…"));
                     } else {
                         self.say("syncing local weather…");
@@ -12569,15 +12579,12 @@ impl App {
                 } else if arg == "next" {
                     self.tick_look();
                     let next = crate::scene::next_variant(self.look.variant);
-                    self.weather_sync = false;
                     self.set_scene(true, Some(next));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
-                    self.weather_sync = false;
                     self.set_scene(true, None);
-                    self.say("each room gets its own landscape");
+                    self.say("each room gets its own landscape with live local weather");
                 } else if let Some(v) = crate::scene::by_name(arg) {
-                    self.weather_sync = false;
                     self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
@@ -13473,7 +13480,6 @@ mod tests {
             pointer: None,
             scene_pin: None,
             scenery: false,
-            weather_sync: false,
             weather: None,
             weather_loc: None,
             weather_at: None,
@@ -15802,7 +15808,7 @@ index 111..222 100644
 
         app.input = "/scene".into();
         let bare = app.slash_data();
-        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "beach", "jungle", "city"] {
             let it = bare.items.iter().find(|it| it.label == name).unwrap_or_else(|| panic!("missing /scene swatch {name}"));
             assert!(it.dot.is_some(), "{name} has no colour");
         }
@@ -15811,7 +15817,7 @@ index 111..222 100644
 
         app.input = "/scene ".into();
         let data = app.slash_data();
-        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "beach", "jungle", "city", "next", "mix", "on", "off"] {
             assert!(data.items.iter().any(|it| it.label == name), "missing /scene completion {name}");
         }
 
@@ -15819,7 +15825,7 @@ index 111..222 100644
         assert!(app.scenery);
         assert_eq!(app.scene_pin, crate::scene::by_name("aurora"));
         assert!(app.art_moving());
-        assert!(app.scene_paint().is_some());
+        assert!(app.scene_paint(None).is_some());
 
         app.slash("scene next");
         assert_eq!(app.scene_pin, crate::scene::by_name("peaks"));
@@ -15833,7 +15839,7 @@ index 111..222 100644
         app.slash("scene off");
         assert!(!app.scenery);
         assert!(app.art_moving());
-        assert!(app.scene_paint().is_some());
+        assert!(app.scene_paint(None).is_some());
 
         app.slash("scene on");
         assert!(app.scenery);
@@ -15850,7 +15856,6 @@ index 111..222 100644
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
         app.scenery = true;
-        app.weather_sync = true;
         app.motion_ok = true;
 
         let live = crate::weather::LiveWeather {
@@ -15875,7 +15880,12 @@ index 111..222 100644
             sunset_secs: 17 * 3600,
             fetched_at: unix_now(),
         };
-        app.on_msg(Msg::Weather(Ok(live)));
+        app.weather_loc = Some("Binghamton".into());
+        app.weather_in_flight = true;
+        app.on_msg(Msg::Weather { query: None, result: Ok(live.clone()) });
+        assert!(app.weather.is_none(), "an obsolete request cannot populate the location cache");
+        assert_eq!(app.weather_refresh_in(), Some(Duration::ZERO));
+        app.on_msg(Msg::Weather { query: app.weather_loc.clone(), result: Ok(live) });
         assert!(app.look.weather.is_some());
         assert!(app.look.weather.unwrap().rain_intensity > 0.5);
 
@@ -15887,21 +15897,42 @@ index 111..222 100644
         assert!(weather_item.dot.is_some());
 
         app.slash("scene aurora");
-        assert!(!app.weather_sync);
+        assert!(!app.weather_sync());
         assert!(app.look.weather.is_none());
 
         app.slash("scene weather");
-        assert!(app.weather_sync);
+        assert!(app.weather_sync());
         assert!(app.scene_pin.is_none());
         assert!(app.look.weather.is_some());
 
-        let (v1, s1) = crate::scene::for_room(1);
-        let (v2, s2) = crate::scene::for_room(7);
-        assert_ne!((v1, s1), (v2, s2));
+        app.motion_ok = false;
+        app.scene_fade = None;
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "Left", None, None), Vec::new(), true));
+        app.threads.push(Thread::new(test_meta(2, "Right", None, None), Vec::new(), true));
+        app.threads[1].shown = 12.0;
+        app.tick_look();
+        let (left, _) = app.scene_paint(Some(0)).unwrap();
+        let (right, _) = app.scene_paint(Some(1)).unwrap();
+        assert_ne!(left.variant, right.variant);
+        assert_eq!(left.weather, right.weather);
+        assert_eq!(right.pan, 12.0);
+        app.slash("scene city");
+        let (pinned, _) = app.scene_paint(Some(0)).unwrap();
+        assert_eq!(crate::scene::name(pinned.variant), "city");
+        assert!(pinned.weather.is_some());
+        app.slash("scene mix");
+        assert_eq!(app.scene_paint(Some(0)).unwrap().0.variant, left.variant);
+        assert!(app.look.weather.is_some());
+        app.weather_at = Some(Instant::now() - WEATHER_REFRESH);
+        assert_eq!(app.weather_refresh_in(), Some(Duration::ZERO));
+        app.slash("scene off");
+        assert_eq!(app.weather_refresh_in(), None);
+        assert!(app.scene_paint(Some(0)).is_none());
 
         let default_app = App::new(Pal::night(), tmp.path().to_path_buf(), tx_unused(), None);
         if std::env::var_os("KILN_SCENE").is_none() {
-            assert!(default_app.weather_sync);
+            assert!(default_app.weather_sync());
         }
     }
 

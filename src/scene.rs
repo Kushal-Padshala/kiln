@@ -1,9 +1,6 @@
-//! The backdrop: a sky of clouds lit by a low sun, after a painted sunset.
-//! Two cloud layers drift at different speeds (parallax) as the transcript
-//! scrolls and while an agent works; the light marches through each cloud
-//! toward the sun, so edges glow gold and pink while bellies stay violet.
-//! The bottom of the frame sinks into the ground colour, so text and the
-//! composer always sit on dark.
+//! The backdrop: a room-specific landscape under a sky lit by local weather.
+//! Clouds drift in two layers; terrain pans with the transcript. The bottom
+//! of the frame fades into the terminal background beneath the composer.
 //!
 //! Drawn in half-block pixels with continuous colour (a fine ordered grain
 //! gives it a painted texture). When nothing moves, nothing is redrawn.
@@ -40,6 +37,7 @@ struct WeatherKey {
     fog: u8,
     storm: bool,
     temp: i8,
+    wind: u8,
     day: i8,
     evening: bool,
     sun_x: u8,
@@ -56,6 +54,7 @@ impl Weather {
             fog: (self.fog * 20.0).round() as u8,
             storm: self.storm,
             temp: self.temp_c.round().clamp(-60.0, 60.0) as i8,
+            wind: self.wind_kmh.round() as u8,
             day: (self.day_frac * 32.0).round().clamp(-32.0, 32.0) as i8,
             evening: self.is_evening,
             sun_x: (self.sun_x * 40.0).round() as u8,
@@ -74,8 +73,7 @@ pub struct Look {
     pub drift: f32,
     /// 0..1: how bright the sun burns (an agent at work warms it).
     pub warm: f32,
-    /// Which built-in sky, and the seed that shapes its clouds.
-    /// Each room derives both from its id, so every new chat gets its own.
+    /// Which backdrop and the seed that shapes it, both derived from the room id.
     pub variant: u8,
     pub seed: i32,
     /// Seconds for the stars' twinkle (held still unless something animates).
@@ -91,9 +89,17 @@ enum Mood {
     Storm,
     Night,
     Aurora,
+    Landscape(Terrain),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Terrain {
     Peaks,
     Dunes,
     Sea,
+    Beach,
+    Jungle,
+    City,
 }
 
 struct Preset {
@@ -109,19 +115,26 @@ struct Preset {
     mood: Mood,
 }
 
-const PRESETS: [Preset; 9] = [
+const PRESETS: [Preset; 12] = [
     Preset { name: "dusk", desc: "violet twilight and peach cloud rims", sky: [0x2A2656, 0x6858A6, 0xE69A7C, 0x463A74, 0xFFCB8C, 0xF2837A], sun_x: 0.52, cover: 0.62, stars: false, mood: Mood::Dusk },
     Preset { name: "dawn", desc: "soft blue morning and rose mist", sky: [0x1C2A58, 0x5876B4, 0xF0B9A2, 0x4F5A8C, 0xFFE4C4, 0xF6A4B2], sun_x: 0.30, cover: 0.55, stars: false, mood: Mood::Dawn },
     Preset { name: "ember", desc: "warm copper and glowing kiln embers", sky: [0x24162A, 0x642A46, 0xEE7438, 0x441E34, 0xFFB45E, 0xFF6848], sun_x: 0.68, cover: 0.64, stars: false, mood: Mood::Ember },
     Preset { name: "storm", desc: "slate thunderheads, lightning and rain", sky: [0x141A28, 0x323E58, 0x8A90A8, 0x283044, 0xC6CEE2, 0x98A6C6], sun_x: 0.42, cover: 0.78, stars: false, mood: Mood::Storm },
     Preset { name: "night", desc: "deep indigo sky, crescent moon and stars", sky: [0x0A0E1E, 0x18224A, 0x3C3C6C, 0x1A2042, 0x8A96C8, 0x6C7AB2], sun_x: 0.74, cover: 0.46, stars: true, mood: Mood::Night },
     Preset { name: "aurora", desc: "polar night with swaying northern lights", sky: [0x07131E, 0x0E3A4A, 0x3CE6B0, 0x13263E, 0x56F2BE, 0x8A78FF], sun_x: 0.48, cover: 0.44, stars: true, mood: Mood::Aurora },
-    Preset { name: "peaks", desc: "crisp alpine twilight over layered ridges", sky: [0x182442, 0x3A5886, 0xC9D8EE, 0x283B5E, 0xE6EEF8, 0x9EBEE8], sun_x: 0.36, cover: 0.52, stars: false, mood: Mood::Peaks },
-    Preset { name: "dunes", desc: "apricot desert sunset over rolling dunes", sky: [0x2C1820, 0x7A3C38, 0xF0A862, 0x4A2628, 0xFFD08C, 0xF48A5A], sun_x: 0.62, cover: 0.38, stars: false, mood: Mood::Dunes },
-    Preset { name: "sea", desc: "coastal cobalt sky and sunlit rolling surf", sky: [0x0B1F3A, 0x18527C, 0x6ECED8, 0x14385A, 0xA8EEEC, 0x74C8EA], sun_x: 0.28, cover: 0.48, stars: false, mood: Mood::Sea },
+    Preset { name: "peaks", desc: "crisp alpine twilight over layered ridges", sky: [0x182442, 0x3A5886, 0xC9D8EE, 0x283B5E, 0xE6EEF8, 0x9EBEE8], sun_x: 0.36, cover: 0.52, stars: false, mood: Mood::Landscape(Terrain::Peaks) },
+    Preset { name: "dunes", desc: "apricot desert sunset over rolling dunes", sky: [0x2C1820, 0x7A3C38, 0xF0A862, 0x4A2628, 0xFFD08C, 0xF48A5A], sun_x: 0.62, cover: 0.38, stars: false, mood: Mood::Landscape(Terrain::Dunes) },
+    Preset { name: "sea", desc: "coastal cobalt sky and sunlit rolling surf", sky: [0x0B1F3A, 0x18527C, 0x6ECED8, 0x14385A, 0xA8EEEC, 0x74C8EA], sun_x: 0.28, cover: 0.48, stars: false, mood: Mood::Landscape(Terrain::Sea) },
+    Preset { name: "beach", desc: "turquoise shallows and a curling tide line", sky: [0x224779, 0x4C91B2, 0xFFC998, 0x305879, 0xFFF3DC, 0xFFD2AD], sun_x: 0.28, cover: 0.34, stars: false, mood: Mood::Landscape(Terrain::Beach) },
+    Preset { name: "jungle", desc: "layered emerald canopy and towering palms", sky: [0x214A67, 0x4B8792, 0xB9DD98, 0x284E55, 0xE5F3B7, 0xFFD89C], sun_x: 0.32, cover: 0.42, stars: false, mood: Mood::Landscape(Terrain::Jungle) },
+    Preset { name: "city", desc: "stepped rooftops and windows that glow at night", sky: [0x282447, 0x594870, 0xED9D91, 0x3C365A, 0xFFCB9C, 0xFFC0AE], sun_x: 0.67, cover: 0.44, stars: false, mood: Mood::Landscape(Terrain::City) },
 ];
 
-/// Names of the built-in skies, in order.
+pub fn is_landscape(v: u8) -> bool {
+    matches!(PRESETS[v as usize % PRESETS.len()].mood, Mood::Landscape(_))
+}
+
+/// Names of the built-in backdrops, in order.
 pub fn names() -> impl Iterator<Item = &'static str> {
     PRESETS.iter().map(|p| p.name)
 }
@@ -226,31 +239,32 @@ fn weather_palette(w: Weather) -> ([Rgb; 6], f32, (f32, f32), bool) {
     } else {
         (w.moon_x.clamp(0.12, 0.88), (0.90 - 0.56 * w.moon_elev).clamp(0.26, 0.95))
     };
-    let stars = w.day_frac < -0.15 && !w.storm && w.fog < 0.75;
+    let stars = w.day_frac < -0.15 && !w.storm && w.fog < 0.65 && w.cloud_cover < 0.78;
     (sky, cover, sun_pos, stars)
 }
 
-fn match_luminance(src: Rgb, target: Rgb) -> Rgb {
-    let lum = |c: Rgb| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.01);
-    let scale = (lum(target) / lum(src)).clamp(0.25, 2.2);
-    src.map(|v| (v * scale).clamp(0.0, 1.0))
-}
-
-fn blend_mood_under_weather(mut sky: [Rgb; 6], pr: &Preset, wx: Weather) -> [Rgb; 6] {
-    let tint = pr.sky.map(pix::rgb);
-    let k = if wx.storm || wx.fog > 0.7 { 0.08 } else { 0.16 };
-    for i in 0..6 {
-        let matched = match_luminance(tint[i], sky[i]);
-        sky[i] = lerp(sky[i], matched, k);
-    }
-    sky
-}
-
-/// The sky a room gets: picked from its id so each new chat differs from the
-/// last, with a seed so two rooms on the same sky still differ.
+/// Shuffle every group of rooms, without repeating a landscape across groups.
 pub fn for_room(id: u64) -> (u8, i32) {
-    let h = pix::hash(id as i32, 0x5EED) * 65535.0;
-    ((id % PRESETS.len() as u64) as u8, h as i32)
+    const COUNT: usize = 6;
+    let hash = |id: u64, salt| pix::hash(id as i32, (id >> 32) as i32 ^ salt);
+    let shuffle = |group| {
+        let mut order = [0; COUNT];
+        for (slot, (i, _)) in order.iter_mut().zip(PRESETS.iter().enumerate().filter(|(_, p)| matches!(p.mood, Mood::Landscape(_)))) {
+            *slot = i as u8;
+        }
+        for i in (1..COUNT).rev() {
+            let j = ((hash(group, 0x734F + i as i32) * (i + 1) as f32) as usize).min(i);
+            order.swap(i, j);
+        }
+        order
+    };
+    let slot = id.saturating_sub(1);
+    let group = slot / COUNT as u64;
+    let mut order = shuffle(group);
+    if group > 0 && order[0] == shuffle(group - 1)[COUNT - 1] {
+        order.swap(0, 1);
+    }
+    (order[(slot % COUNT as u64) as usize], (hash(id, 0x5EED) * 65535.0) as i32)
 }
 
 pub fn is_night(c: Color) -> bool {
@@ -303,6 +317,7 @@ pub struct Scene {
     cover: f32,
     warm: f32,
     mood: Mood,
+    stars: bool,
     pan: f32,
     drift: f32,
     seed: i32,
@@ -318,15 +333,10 @@ impl Scene {
         let (w, h) = (frame.width as f32, frame.height as f32 * 2.0);
         let night = is_night(pal.ground);
         let pr = &PRESETS[look.variant as usize % PRESETS.len()];
-        let (mut sky, cover, sun_norm, mood) = if let Some(wx) = look.weather {
-            let (sky, mut cover, sun_norm, _) = weather_palette(wx);
-            let sky = blend_mood_under_weather(sky, pr, wx);
-            if pr.mood == Mood::Storm {
-                cover = (cover + 0.06).min(0.95);
-            }
-            (sky, cover, sun_norm, pr.mood)
+        let (mut sky, cover, sun_norm, stars) = if let Some(wx) = look.weather {
+            weather_palette(wx)
         } else {
-            (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, 0.98), pr.mood)
+            (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, 0.98), pr.stars)
         };
         if !night {
             // By day the same sky, lifted and softened.
@@ -347,7 +357,8 @@ impl Scene {
             ground: pix::of(pal.ground),
             cover,
             warm: look.warm,
-            mood,
+            mood: pr.mood,
+            stars: stars && night,
             pan: look.pan,
             drift: look.drift,
             seed: s,
@@ -391,7 +402,7 @@ impl Scene {
     }
 
     /// One half-block pixel.
-    fn pixel(&self, x: f32, y: f32) -> Rgb {
+    fn pixel(&self, x: f32, y: f32) -> (Rgb, bool) {
         let [_, _, low, shadow, lit, rim] = self.sky;
         let mut col = self.sky_at(y);
         // The sun: a soft disc of glow under the clouds.
@@ -420,8 +431,8 @@ impl Scene {
                     let disc = lerp(rim, [1.0, 0.97, 0.88], 0.75);
                     col = lerp(col, disc, ease(edge) * 0.82 * vis);
                 }
-            } else if wx.day_frac < -0.05 && wx.fog < 0.75 {
-                let vis = ((-wx.day_frac - 0.05) / 0.45).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover * 0.72) * (1.0 - wx.fog / 0.75);
+            } else if wx.day_frac < -0.05 && wx.fog < 0.75 && wx.cloud_cover < 0.9 && !wx.storm {
+                let vis = ((-wx.day_frac - 0.05) / 0.45).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover / 0.9) * (1.0 - wx.fog / 0.75);
                 let mx = self.w * wx.moon_x.clamp(0.12, 0.88);
                 let my = self.horizon * (0.90 - 0.56 * wx.moon_elev).clamp(0.26, 0.95);
                 let mr = (self.h * 0.082).max(3.0);
@@ -487,7 +498,7 @@ impl Scene {
             _ => {}
         }
         for l in &self.layers {
-            if self.mood == Mood::Sea && y > self.horizon * 0.98 {
+            if matches!(self.mood, Mood::Landscape(Terrain::Sea | Terrain::Beach)) && y > self.horizon {
                 continue;
             }
             let d = self.density(l, x, y);
@@ -521,103 +532,152 @@ impl Scene {
                 col = lerp(col, lit, (mist * wisp * wx.fog * 0.56).clamp(0.0, 0.65));
             }
         }
-        match self.mood {
-            Mood::Peaks => {
-                let snow_cap = self.weather.map_or(0.0, |wx| {
-                    (wx.snow_intensity * 0.65 + ((1.5 - wx.temp_c) / 10.0).clamp(0.0, 0.35)).clamp(0.0, 0.7)
-                });
-                let u0 = x / self.w.max(1.0) + self.pan * 0.002;
-                let ridge0 = self.horizon * 0.78
-                    + (pix::noise(u0 * 4.5, 1.7, self.seed + 11) - 0.5) * self.h * 0.24
-                    - (u0 * 9.0 + 0.8).sin().abs() * self.h * 0.08;
-                if y >= ridge0 {
-                    let rim_k = (1.0 - (y - ridge0) / 3.2).clamp(0.0, 1.0);
-                    let m_far = lerp(shadow, self.sky[1], 0.45);
-                    col = lerp(m_far, lerp(lit, [0.95, 0.97, 1.0], snow_cap), rim_k * (0.55 + snow_cap * 0.3));
-                }
-                let u1 = x / self.w.max(1.0) + self.pan * 0.006;
-                let ridge1 = self.horizon * 0.98
-                    + (pix::noise(u1 * 6.5, 3.1, self.seed + 41) - 0.5) * self.h * 0.22
-                    - (u1 * 13.0 + 2.2).cos().abs() * self.h * 0.06;
-                if y >= ridge1 {
-                    let rim_k = (1.0 - (y - ridge1) / 2.6).clamp(0.0, 1.0);
-                    let m_near = lerp(self.ground, shadow, 0.55);
-                    col = lerp(m_near, lerp(rim, [0.95, 0.97, 1.0], snow_cap), rim_k * (0.45 + snow_cap * 0.3));
-                }
-            }
-            Mood::Dunes => {
-                let u0 = x / self.w.max(1.0) + self.pan * 0.002;
-                let d0 = self.horizon * 0.88 + (u0 * 5.2 + self.seed as f32 * 0.1).sin() * self.h * 0.085
-                    + (u0 * 2.4).cos() * self.h * 0.045;
-                if y >= d0 {
-                    let depth = ((y - d0) / (self.h * 0.18).max(1.0)).clamp(0.0, 1.0);
-                    let crest = (1.0 - (y - d0) / 3.0).clamp(0.0, 1.0);
-                    col = lerp(lerp(low, shadow, ease(depth) * 0.8), lit, crest * 0.65);
-                }
-                let u1 = x / self.w.max(1.0) + self.pan * 0.006;
-                let d1 = self.horizon * 1.04 + (u1 * 4.0 + 1.4).cos() * self.h * 0.09;
-                if y >= d1 {
-                    let depth = ((y - d1) / (self.h * 0.16).max(1.0)).clamp(0.0, 1.0);
-                    let slope = (-(u1 * 4.0 + 1.4).sin()).clamp(-1.0, 1.0) * 0.5 + 0.5;
-                    let base = lerp(shadow, lerp(self.ground, shadow, 0.4), ease(depth));
-                    col = lerp(base, rim, (1.0 - depth) * slope * 0.65);
-                }
-            }
-            Mood::Sea => {
-                if y >= self.horizon {
-                    let d = ((y - self.horizon) / (self.h - self.horizon).max(1.0)).clamp(0.0, 1.0);
-                    let deep = lerp(self.sky[1], self.ground, 0.45);
-                    let mut water = lerp(lerp(self.sky[1], low, 0.45), deep, ease(d));
-                    let swell_k = self.weather.map_or(1.0, |wx| (0.7 + wx.wind_kmh / 24.0).clamp(0.6, 2.2));
-                    let swell = (x * (0.14 - d * 0.05) + self.drift * 1.3 * swell_k + y * 0.7).sin()
-                        + (x * 0.07 - self.drift * 0.8 * swell_k + y * 0.35).cos() * 0.6;
-                    let crest = ((swell - 0.75) / 0.85).clamp(0.0, 1.0);
-                    let glint_path = (-((x - self.sun.0) / (self.w * (0.12 + d * 0.18)).max(1.0)).powi(2)).exp();
-                    let glint_k = self.weather.map_or(1.0, |wx| (1.0 - wx.cloud_cover * 0.65) * (1.0 - wx.fog * 0.65));
-                    water = lerp(water, lit, crest * 0.35 + glint_path * (0.28 + crest * 0.45) * glint_k);
-                    col = water;
-                }
-            }
-            Mood::Dawn if self.weather.is_some() => {
-                let u = x / self.w.max(1.0) + self.pan * 0.003;
-                let hill = self.horizon * 0.92 + (pix::noise(u * 3.2, 2.1, self.seed + 19) - 0.5) * self.h * 0.14;
-                if y >= hill {
-                    let depth = ((y - hill) / (self.h * 0.16).max(1.0)).clamp(0.0, 1.0);
-                    col = lerp(lerp(shadow, lit, 0.25), self.ground, ease(depth) * 0.75);
-                }
-            }
-            Mood::Ember if self.weather.is_some() => {
-                let u = x / self.w.max(1.0) + self.pan * 0.004;
-                let mesa = self.horizon * 0.95 + ((pix::noise(u * 4.0, 1.3, self.seed + 29) - 0.5) * 4.0).round() * self.h * 0.025;
-                if y >= mesa {
-                    let edge = (1.0 - (y - mesa) / 2.4).clamp(0.0, 1.0);
-                    col = lerp(lerp(self.ground, shadow, 0.5), lerp(rim, pix::rgb(0xFF9048), 0.3), edge * 0.42);
-                }
-            }
-            Mood::Night | Mood::Aurora | Mood::Storm if self.weather.is_some() => {
-                let u = x / self.w.max(1.0) + self.pan * 0.003;
-                let base_y = match self.mood {
-                    Mood::Aurora => self.horizon * 0.90,
-                    Mood::Night => self.horizon * 0.94,
-                    _ => self.horizon * 0.97,
-                };
-                let ridge = base_y + (pix::noise(u * 5.5, 4.1, self.seed + 61) - 0.5) * self.h * 0.12;
-                if y >= ridge {
-                    let edge = (1.0 - (y - ridge) / 2.2).clamp(0.0, 1.0);
-                    col = lerp(lerp(self.ground, shadow, 0.45), lit, edge * 0.35);
-                }
-            }
-            _ => {}
-        }
-        let v = y / self.h;
-        let sink_start = if matches!(self.mood, Mood::Peaks | Mood::Dunes | Mood::Sea)
-            || (self.weather.is_some() && !matches!(self.mood, Mood::Dusk))
-        {
-            0.56
-        } else {
-            0.48
+        let land = match self.mood {
+            Mood::Landscape(terrain) => self.landscape(terrain, x, y),
+            _ => None,
         };
-        lerp(col, self.ground, ease(((v - sink_start) / (1.0 - sink_start)).clamp(0.0, 1.0)).powf(0.85) * 0.94)
+        if let Some(land) = land {
+            let fog = self.weather.map_or(0.0, |w| w.fog);
+            col = lerp(land, self.sky_at(y), fog * 0.68);
+        }
+        let sink_start = if matches!(self.mood, Mood::Landscape(_)) { 0.57 } else { 0.48 };
+        let sink = ease((y / self.h - sink_start) / (1.0 - sink_start)).powf(0.85);
+        (lerp(col, self.ground, sink * 0.94), land.is_none())
+    }
+
+    fn terrain_color(&self, pigment: u32) -> Rgb {
+        let tone = pix::rgb(pigment);
+        let light = self.weather.map_or(0.65, |w| {
+            ease((w.day_frac + 0.6) / 1.1) * (1.0 - w.cloud_cover * 0.38) * if w.storm { 0.65 } else { 1.0 }
+        });
+        lerp(lerp(self.ground, self.sky[3], 0.60), lerp(tone, self.sky[2], 0.16), 0.16 + 0.84 * light)
+    }
+
+    fn landscape(&self, terrain: Terrain, x: f32, y: f32) -> Option<Rgb> {
+        let [_, _, low, shadow, lit, ..] = self.sky;
+        let u = x / self.w;
+        let v = (y - self.horizon) / self.h;
+        match terrain {
+            Terrain::Peaks => {
+                let ridge = |u: f32, seed: i32| {
+                    let teeth = 1.0 - (u * 2.0).sin().abs();
+                    teeth * 0.12 + pix::fbm(u * 2.6, 2.3, seed) * 0.17
+                };
+                let far_x = u * 4.2 + self.pan * 0.012;
+                let near_x = u * 3.4 + 1.8 + self.pan * 0.023;
+                let far = v + ridge(far_x, self.seed) - 0.075;
+                let near = v + ridge(near_x, self.seed + 31) * 0.85 - 0.14;
+                let light = (near_x * 2.0).sin().signum() * (near_x * 2.0).cos();
+                let rock = lerp(self.terrain_color(0x26354E), self.terrain_color(0x738497), 0.5 + light * 0.37);
+                let fresh = self.weather.map_or(0.0, |w| w.snow_intensity * 0.10);
+                if near >= 0.0 {
+                    let snowline = -0.032 + fresh + (pix::fbm(near_x * 5.0, 1.1, self.seed + 8) - 0.5) * 0.032;
+                    let cap = ease((snowline - v) * 43.0);
+                    let snow = lerp(self.terrain_color(0x96AFCB), self.terrain_color(0xEEF6FA), 0.5 + light * 0.33);
+                    Some(lerp(rock, snow, cap))
+                } else if far >= 0.0 {
+                    Some(lerp(self.terrain_color(0x536E92), self.terrain_color(0xC2DAED), ease((-v - 0.05) * 8.0)))
+                } else {
+                    None
+                }
+            }
+            Terrain::Dunes => {
+                let u0 = u + self.pan * 0.002;
+                let d0 = -0.06 + (u0 * 5.2 + self.seed as f32 * 0.1).sin() * 0.085 + (u0 * 2.4).cos() * 0.045;
+                let u1 = u + self.pan * 0.006;
+                let d1 = 0.02 + (u1 * 4.0 + 1.4).cos() * 0.09;
+                if v >= d1 {
+                    let depth = ease((v - d1) / 0.16);
+                    let slope = (-(u1 * 4.0 + 1.4).sin()) * 0.5 + 0.5;
+                    let base = lerp(self.terrain_color(0xA96542), self.terrain_color(0x563845), depth);
+                    Some(lerp(base, self.terrain_color(0xE5B77B), (1.0 - depth) * slope * 0.75))
+                } else if v >= d0 {
+                    Some(lerp(self.terrain_color(0xE9B77D), self.terrain_color(0x9C675D), ease((v - d0) / 0.18)))
+                } else {
+                    None
+                }
+            }
+            Terrain::Sea | Terrain::Beach if v >= 0.0 => {
+                let depth = ease(v * 2.0);
+                let wind = self.weather.map_or(1.0, |w| (0.7 + w.wind_kmh / 24.0).clamp(0.6, 2.2));
+                let swell = (x * (0.14 - depth * 0.05) + self.drift * 1.3 * wind + y * 0.7).sin()
+                    + (x * 0.07 - self.drift * 0.8 * wind + y * 0.35).cos() * 0.6;
+                let crest = ease((swell - 0.75) / 0.85);
+                let glint = (-((x - self.sun.0) / (self.w * (0.12 + depth * 0.18)).max(1.0)).powi(2)).exp();
+                let clear = self.weather.map_or(1.0, |w| (1.0 - w.cloud_cover * 0.85) * (1.0 - w.fog * 0.75));
+                let water = lerp(lerp(self.terrain_color(0x246D94), low, 0.33), self.terrain_color(0x183D62), depth);
+                let water = lerp(water, lit, crest * 0.26 + glint * (0.15 + crest * 0.33) * clear);
+                if terrain == Terrain::Sea {
+                    return Some(water);
+                }
+                let shore_x = if self.seed & 1 == 0 { u } else { 1.0 - u };
+                let tide = 0.125 + shore_x * 0.23 + (shore_x * 7.0 + self.pan * 0.05).sin() * 0.053
+                    + (self.drift * 1.2).sin() * 0.009;
+                let d = v - tide;
+                let foam = ease(1.0 - d.abs() * 48.0) * (0.68 + 0.32 * crest);
+                let surf = if d > 0.0 {
+                    lerp(self.terrain_color(0x997960), self.terrain_color(0xE5B680), ease(d * 15.0))
+                } else {
+                    lerp(water, self.terrain_color(0x47BAAD), ease(1.0 + d * 9.0) * 0.86)
+                };
+                Some(lerp(surf, lerp(lit, self.terrain_color(0xE2F9ED), 0.75), foam))
+            }
+            Terrain::Jungle => {
+                let canopy = |u: f32, seed: i32| pix::noise(u, 2.0, seed) * 0.65 + pix::noise(u * 3.9, 3.0, seed + 1) * 0.35;
+                let far = v + canopy(u * 7.0 + self.pan * 0.014, self.seed) * 0.24 - 0.16;
+                let near = v + canopy(u * 11.0 + self.pan * 0.027, self.seed + 23) * 0.18 - 0.22;
+                let x = u * 5.0 + self.pan * 0.028;
+                let palm = x.floor() as i32;
+                let dx = x.rem_euclid(1.0) - 0.5;
+                let top = -0.14 + pix::hash(palm, self.seed) * 0.19;
+                let h = v - top;
+                // A curved trunk and five drooping fronds break the soft canopy silhouette.
+                let trunk = h > 0.0 && (dx - 0.34 * h).abs() < 0.022;
+                let f = (dx.abs() * 4.0).min(1.0);
+                let frond = dx.abs() < 0.25 && ([-0.035, 0.0, 0.035].into_iter()
+                    .any(|s| (h - (f * f * 0.09 + f * s * 2.0 - f * 0.05)).abs() < 0.012)
+                    || (dx.abs() < 0.065 && (-0.075..0.018).contains(&h)));
+                if (trunk || frond) && near < 0.045 {
+                    Some(self.terrain_color(if trunk { 0x253D32 } else { 0x245943 }))
+                } else if near >= 0.0 {
+                    Some(lerp(self.terrain_color(0x448259), self.terrain_color(0x15392B), ease(near * 11.0)))
+                } else if far >= 0.0 {
+                    Some(lerp(self.terrain_color(0x76A87D), self.terrain_color(0x366E59), ease(far * 8.0)))
+                } else {
+                    None
+                }
+            }
+            Terrain::City => {
+                let building = |scale: f32, pan: f32, seed: i32, front: bool| {
+                    let x = u * scale + self.pan * pan;
+                    let id = x.floor() as i32;
+                    let dx = x.rem_euclid(1.0) - 0.5;
+                    let t = pix::hash(id, seed);
+                    let roof = if front { 0.04 - t * 0.29 } else { 0.035 - t * 0.17 };
+                    let half = 0.38 + t * 0.08;
+                    let stepped = t > 0.65 && dx.abs() < half * 0.64 && v >= roof - 0.028;
+                    let antenna = t > 0.83 && dx.abs() < scale / self.w * 0.48 && v >= roof - 0.082;
+                    if !((v >= roof && dx.abs() < half) || stepped || antenna) {
+                        return None;
+                    }
+                    let face = lerp(self.terrain_color(0x314259), self.terrain_color(0x586782), t * 0.65 + if dx < 0.17 { 0.22 } else { 0.0 });
+                    let night = self.weather.map_or(0.52, |w| ease((0.12 - w.day_frac) / 0.7));
+                    let row = (v - roof) * self.h / 4.0;
+                    let col = (dx + half) * 6.8;
+                    let window = dx.abs() < half - 0.04 && row > 0.38 && row.fract() < 0.4 && col.fract() < 0.60;
+                    let occupied = pix::hash(id.wrapping_mul(89) + col.floor() as i32, seed + row.floor() as i32);
+                    Some(if window && occupied > 0.40 {
+                        lerp(face, pix::rgb(if occupied > 0.75 { 0xFFD089 } else { 0xB6CBDE }), night * if front { 0.75 } else { 0.43 })
+                    } else {
+                        face
+                    })
+                };
+                building(13.0, 0.047, self.seed, true)
+                    .or_else(|| building(20.0, 0.021, self.seed + 63, false))
+                    .or_else(|| (v > 0.14).then(|| lerp(shadow, self.ground, 0.32)))
+            }
+            _ => None,
+        }
     }
 
     /// Texture: a fine ordered grain in full colour, a proper dither otherwise.
@@ -650,6 +710,9 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
     // over half a second: rendering them at frame rate (up to 120 times a second,
     // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
     // change that shows, so a working screen re-renders the sky ~4 times a second.
+    if frame.is_empty() {
+        return;
+    }
     let mut look = look;
     look.drift = (look.drift / DRIFT_STEP).floor() * DRIFT_STEP;
     look.warm = (look.warm * 24.0).round() / 24.0;
@@ -665,11 +728,6 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
         }
         let scene = Scene::new(frame, pal, look, horizon);
         let rows = frame.height * 2;
-        let stars = if let Some(wx) = look.weather {
-            weather_palette(wx).3 && is_night(pal.ground)
-        } else {
-            PRESETS[look.variant as usize % PRESETS.len()].stars && is_night(pal.ground)
-        };
         // The same sky a moment earlier (only drift, warmth or pan moved). A pixel
         // keeps its old colour unless it moved by more than a grain step: otherwise
         // the grain flickers across the whole sky on every drift step, and every flip
@@ -685,7 +743,8 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
         for py in 0..rows {
             for cx in 0..frame.width {
                 let (x, y) = (cx as f32 + 0.5, py as f32 + 0.5);
-                let mut p = scene.finish(scene.pixel(x, y), frame.x + cx, py);
+                let (pixel, sky) = scene.pixel(x, y);
+                let mut p = scene.finish(pixel, frame.x + cx, py);
                 if let Some(old) = prev.as_ref().and_then(|d| d.0.get(v.len())) {
                     if (0..3).all(|i| (p[i] - old[i]).abs() <= step) {
                         p = *old;
@@ -693,7 +752,7 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 }
                 v.push(p);
                 // Only skies that show stars need to know where it's clear.
-                clear.push(stars && y < scene.horizon * 0.8 && scene.layers.iter().all(|l| scene.density(l, x, y) < 0.02));
+                clear.push(scene.stars && sky && y < scene.horizon * 0.8 && scene.layers.iter().all(|l| scene.density(l, x, y) < 0.02));
             }
         }
         let v = std::rc::Rc::new((v, clear));
@@ -709,11 +768,6 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
     let pr = &PRESETS[look.variant as usize % PRESETS.len()];
     let night_pal = is_night(pal.ground);
     let weather = look.weather;
-    let stars = if let Some(w) = weather {
-        weather_palette(w).3 && night_pal
-    } else {
-        pr.stars && night_pal
-    };
     let pan_far = look.pan * 0.03 + look.drift * 0.08;
     let is_storm = weather.map_or(pr.mood == Mood::Storm && night_pal, |w| w.storm);
     let storm_flash = if is_storm {
@@ -723,6 +777,7 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
         0.0
     };
     let hz_cell = ((frame.height as f32) * horizon) as u16 + frame.y;
+    let bolt_x = frame.width as f32 * if (look.twinkle * 0.24) as i32 % 2 == 0 { 0.18 } else { 0.82 };
     let w = frame.width as usize;
     let region = region.intersection(frame);
     for y in region.top()..region.bottom() {
@@ -751,10 +806,21 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 cell.set_bg(pix::to_color(lerp(top, low, 0.5)));
                 continue;
             }
+            if storm_flash > 0.0 && y < hz_cell && hz_cell > frame.y {
+                let v = (y - frame.y) as f32 / (hz_cell - frame.y) as f32;
+                let zig = [0.0, -0.08, -0.015, -0.105, -0.055, -0.14];
+                let segment = v * (zig.len() - 1) as f32;
+                let i = segment.floor() as usize;
+                let edge = zig[i] + (zig[i + 1] - zig[i]) * segment.fract();
+                let distance = (cx as f32 - bolt_x - edge * frame.width as f32).abs();
+                let flash = storm_flash * ease((1.7 - distance) / 1.7) * ease((1.0 - v) * 5.0) * a;
+                top = lerp(top, pix::rgb(0xDEE8FF), flash);
+                low = lerp(low, pix::rgb(0xB6C6FB), flash * 0.8);
+            }
             // Stars in clear night sky, in braille: a dot each, twinkling slowly.
             let wx = ((x as f32 + pan_far) * 2.0).floor() as i32;
             let n = pix::hash(wx / 2, y as i32 * 7 + 3);
-            if stars && clear[row * w + cx] && clear[(row + 1) * w + cx] && n > 0.965 {
+            if clear[row * w + cx] && clear[(row + 1) * w + cx] && n > 0.965 {
                 let bit = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80][(pix::hash(wx / 2, y as i32) * 7.99) as usize];
                 let tw = 0.6 + 0.4 * (look.twinkle * (0.5 + pix::hash(wx, 5) * 1.5) + pix::hash(wx, 9) * std::f32::consts::TAU).sin();
                 let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a;
@@ -808,7 +874,7 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if pr.mood == Mood::Sea && weather.is_none_or(|w| w.cloud_cover < 0.75 && w.fog < 0.6 && w.rain_intensity <= 0.0 && w.snow_intensity <= 0.0) && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
+            } else if pr.mood == Mood::Landscape(Terrain::Sea) && weather.is_none_or(|w| w.cloud_cover < 0.75 && w.fog < 0.6 && w.rain_intensity <= 0.0 && w.snow_intensity <= 0.0) && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
                 let glint = pix::hash(x as i32 * 5 + (look.twinkle * 3.0) as i32, y as i32 * 13);
                 if glint > 0.988 {
                     let sun_norm_x = weather.map_or(pr.sun_x, |w| if w.day_frac >= -0.15 { w.sun_x } else { w.moon_x });
@@ -873,7 +939,7 @@ mod tests {
     #[test]
     fn built_in_presets_include_new_landscapes_and_cycle() {
         let all: Vec<&str> = names().collect();
-        for expected in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+        for expected in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "beach", "jungle", "city"] {
             assert!(all.contains(&expected), "missing preset {expected}");
             let idx = by_name(expected).expect("preset lookup");
             assert_eq!(name(idx), expected);
@@ -905,6 +971,8 @@ mod tests {
             paint(&mut buf, area, &pal, Look { weather: Some(weather), drift: 1.2, twinkle: 3.1, ..Look::default() }, 0.55, area, |_, _| 1.0);
             buf
         };
+        assert!(weather_palette(clear_night).3);
+        assert!(!weather_palette(Weather { cloud_cover: 1.0, ..clear_night }).3);
         let d = render(clear_day);
         let n = render(clear_night);
         let r = render(rainy);
@@ -915,18 +983,60 @@ mod tests {
     }
 
     #[test]
+    fn landscape_silhouettes_survive_weather_changes() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 64, 24);
+        let clear = Weather { day_frac: 0.8, ..Weather::default() };
+        let storm = Weather { day_frac: -0.9, cloud_cover: 1.0, snow_intensity: 0.6, storm: true, ..Weather::default() };
+        let mut masks = Vec::new();
+        for name in ["peaks", "beach", "jungle", "city", "dunes", "sea"] {
+            let day = Scene::new(area, &pal, Look { variant: by_name(name).unwrap(), weather: Some(clear), ..Look::default() }, 0.5);
+            let night = Scene::new(area, &pal, Look { variant: by_name(name).unwrap(), weather: Some(storm), ..Look::default() }, 0.5);
+            assert_eq!(day.sky, weather_palette(clear).0);
+            assert_eq!(night.sky, weather_palette(storm).0);
+            let Mood::Landscape(terrain) = day.mood else { panic!("{name} has no terrain") };
+            let mask = |scene: &Scene| {
+                (0..48).flat_map(|y| (0..64).map(move |x| scene.landscape(terrain, x as f32 + 0.5, y as f32 + 0.5).is_some())).collect::<Vec<_>>()
+            };
+            let silhouette = mask(&day);
+            assert!(silhouette.iter().any(|&land| land));
+            assert_eq!(silhouette, mask(&night), "{name} changed shape in a storm");
+            // Both coastal scenes share a flat horizon; their foreground colours differ.
+            if name != "beach" {
+                assert!(!masks.contains(&silhouette), "{name} has a duplicate silhouette");
+                masks.push(silhouette);
+            }
+        }
+    }
+
+    #[test]
     fn paint_prose_keeps_spaces_clean_inside_prose_rect() {
         let pal = Pal::night();
         let area = Rect::new(0, 0, 60, 24);
         let prose = Rect::new(10, 4, 40, 16);
         let mut buf = Buffer::empty(area);
         buf.set_style(area, ratatui::style::Style::new().bg(pal.ground).fg(pal.ink));
-        paint_prose(&mut buf, area, &pal, Look::default(), 0.5, area, Some(prose), |_, _| 0.6);
+        let weather = Weather { storm: true, rain_intensity: 1.0, ..Weather::default() };
+        let look = Look { variant: by_name("city").unwrap(), weather: Some(weather), twinkle: 10.2, ..Look::default() };
+        paint_prose(&mut buf, area, &pal, look, 0.5, area, Some(prose), |_, _| 0.6);
+        assert!((0..area.height).any(|y| (0..prose.x).any(|x| matches!(buf[(x, y)].symbol(), "⡇" | "⠇"))));
         for y in prose.top()..prose.bottom() {
             for x in prose.left()..prose.right() {
                 assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
             }
         }
+    }
+
+    #[test]
+    fn shuffled_room_landscapes_are_stable_and_do_not_repeat_at_boundaries() {
+        let landscapes: std::collections::HashSet<_> = ["peaks", "beach", "jungle", "city", "dunes", "sea"].into_iter().collect();
+        let assigned: Vec<_> = (1..=60).map(for_room).collect();
+        assert!(assigned.windows(2).all(|w| w[0].0 != w[1].0));
+        for group in assigned.chunks_exact(landscapes.len()) {
+            assert_eq!(group.iter().map(|&(variant, _)| name(variant)).collect::<std::collections::HashSet<_>>(), landscapes);
+        }
+        assert!(assigned[0..6].iter().zip(&assigned[6..12]).any(|(a, b)| a.0 != b.0));
+        assert_eq!(assigned, (1..=60).map(for_room).collect::<Vec<_>>());
     }
 
     #[test]
@@ -946,7 +1056,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let frames: Vec<_> = (0..PRESETS.len() as u64).map(snapshot).collect();
+        let frames: Vec<_> = (1..=6).map(snapshot).collect();
         for i in 0..frames.len() {
             for j in (i + 1)..frames.len() {
                 assert_ne!(frames[i], frames[j], "rooms {i} and {j} rendered identical weather scenes");

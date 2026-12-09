@@ -58,7 +58,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         if settle < 1.0 {
             fade_cells(f.buffer_mut(), area, pal.ground, settle);
         }
-        if let Some((look, strength)) = app.scene_paint() {
+        if let Some((look, strength)) = app.scene_paint(None) {
             if app.connection.is_none() {
                 // Composer first: the sky fills the screen, the card is glass.
                 crate::scene::paint(f.buffer_mut(), area, &pal, look, 0.62, area, |_, _| settle * strength);
@@ -1313,7 +1313,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let input = Rect::new(bx, y, bw, input_h);
     let ctrl_r = Rect::new(bx, y + input_h, bw, ctrl_h);
 
-    let scene = if matches!(body, Body::Room(..)) { app.scene_paint() } else { None };
+    let scene = match body {
+        Body::Room(i, _) => app.scene_paint(Some(i)),
+        _ => None,
+    };
     let view_hint = if !matches!(body, Body::Room(..) | Body::Empty) && body_r.height > 1 {
         body_r.height -= 1;
         Some(Rect::new(body_r.x, body_r.bottom(), body_r.width, 1))
@@ -4203,15 +4206,16 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let selected = targets.get(*sel).cloned();
     let confirm = *confirm;
 
+    let vis_start = lines.partition_point(|(raw_idx, _)| *raw_idx < start);
+    let vis_end = lines.partition_point(|(raw_idx, _)| *raw_idx < end);
     let height = body.height as usize;
-    *scroll = (*scroll).clamp(start, end.saturating_sub(height).max(start));
+    *scroll = (*scroll).clamp(vis_start, vis_end.saturating_sub(height).max(vis_start));
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
-    for (k, l) in lines.iter().skip(*scroll).take(height.min(end.saturating_sub(*scroll))).enumerate() {
-        let abs = *scroll + k;
+    for (k, (raw_idx, l)) in lines[vis_start..vis_end].iter().skip(*scroll - vis_start).take(height).enumerate() {
         let y = body.y + k as u16;
         let row = Rect::new(body.x, y, body.width, 1);
-        let is_header = selected.as_ref().is_some_and(|t| t.line == abs);
-        let in_body = selected.as_ref().is_some_and(|t| abs > t.line && abs < t.end_line);
+        let is_header = selected.as_ref().is_some_and(|t| t.line == *raw_idx);
+        let in_body = selected.as_ref().is_some_and(|t| *raw_idx > t.line && *raw_idx < t.end_line);
         buf.set_line(body.x + 2, y, l, w);
         if is_header {
             let bg = if confirm { mix(pal.ground, pal.ember, 0.22) } else { pal.wall };
@@ -4222,7 +4226,7 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let mark = if confirm { pal.ember } else { pal.dim };
             buf.set_string(body.x, y, "│", Style::new().fg(mark));
         }
-        if let Some(idx) = targets.partition_point(|t| t.line <= abs).checked_sub(1) {
+        if let Some(idx) = targets.partition_point(|t| t.line <= *raw_idx).checked_sub(1) {
             hits.push((row, Hit::DiffSel(idx)));
         }
     }
@@ -4263,69 +4267,27 @@ fn parse_diff_hunk_header(hunk: &str) -> (usize, usize, String) {
     (old, new, title)
 }
 
-fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<Line<'static>> {
-    let mut lang = String::new();
-    let (mut old, mut new) = (0usize, 0usize);
-    let mut in_hunk = false;
-    let w = width as usize;
-    let gutter = if w >= 36 { 12 } else { 6 };
-    let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-    raw.iter().map(|line| {
-        if line.starts_with("diff --git ") {
-            in_hunk = false;
-            lang.clear();
-        }
-        if !in_hunk && let Some(path) = line.strip_prefix("+++ ")
-            && let Some(path) = crate::app::unquote_diff_header_path(path, "b/")
-        {
-            lang = crate::hl::lang_of(&path).to_string();
-        }
-        if let Some(hunk) = line.strip_prefix("@@ ") {
-            let title;
-            (old, new, title) = parse_diff_hunk_header(hunk);
-            in_hunk = true;
-            return Line::styled(fit(&title, w), Style::new().fg(pal.beacon));
-        }
-        if !in_hunk {
-            return Line::default();
-        }
-        let (before, after, sign, color, bg, code) = match line.as_bytes().first() {
-            Some(b'+') => {
-                new += 1;
-                (None, Some(new - 1), "+", pal.ok, mix(pal.ground, pal.ok, 0.12), &line[1..])
-            }
-            Some(b'-') => {
-                old += 1;
-                (Some(old - 1), None, "−", pal.ember, mix(pal.ground, pal.ember, 0.12), &line[1..])
-            }
-            Some(b' ') => {
-                old += 1;
-                new += 1;
-                (Some(old - 1), Some(new - 1), " ", pal.dim, pal.ground, &line[1..])
-            }
-            _ => return Line::styled(fit(&workspace_line(line), w), Style::new().fg(pal.dim)),
-        };
-        let nums = if gutter == 12 {
-            format!("{:>5} {:>5} ", number(before), number(after))
-        } else {
-            format!("{:>5} ", number(after.or(before)))
-        };
-        let code = fit(&workspace_line(code), w.saturating_sub(gutter + 2));
-        let pad = w.saturating_sub(gutter + 2 + code.width());
-        let base = Style::new().bg(bg).fg(pal.ink);
-        let mut spans = vec![
-            Span::styled(fit(&nums, gutter), base.fg(pal.dim)),
-            Span::styled(format!("{sign} "), base.fg(color)),
-        ];
-        spans.extend(crate::hl::line(&code, &lang, &pal.syn, base));
-        if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), base));
-        }
-        Line::from(spans)
-    }).collect()
+fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<(usize, Line<'static>)> {
+    wrap_diff_lines(raw, "", width, pal, false)
 }
 
 fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &Pal) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = wrap_diff_lines(raw, default_lang, width, pal, true)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    if out.is_empty() {
+        let msg = if raw.iter().any(|l| l.starts_with("Binary files ") || *l == "GIT binary patch") {
+            "Binary file changed"
+        } else {
+            "No text changes"
+        };
+        out.push(Line::styled(fit(msg, width as usize), Style::new().fg(pal.dim)));
+    }
+    out
+}
+
+fn wrap_diff_lines(raw: &[&str], default_lang: &str, width: u16, pal: &Pal, blank_between_hunks: bool) -> Vec<(usize, Line<'static>)> {
     let mut lang = default_lang.to_string();
     let (mut old, mut new) = (0usize, 0usize);
     let mut in_hunk = false;
@@ -4335,9 +4297,10 @@ fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &P
     let blank_nums = " ".repeat(gutter);
     let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
     let mut out = Vec::new();
-    for line in raw {
+    for (raw_idx, line) in raw.iter().enumerate() {
         if line.starts_with("diff --git ") {
             in_hunk = false;
+            lang = default_lang.to_string();
             continue;
         }
         if !in_hunk && let Some(path) = line.strip_prefix("+++ ")
@@ -4349,15 +4312,15 @@ fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &P
             let title;
             (old, new, title) = parse_diff_hunk_header(hunk);
             in_hunk = true;
-            if !out.is_empty() {
-                out.push(Line::default());
+            if blank_between_hunks && !out.is_empty() {
+                out.push((raw_idx, Line::default()));
             }
             let title_style = Style::new().fg(pal.beacon);
             let inner = title.trim_start();
             let wrap_w = w.saturating_sub(2).max(1);
             for range in preview_wrap(inner, wrap_w) {
                 let text = format!("  {}", inner[range].trim_start());
-                out.push(Line::styled(fit(&text, w), title_style));
+                out.push((raw_idx, Line::styled(fit(&text, w), title_style)));
             }
             continue;
         }
@@ -4382,7 +4345,7 @@ fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &P
                 let text = workspace_line(line);
                 let style = Style::new().fg(pal.dim);
                 for range in preview_wrap(&text, w.max(1)) {
-                    out.push(Line::styled(text[range].to_string(), style));
+                    out.push((raw_idx, Line::styled(text[range].to_string(), style)));
                 }
                 continue;
             }
@@ -4406,16 +4369,8 @@ fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &P
             if pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), base));
             }
-            out.push(Line::from(spans));
+            out.push((raw_idx, Line::from(spans)));
         }
-    }
-    if out.is_empty() {
-        let msg = if raw.iter().any(|l| l.starts_with("Binary files ") || *l == "GIT binary patch") {
-            "Binary file changed"
-        } else {
-            "No text changes"
-        };
-        out.push(Line::styled(fit(msg, w), Style::new().fg(pal.dim)));
     }
     out
 }
@@ -7138,6 +7093,62 @@ new file mode 100644
         click(&mut app, close);
         assert!(matches!(app.view, View::Diff { preview: false, .. }));
         assert!(!render(&mut app, area).contains("SECOND_FILE_ONLY"));
+    }
+
+    #[tokio::test]
+    async fn changes_preview_wraps_long_lines_and_keeps_hunk_hits_and_scroll() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("."), tx, None);
+        app.welcome = false;
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 111..222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@ fn very_long_hunk_context_header_name_that_should_also_wrap()
+ pub fn existing() {}
++    let value = \"this long added line in the changes tab should wrap cleanly to END_OF_WRAPPED_LINE\";
+ pub fn after() {}
+@@ -20,1 +21,2 @@
+ pub fn second_hunk_start() {}
++    let second = \"SECOND_HUNK_LINE_TAIL\";";
+        app.view = View::Diff {
+            tid: 1,
+            text: diff.into(),
+            scroll: 0,
+            cache: None,
+            mode: crate::app::DiffMode::Unstaged,
+            sel: 1,
+            preview: true,
+            confirm: false,
+            nav: false,
+        };
+        let area = Rect::new(0, 0, 54, 14);
+        let render = |app: &mut App| {
+            app.hits.clear();
+            app.diff_list = None;
+            let mut buf = Buffer::empty(area);
+            draw_diff(&mut buf, area, app, &pal);
+            (0..area.height).map(|y| {
+                (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()
+            }).collect::<Vec<_>>()
+        };
+
+        let rows = render(&mut app);
+        let body_text = rows[4..].join("\n");
+        assert!(!body_text.contains('…'), "changes diff should wrap instead of truncating:\n{body_text}");
+        assert!(body_text.contains("END_OF_WRAPPED_LINE"), "wrapped tail missing:\n{body_text}");
+        let hunk1_hits = app.hits.iter().filter(|(_, h)| matches!(h, Hit::DiffSel(1))).count();
+        assert!(hunk1_hits >= 5, "expected wrapped rows of hunk 1 to carry Hit::DiffSel(1), got {hunk1_hits}");
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::Diff { sel: 2, .. }));
+        let scrolled = render(&mut app).join("\n");
+        assert!(scrolled.contains("Line 21") && scrolled.contains("second_hunk_start"), "stepping to hunk 2 should scroll it into view:\n{scrolled}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffSel(2))));
     }
 
     #[tokio::test]

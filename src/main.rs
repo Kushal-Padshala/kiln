@@ -309,6 +309,8 @@ async fn run() -> anyhow::Result<()> {
             // One timer for the earliest reminder; nothing ticks while none is due.
             let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing(), app.next_kernel()].into_iter().flatten().min();
             let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
+            let weather_in = app.weather_refresh_in();
+            let weather_due = tokio::time::sleep(weather_in.unwrap_or_default());
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
@@ -339,6 +341,10 @@ async fn run() -> anyhow::Result<()> {
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
                 _ = reap_due, if reap_in.is_some() => {}
+                _ = weather_due, if weather_in.is_some() => {
+                    app.refresh_weather(false);
+                    app.dirty = true;
+                }
                 _ = remind_due, if remind_at.is_some() => {
                     app.fire_reminders();
                     app.fire_loops();
