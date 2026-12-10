@@ -649,25 +649,50 @@ impl Scene {
             }
             Terrain::City => {
                 let building = |scale: f32, pan: f32, seed: i32, front: bool| {
-                    let x = u * scale + self.pan * pan;
-                    let id = x.floor() as i32;
-                    let dx = x.rem_euclid(1.0) - 0.5;
+                    let lot_w = (self.w / scale).max(3.0);
+                    let shift = (self.pan * pan * lot_w).round();
+                    let wx = x + shift;
+                    let id = (wx / lot_w).floor() as i32;
                     let t = pix::hash(id, seed);
                     let roof = if front { 0.04 - t * 0.29 } else { 0.035 - t * 0.17 };
-                    let half = 0.38 + t * 0.08;
-                    let stepped = t > 0.65 && dx.abs() < half * 0.64 && v >= roof - 0.028;
-                    let antenna = t > 0.83 && dx.abs() < scale / self.w * 0.48 && v >= roof - 0.082;
-                    if !((v >= roof && dx.abs() < half) || stepped || antenna) {
+                    let roof_py = ((self.horizon + roof * self.h) / 2.0).round() * 2.0;
+                    let left_lot = (id as f32 * lot_w - 0.5).ceil() as i32;
+                    let right_lot = ((id + 1) as f32 * lot_w - 0.5).ceil() as i32;
+                    let lot_cols = (right_lot - left_lot).max(3);
+                    let max_half = ((lot_cols - 1) / 2).max(1);
+                    let half_cols = (((0.38 + t * 0.08) * lot_cols as f32).round() as i32).clamp(1, max_half);
+                    let center_col = left_lot + lot_cols / 2;
+                    let col_dx = wx.floor() as i32 - center_col;
+                    let step_half = (half_cols * 2 / 3).max(1);
+                    let step_py = roof_py - ((0.028 * self.h) / 2.0).round().max(1.0) * 2.0;
+                    let ant_py = roof_py - (0.082 * self.h).round();
+                    let in_main = y >= roof_py && col_dx.abs() <= half_cols;
+                    let in_step = t > 0.65 && col_dx.abs() <= step_half && y >= step_py;
+                    let in_ant = t > 0.83 && col_dx == 0 && y >= ant_py;
+                    if !(in_main || in_step || in_ant) {
                         return None;
                     }
-                    let face = lerp(self.terrain_color(0x314259), self.terrain_color(0x586782), t * 0.65 + if dx < 0.17 { 0.22 } else { 0.0 });
+                    let shade = t * 0.55 + if col_dx <= half_cols / 3 { 0.22 } else { 0.0 };
+                    let face = if front {
+                        let base = lerp(self.terrain_color(0x28364C), self.terrain_color(0x485872), shade);
+                        if self.ground[0] < 0.3 {
+                            let dim = self.weather.map_or(0.18, |w| (1.0 - ease((w.day_frac + 0.5) / 1.0)) * 0.30);
+                            lerp(base, self.ground, dim)
+                        } else {
+                            base
+                        }
+                    } else {
+                        lerp(lerp(self.terrain_color(0x364760), self.terrain_color(0x556680), shade), self.sky[2], 0.18)
+                    };
                     let night = self.weather.map_or(0.52, |w| ease((0.12 - w.day_frac) / 0.7));
-                    let row = (v - roof) * self.h / 4.0;
-                    let col = (dx + half) * 6.8;
-                    let window = dx.abs() < half - 0.04 && row > 0.38 && row.fract() < 0.4 && col.fract() < 0.60;
-                    let occupied = pix::hash(id.wrapping_mul(89) + col.floor() as i32, seed + row.floor() as i32);
-                    Some(if window && occupied > 0.40 {
-                        lerp(face, pix::rgb(if occupied > 0.75 { 0xFFD089 } else { 0xB6CBDE }), night * if front { 0.75 } else { 0.43 })
+                    let cell_dy = ((y - roof_py) / 2.0).floor() as i32;
+                    let win_col = col_dx.abs() < half_cols && (half_cols - col_dx.abs()) % 2 == 1;
+                    let win_row = cell_dy >= 1 && cell_dy % 2 == 1;
+                    let w_idx = col_dx + half_cols;
+                    let r_idx = (cell_dy - 1) / 2;
+                    let occupied = pix::hash(id.wrapping_mul(89) + w_idx, seed + r_idx);
+                    Some(if win_col && win_row && occupied > 0.44 {
+                        lerp(face, pix::rgb(if occupied > 0.76 { 0xFFD089 } else { 0xB6CBDE }), night * if front { 0.76 } else { 0.44 })
                     } else {
                         face
                     })
@@ -1062,5 +1087,49 @@ mod tests {
                 assert_ne!(frames[i], frames[j], "rooms {i} and {j} rendered identical weather scenes");
             }
         }
+    }
+
+    #[test]
+    fn city_windows_stay_distinct_in_prose_and_margins() {
+        let pal = Pal::night();
+        let weather = Weather { day_frac: -0.8, cloud_cover: 0.3, ..Weather::default() };
+        let lum = |c: Color| match c {
+            Color::Rgb(r, g, b) => r as u16 + g as u16 + b as u16,
+            _ => 0,
+        };
+        let mut lit_count = 0usize;
+        for width in [60u16, 100, 150] {
+            let area = Rect::new(0, 0, width, 48);
+            let prose = Rect::new(width / 5, 1, width * 3 / 5, 46);
+            for pan in [0.0, 1.0, 2.0, 7.0] {
+                let look = Look { variant: by_name("city").unwrap(), weather: Some(weather), seed: 123, pan, ..Look::default() };
+                let scene = Scene::new(area, &pal, look, 0.5);
+                let mut buf = Buffer::empty(area);
+                buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+                paint_prose(&mut buf, area, &pal, look, 0.5, area, Some(prose), |x, _| {
+                    if prose.contains(ratatui::layout::Position::new(x, 2)) { 0.34 } else { 1.0 }
+                });
+                let is_lit = |x: u16, y: u16| {
+                    let in_bldg = scene.landscape(Terrain::City, x as f32 + 0.5, y as f32 * 2.0 + 0.5).is_some();
+                    if !in_bldg {
+                        return false;
+                    }
+                    let c = buf.cell((x, y)).unwrap();
+                    let col = if c.symbol() == "▀" { c.fg } else { c.bg };
+                    let thresh = if prose.contains(ratatui::layout::Position::new(x, y)) { 92 } else { 180 };
+                    lum(col) > thresh
+                };
+                for y in (area.height / 2)..area.height - 2 {
+                    for x in 1..area.width - 1 {
+                        if is_lit(x, y) {
+                            lit_count += 1;
+                            assert!(!is_lit(x, y + 1), "vertical window smear at ({x}, {y}) w={width} pan={pan}");
+                            assert!(!is_lit(x + 1, y), "horizontal window merge at ({x}, {y}) w={width} pan={pan}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(lit_count > 50, "expected lit city windows, saw {lit_count}");
     }
 }
