@@ -44,6 +44,7 @@ pub struct PreviewLayout {
 pub enum Preview {
     Text(Text),
     Image(Picture),
+    Video(crate::video::Play),
     Pdf { index: usize, pages: usize, picture: Picture },
     PdfNeedsEngine { installing: bool },
 }
@@ -185,6 +186,17 @@ impl Explorer {
         self.preview_id = self.preview_id.wrapping_add(1);
     }
 
+    pub fn video_playing(&self) -> bool {
+        matches!(&self.preview, Some(Ok(Preview::Video(play))) if play.is_active())
+    }
+
+    pub fn video_mut(&mut self) -> Option<&mut crate::video::Play> {
+        match &mut self.preview {
+            Some(Ok(Preview::Video(play))) => Some(play),
+            _ => None,
+        }
+    }
+
     fn open_preview(&mut self, path: PathBuf, page: usize, under: [u8; 3], out: &UnboundedSender<Msg>) {
         self.close_preview();
         self.preview_path = Some(path.clone());
@@ -270,6 +282,7 @@ fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result
             Err(e) => Err(e),
         },
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(&path, under).map(Preview::Image),
+        e if crate::video::is_video_ext(e) => crate::video::Play::open(&path).map(Preview::Video),
         _ => read_text(&path).map(Preview::Text).map_err(|e| e.to_string()),
     }
 }
@@ -388,6 +401,38 @@ mod tests {
         {
             std::os::unix::fs::symlink(&secret, root.path().join("link")).unwrap();
             assert!(read_preview(root.path(), &root.path().join("link"), 0, [0; 3]).is_err());
+        }
+    }
+
+    #[test]
+    fn mp4_preview_dispatches_to_video_without_character_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let video = root.path().join("clip.mp4");
+        let outside_video = outside.path().join("secret.mp4");
+        fs::write(&outside_video, b"not-opened").unwrap();
+        assert!(read_preview(root.path(), &outside_video, 0, [0; 3]).is_err());
+
+        let created = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=0.4", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !created {
+            return;
+        }
+        match read_preview(root.path(), &video, 0, [0; 3]) {
+            Ok(Preview::Video(play)) => {
+                assert!(crate::pic::kitty());
+                assert_eq!(play.dims, Some((320, 180)));
+            }
+            Ok(_) => panic!("expected Preview::Video for mp4"),
+            Err(err) => {
+                assert!(!crate::pic::kitty(), "{err}");
+                assert!(err.contains("Kitty graphics"), "{err}");
+            }
         }
     }
 }

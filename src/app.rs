@@ -58,6 +58,9 @@ pub enum Hit {
     FileClosePreview,
     FilePdfPage(isize),
     FilePdfInstall,
+    FileVideoToggle,
+    FileVideoLoop,
+    FileVideoSeek { x: u16, w: u16, duration: f64 },
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -165,6 +168,10 @@ pub enum Hit {
     Unattach(usize),
     PreviewImage(String),
     CloseImagePopup,
+    CloseVideo,
+    PopupVideoToggle,
+    PopupVideoLoop,
+    PopupVideoSeek { x: u16, w: u16, duration: f64 },
     /// Take room's last queued message back into the composer.
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
@@ -1300,6 +1307,8 @@ pub struct App {
     scene_fade: Option<SceneFade>,
     /// A video playing over the room. Esc stops it.
     pub video: Option<crate::video::Play>,
+    pub video_area: Option<Rect>,
+    video_cache: std::cell::RefCell<Option<(PathBuf, Instant, Vec<(String, u64)>)>>,
     pub split_percent: u16,
     resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
@@ -1477,6 +1486,8 @@ impl App {
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            video_area: None,
+            video_cache: std::cell::RefCell::new(None),
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -1966,7 +1977,8 @@ impl App {
             || (self.motion_ok && self.update_stage.is_some())
             || (self.motion_ok && self.scene_fade.is_some())
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
-            || self.video.as_ref().is_some_and(|v| !v.ended && v.err.is_none())
+            || self.video.as_ref().is_some_and(|v| v.is_active())
+            || (matches!(self.view, View::Files) && self.explorer.video_playing())
     }
 
     /// Restarting into your rooms: the fire is rekindled while the room comes up.
@@ -2873,6 +2885,27 @@ impl App {
         {
             self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
             return true;
+        }
+        if let Some(play) = self.explorer.video_mut() {
+            match k.code {
+                KeyCode::Char(' ') => {
+                    play.toggle_pause();
+                    return true;
+                }
+                KeyCode::Char('r') => {
+                    play.seek_to(0.0);
+                    return true;
+                }
+                KeyCode::Char('l') => {
+                    play.toggle_loop();
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    play.seek_by(if k.code == KeyCode::Left { -5.0 } else { 5.0 });
+                    return true;
+                }
+                _ => {}
+            }
         }
         if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
             let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
@@ -4714,17 +4747,91 @@ impl App {
         self.flash = Some((s.into(), Instant::now()));
     }
 
-    fn open_video(&mut self, raw: &str) {
+    fn resolve_video_path(&self, raw: &str) -> PathBuf {
         let raw = raw.trim().trim_matches('"');
-        let path = if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(rest) = raw.strip_prefix("~/") {
             dirs::home_dir().unwrap_or_default().join(rest)
         } else {
             let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { self.cwd.join(p) }
+            if p.is_absolute() { p } else { self.workspace_dir().join(p) }
+        }
+    }
+
+    fn workspace_videos(&self) -> Vec<(String, u64)> {
+        let root = self.workspace_dir().to_path_buf();
+        if let Some((cached_root, at, list)) = self.video_cache.borrow().as_ref() {
+            if cached_root == &root && at.elapsed() < Duration::from_secs(3) {
+                return list.clone();
+            }
+        }
+        let list = crate::video::discover_videos(&root);
+        *self.video_cache.borrow_mut() = Some((root, Instant::now(), list.clone()));
+        list
+    }
+
+    fn fmt_video_size(bytes: u64) -> String {
+        if bytes >= 1_000_000_000 {
+            format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+        } else if bytes >= 1_000_000 {
+            format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+        } else if bytes >= 1_000 {
+            format!("{} KB", bytes / 1_000)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn video_choices(&self, query: &str) -> Vec<Item> {
+        let q = query.trim().trim_matches('"');
+        let items: Vec<Item> = self
+            .workspace_videos()
+            .into_iter()
+            .map(|(rel, bytes)| {
+                let ext = Path::new(&rel).extension().and_then(|e| e.to_str()).unwrap_or("video").to_ascii_lowercase();
+                let detail = format!("{} · {ext}", Self::fmt_video_size(bytes));
+                let cmd = format!("video \"{rel}\"");
+                Item::new(rel, detail, Act::Run(cmd)).hint("play")
+            })
+            .collect();
+        let mut filtered = menu::filter(items, q);
+        if !q.is_empty() {
+            let resolved = self.resolve_video_path(q);
+            if resolved.is_file() {
+                let exact = filtered.first().is_some_and(|i| i.label.eq_ignore_ascii_case(q) || self.resolve_video_path(&i.label) == resolved);
+                if !exact {
+                    filtered.insert(0, Item::new(q, "open path in popup", Act::Run(format!("video \"{q}\""))).hint("play"));
+                }
+            }
+        }
+        filtered
+    }
+
+    fn video_data(&self, m: &Menu) -> MenuData {
+        let mut items = self.video_choices(&m.query);
+        let q = m.query.trim().trim_matches('"');
+        let has_videos = !items.is_empty();
+        if !has_videos && !q.is_empty() {
+            items.push(Item::new(format!("Open {q}"), "play path in popup", Act::Run(format!("video \"{q}\""))).hint("play"));
+        }
+        let placeholder = if has_videos || !q.is_empty() {
+            "Search videos in this folder or type a path…"
+        } else {
+            "No videos in this folder · type a path to play…"
         };
+        MenuData {
+            items,
+            placeholder: placeholder.into(),
+            keys: vec![("↵".into(), "play".into()), ("↑↓".into(), "move".into()), ("esc".into(), "close".into())],
+            ..Default::default()
+        }
+    }
+
+    fn open_video(&mut self, raw: &str) {
+        let path = self.resolve_video_path(raw);
         match crate::video::Play::open(&path) {
             Ok(play) => {
-                self.say(format!("playing {} \u{00b7} esc stops", play.title));
+                self.say(format!("playing {} \u{00b7} space pauses \u{00b7} esc closes", play.title));
+                self.video_area = None;
                 self.video = Some(play);
             }
             Err(e) => self.say(e),
@@ -9400,6 +9507,9 @@ impl App {
         if self.image_popup.is_some() {
             return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseImagePopup)).map(|(r, _)| *r);
         }
+        if self.video.is_some() {
+            return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseVideo | Hit::PopupVideoToggle | Hit::PopupVideoLoop)).map(|(r, _)| *r);
+        }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
         (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard)).then_some(*r)
@@ -9492,6 +9602,30 @@ impl App {
                         MouseEventKind::Down(MouseButton::Right) => {
                             if self.image_popup.as_ref().and_then(|p| p.area).is_some_and(|r| !hit(&r)) {
                                 self.image_popup = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if self.video.is_some() {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let target = self.hits.iter().rev().find(|(r, h)| {
+                                hit(r) && matches!(h, Hit::CloseVideo | Hit::PopupVideoToggle | Hit::PopupVideoLoop | Hit::PopupVideoSeek { .. })
+                            }).map(|p| p.1.clone());
+                            if let Some(h) = target {
+                                self.click(h, m.column, m.row);
+                            } else if self.video_area.is_some_and(|r| !hit(&r)) {
+                                self.video = None;
+                                self.video_area = None;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            if self.video_area.is_some_and(|r| !hit(&r)) {
+                                self.video = None;
+                                self.video_area = None;
                             }
                         }
                         _ => {}
@@ -9960,6 +10094,24 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char(' ') => {
                     self.image_popup = None;
                 }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(play) = self.video.as_mut() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.video = None;
+                    self.video_area = None;
+                }
+                KeyCode::Char(' ') => play.toggle_pause(),
+                KeyCode::Char('r') => play.seek_to(0.0),
+                KeyCode::Char('l') => play.toggle_loop(),
+                KeyCode::Left => play.seek_by(-5.0),
+                KeyCode::Right => play.seek_by(5.0),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.quit = true;
                 }
@@ -10679,6 +10831,7 @@ impl App {
             MenuKind::Import => self.import_data(m),
             MenuKind::Archived => self.archived_data(m),
             MenuKind::Search => self.search_data(m),
+            MenuKind::Video => self.video_data(m),
             MenuKind::Folders(page) => self.folder_data(page, &m.query),
         }
     }
@@ -10867,6 +11020,17 @@ impl App {
             None if body == "scene" => {
                 d.items = self.scene_choices();
             }
+            None if body == "video" => {
+                let mut items = self.video_choices("");
+                if items.is_empty() {
+                    d.items = vec![Item::new("/video", "no videos in this repo · press enter or type a path", Act::Run("video".into())).hint("[path]")];
+                } else {
+                    let count = items.len();
+                    let label = if count == 1 { "1 video in this folder" } else { "videos in this folder" };
+                    items.insert(0, Item::new("/video", format!("browse {count} {label} or type a path"), Act::Run("video".into())).hint("[path]"));
+                    d.items = items;
+                }
+            }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
                     let act = if a.starts_with('<') { Act::Complete(format!("/{n} ")) } else { Act::Run(n.to_string()) };
@@ -10900,61 +11064,65 @@ impl App {
             }
             Some((cmd, rest)) => {
                 let cmd = menu::command(cmd).unwrap_or(cmd);
-                let words: Vec<&str> = rest.split(' ').collect();
-                let last = *words.last().unwrap_or(&"");
-                let head = &s[..s.len() - last.len()];
-                let items: Vec<Item> = match (cmd, words.len()) {
-                    ("new", _) | ("handoff", 1) => {
-                        let have_kind = words[..words.len() - 1].iter().any(|w| self.parse_kind(w).is_some());
-                        let mut v = Vec::new();
-                        if !have_kind {
-                            for a in self.ready_agents() {
-                                let c = self.agent_hue(&a);
-                                v.push(Item::new(a.clone(), "", Act::Complete(format!("{head}{a} "))).dot(c));
-                            }
-                        }
-                        if cmd == "new" {
-                            for (w, desc) in [("wt", "its own git worktree"), ("bili", "through billion-context")] {
-                                if !words.contains(&w) {
-                                    v.push(Item::new(w, desc, Act::Complete(format!("{head}{w} "))));
+                if cmd == "video" {
+                    d.items = self.video_choices(rest);
+                } else {
+                    let words: Vec<&str> = rest.split(' ').collect();
+                    let last = *words.last().unwrap_or(&"");
+                    let head = &s[..s.len() - last.len()];
+                    let items: Vec<Item> = match (cmd, words.len()) {
+                        ("new", _) | ("handoff", 1) => {
+                            let have_kind = words[..words.len() - 1].iter().any(|w| self.parse_kind(w).is_some());
+                            let mut v = Vec::new();
+                            if !have_kind {
+                                for a in self.ready_agents() {
+                                    let c = self.agent_hue(&a);
+                                    v.push(Item::new(a.clone(), "", Act::Complete(format!("{head}{a} "))).dot(c));
                                 }
                             }
+                            if cmd == "new" {
+                                for (w, desc) in [("wt", "its own git worktree"), ("bili", "through billion-context")] {
+                                    if !words.contains(&w) {
+                                        v.push(Item::new(w, desc, Act::Complete(format!("{head}{w} "))));
+                                    }
+                                }
+                            }
+                            v
                         }
-                        v
-                    }
-                    ("model", 1) => {
-                        let agent = self.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_default();
-                        self.catalog.get(&agent).into_iter().flatten().map(|x| {
-                            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
-                            Item::new(x.id.clone(), if label == x.id { x.desc.clone() } else { label }, Act::Run(format!("model {}", x.id)))
-                        }).collect()
-                    }
-                    ("bili", 1) => vec![
-                        Item::new("on", "route through billion-context", Act::Run("bili on".into())),
-                        Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
-                    ],
-                    ("evolve", 1) => vec![
-                        Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
-                        Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
-                    ],
-                    ("memory", 1) => vec![
-                        Item::new("list", "list project and user memory entries", Act::Run("memory list".into())),
-                        Item::new("show", "show a memory entry", Act::Complete("/memory show ".into())),
-                        Item::new("add", "save a project memory entry", Act::Complete("/memory add ".into())),
-                        Item::new("rm", "remove a project memory entry", Act::Complete("/memory rm ".into())),
-                    ],
-                    ("skills", 1) => vec![
-                        Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
-                    ],
-                    ("scene", 1) => self.scene_choices(),
-                    ("update", 1) => vec![
-                        Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
-                        Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
-                        Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
-                    ],
-                    _ => Vec::new(),
-                };
-                d.items = menu::filter(items, last);
+                        ("model", 1) => {
+                            let agent = self.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_default();
+                            self.catalog.get(&agent).into_iter().flatten().map(|x| {
+                                let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+                                Item::new(x.id.clone(), if label == x.id { x.desc.clone() } else { label }, Act::Run(format!("model {}", x.id)))
+                            }).collect()
+                        }
+                        ("bili", 1) => vec![
+                            Item::new("on", "route through billion-context", Act::Run("bili on".into())),
+                            Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
+                        ],
+                        ("evolve", 1) => vec![
+                            Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
+                            Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
+                        ],
+                        ("memory", 1) => vec![
+                            Item::new("list", "list project and user memory entries", Act::Run("memory list".into())),
+                            Item::new("show", "show a memory entry", Act::Complete("/memory show ".into())),
+                            Item::new("add", "save a project memory entry", Act::Complete("/memory add ".into())),
+                            Item::new("rm", "remove a project memory entry", Act::Complete("/memory rm ".into())),
+                        ],
+                        ("skills", 1) => vec![
+                            Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
+                        ],
+                        ("scene", 1) => self.scene_choices(),
+                        ("update", 1) => vec![
+                            Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
+                            Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
+                            Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
+                        ],
+                        _ => Vec::new(),
+                    };
+                    d.items = menu::filter(items, last);
+                }
             }
         }
         d.keys = vec![("↵".into(), "run".into()), ("⇥".into(), "complete".into()), ("esc".into(), "hide".into())];
@@ -12080,7 +12248,23 @@ impl App {
             Hit::FileClosePreview => self.explorer.close_preview(),
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
             Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
-            Hit::FilePdfPage(_) | Hit::FilePdfInstall => {}
+            Hit::FileVideoToggle if matches!(self.view, View::Files) => {
+                if let Some(play) = self.explorer.video_mut() {
+                    play.toggle_pause();
+                }
+            }
+            Hit::FileVideoLoop if matches!(self.view, View::Files) => {
+                if let Some(play) = self.explorer.video_mut() {
+                    play.toggle_loop();
+                }
+            }
+            Hit::FileVideoSeek { x, w, duration } if matches!(self.view, View::Files) => {
+                if let Some(play) = self.explorer.video_mut() {
+                    let frac = (f64::from(col.saturating_sub(x)) / f64::from(w.saturating_sub(1).max(1))).clamp(0.0, 1.0);
+                    play.seek_to(frac * duration);
+                }
+            }
+            Hit::FilePdfPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -12122,6 +12306,26 @@ impl App {
             }
             Hit::PreviewImage(path) => self.open_image_popup(&path),
             Hit::CloseImagePopup => self.image_popup = None,
+            Hit::CloseVideo => {
+                self.video = None;
+                self.video_area = None;
+            }
+            Hit::PopupVideoToggle => {
+                if let Some(play) = self.video.as_mut() {
+                    play.toggle_pause();
+                }
+            }
+            Hit::PopupVideoLoop => {
+                if let Some(play) = self.video.as_mut() {
+                    play.toggle_loop();
+                }
+            }
+            Hit::PopupVideoSeek { x, w, duration } => {
+                if let Some(play) = self.video.as_mut() {
+                    let frac = (f64::from(col.saturating_sub(x)) / f64::from(w.saturating_sub(1).max(1))).clamp(0.0, 1.0);
+                    play.seek_to(frac * duration);
+                }
+            }
             Hit::Unqueue(i) => {
                 if let Some((text, images)) = self.threads.get_mut(i).and_then(|t| t.queue.pop()) {
                     self.set_focus(i);
@@ -12813,7 +13017,12 @@ impl App {
             "video" => {
                 if rest.is_empty() {
                     self.video = None;
-                    self.say("usage: /video <path>  \u{00b7}  esc stops");
+                    self.video_area = None;
+                    self.open_menu(MenuKind::Video);
+                } else if rest == "stop" || rest == "off" {
+                    self.video = None;
+                    self.video_area = None;
+                    self.say("stopped");
                 } else {
                     self.open_video(&rest);
                 }
@@ -13735,6 +13944,8 @@ mod tests {
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            video_area: None,
+            video_cache: std::cell::RefCell::new(None),
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -16100,6 +16311,48 @@ index 111..222 100644
         app.remove_folder(app.folders[0].id);
         assert_eq!(app.threads[0].meta.folder, None);
         assert_eq!(app.threads.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn video_slash_discovers_repo_videos_and_opens_relative_to_focused_room() {
+        let launch = tempfile::tempdir().unwrap();
+        let room_repo = tempfile::tempdir().unwrap();
+        std::fs::write(launch.path().join("wrong_repo.mp4"), b"123").unwrap();
+        std::fs::create_dir_all(room_repo.path().join("clips")).unwrap();
+        std::fs::create_dir_all(room_repo.path().join("assets")).unwrap();
+        std::fs::create_dir_all(room_repo.path().join(".git")).unwrap();
+        std::fs::write(room_repo.path().join("clips/intro.mp4"), b"abcdef").unwrap();
+        std::fs::write(room_repo.path().join("assets/demo.mov"), b"123456").unwrap();
+        std::fs::write(room_repo.path().join(".git/skip.mp4"), b"1").unwrap();
+
+        let (mut app, _) = test_app(launch.path().to_path_buf());
+        let mut meta = test_meta(1, "Repo chat", None, None);
+        meta.cwd = room_repo.path().to_path_buf();
+        app.threads.push(Thread::new(meta, vec![], true));
+
+        app.input = "/video".into();
+        let data = app.menu_data(&Menu::new(MenuKind::Slash));
+        let labels: Vec<_> = data.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["/video", "assets/demo.mov", "clips/intro.mp4"]);
+
+        app.input = "/video intro".into();
+        let filtered = app.menu_data(&Menu::new(MenuKind::Slash));
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].label, "clips/intro.mp4");
+        assert_eq!(app.resolve_video_path("clips/intro.mp4"), room_repo.path().join("clips/intro.mp4"));
+
+        app.input.clear();
+        app.slash("video");
+        let Some(menu) = app.menu.as_ref() else { panic!("expected video picker menu") };
+        assert_eq!(menu.kind, MenuKind::Video);
+        let picker = app.menu_data(menu);
+        assert_eq!(picker.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["assets/demo.mov", "clips/intro.mp4"]);
+
+        let mut custom_menu = Menu::new(MenuKind::Video);
+        custom_menu.query = "~/Movies/custom.mp4".into();
+        let custom = app.menu_data(&custom_menu);
+        assert_eq!(custom.items.len(), 1);
+        assert_eq!(custom.items[0].label, "Open ~/Movies/custom.mp4");
     }
 
     #[tokio::test]

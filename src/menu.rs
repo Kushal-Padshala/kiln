@@ -60,7 +60,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("delete", "", "", "delete this room and its history for good"),
     ("day", "", "", "light theme"),
     ("scene", "", "[dusk|dawn|ember|storm|night|aurora|peaks|dunes|sea|mix|next]", "landscape: toggle, pin one, or one per room"),
-    ("video", "", "<path>", "play a video in this room (esc stops)"),
+    ("video", "", "[path]", "play a video in this room (esc stops)"),
     ("update", "", "[now|check|preview]", "check for updates, preview forge, or upgrade kiln"),
     ("night", "", "", "dark theme"),
     ("help", "", "", "every command and key"),
@@ -80,6 +80,7 @@ pub enum Kind {
     Import,
     Archived,
     Search,
+    Video,
     Folders(Folders),
 }
 

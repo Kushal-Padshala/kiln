@@ -40,6 +40,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.diff_list = None;
     app.explorer.tree_area = None;
     app.explorer.preview_area = None;
+    app.video_area = None;
     app.hits.clear();
     app.sel_regions.clear();
     app.todo_caret = None;
@@ -245,6 +246,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if app.image_popup.is_none()
+        && app.video.is_none()
         && let Some(c) = cursor
     {
         f.set_cursor_position(c);
@@ -3375,33 +3377,93 @@ fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
 }
 
 fn draw_video(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
-    let Some(play) = app.video.as_mut() else { return };
-    play.poll();
-    let w = area.width.saturating_sub(4).clamp(20, 72);
-    let h = area.height.saturating_sub(4).max(6);
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + 1;
-    let panel = Rect::new(x, y, w, h.min(area.height.saturating_sub(2)));
-    let bg = Style::new().bg(pal.wall).fg(pal.ink);
-    for row in panel.top()..panel.bottom() {
-        buf.set_string(panel.x, row, " ".repeat(panel.width as usize), bg);
-    }
-    let title = format!(" {}  esc stops", play.title);
-    buf.set_string(panel.x, panel.y, fit(&title, panel.width as usize), bg.add_modifier(Modifier::BOLD));
-    if let Some(err) = play.err.clone() {
-        buf.set_string(panel.x + 1, panel.y + 2, fit(&err, panel.width as usize - 2), bg.fg(pal.ember));
+    let Some(play) = app.video.as_mut() else {
+        app.video_area = None;
+        return;
+    };
+    if area.width < 20 || area.height < 8 {
+        app.video_area = None;
         return;
     }
-    if let Some(lines) = play.frame_lines(panel.width.saturating_sub(2)) {
-        for (i, line) in lines.iter().enumerate() {
-            let yy = panel.y + 2 + i as u16;
-            if yy + 1 >= panel.bottom() {
-                break;
-            }
-            buf.set_line(panel.x + 1, yy, line, panel.width.saturating_sub(2));
-        }
+    play.poll();
+    let max_w = area.width.saturating_sub(4).max(20).min(area.width);
+    let max_h = area.height.saturating_sub(2).max(8).min(area.height);
+    let inner_max_w = max_w.saturating_sub(2).max(16);
+    let inner_max_h = max_h.saturating_sub(4).max(4);
+    let min_bar_w = (play.title.width() + 28).max(48) as u16;
+    let (w, h) = if let Some(err) = &play.err {
+        let w = ((err.width() + 4) as u16).max((play.title.width() + 12) as u16).clamp(32.min(max_w), max_w);
+        (w, 7.min(max_h))
+    } else if let Some(frame) = &play.frame {
+        let (cols, rows) = frame.fit_placement(usize::from(inner_max_w), usize::from(inner_max_h));
+        let w = ((cols as u16) + 2).max(min_bar_w.min(max_w)).clamp(24.min(max_w), max_w);
+        let h = ((rows as u16) + 4).clamp(8.min(max_h), max_h);
+        (w, h)
+    } else if let Some((dw, dh)) = play.dims {
+        let probe_frame = crate::pic::kitty_frame(0, dw, dh, Vec::new());
+        let (cols, rows) = probe_frame.fit_placement(usize::from(inner_max_w), usize::from(inner_max_h));
+        let w = ((cols as u16) + 2).max(min_bar_w.min(max_w)).clamp(24.min(max_w), max_w);
+        let h = ((rows as u16) + 4).clamp(8.min(max_h), max_h);
+        (w, h)
     } else {
-        buf.set_string(panel.x + 1, panel.y + 2, "opening\u{2026}", bg.fg(pal.dim));
+        (max_w, max_h)
+    };
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let panel = Rect::new(x, y, w, h);
+    fade_cells(buf, area, pal.ground, 0.25);
+    app.video_area = Some(panel);
+    for yy in panel.top()..panel.bottom() {
+        for xx in panel.left()..panel.right() {
+            if let Some(c) = buf.cell_mut((xx, yy)) {
+                c.reset();
+            }
+        }
+    }
+    let bg = pal.wall;
+    let edge = mix(pal.ground, pal.ink, 0.28);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(panel, base);
+    let border_line = |l: &str, mid: &str, rr: &str| format!("{l}{}{rr}", mid.repeat(panel.width.saturating_sub(2) as usize));
+    buf.set_string(panel.x, panel.y, border_line("╭", "─", "╮"), base.fg(edge));
+    buf.set_string(panel.x, panel.bottom() - 1, border_line("╰", "─", "╯"), base.fg(edge));
+    for yy in panel.y + 1..panel.bottom() - 1 {
+        buf.set_string(panel.x, yy, "│", base.fg(edge));
+        buf.set_string(panel.right() - 1, yy, "│", base.fg(edge));
+    }
+    let close_r = Rect::new(panel.right().saturating_sub(4), panel.y + 1, 3, 1);
+    let close_st = Style::new().bg(mix(bg, pal.ink, 0.14)).fg(pal.ink).add_modifier(Modifier::BOLD);
+    buf.set_string(close_r.x, close_r.y, " × ", close_st);
+    app.hits.push((close_r, Hit::CloseVideo));
+    let head_room = close_r.x.saturating_sub(panel.x + 3) as usize;
+    let dim_txt = match (play.dims, play.fps) {
+        (Some((pw, ph)), fps) => format!("  {pw}×{ph} · {fps:.0}fps"),
+        _ => String::new(),
+    };
+    let name_room = head_room.saturating_sub(2 + dim_txt.width());
+    let head_name = format!("▶ {}", fit(&play.title, name_room));
+    let hw = head_name.width() as u16;
+    buf.set_string(panel.x + 2, panel.y + 1, &head_name, base.add_modifier(Modifier::BOLD));
+    if !dim_txt.is_empty() && hw as usize + dim_txt.width() <= head_room {
+        buf.set_string(panel.x + 2 + hw, panel.y + 1, &dim_txt, base.fg(pal.dim));
+    }
+    let inner = Rect::new(panel.x + 1, panel.y + 2, panel.width.saturating_sub(2), panel.height.saturating_sub(3));
+    if inner.height >= 2 && inner.width >= 4 {
+        let canvas = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+        let bar = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        draw_video_surface(
+            buf,
+            canvas,
+            Some(bar),
+            play,
+            pal.ground,
+            bg,
+            Hit::PopupVideoToggle,
+            Hit::PopupVideoLoop,
+            |x, w, duration| Hit::PopupVideoSeek { x, w, duration },
+            &mut app.hits,
+            pal,
+        );
     }
 }
 
@@ -4580,12 +4642,12 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
     let view = Rect::new(preview.x, preview.y + 1, preview.width, preview.height - 1);
     files.preview_area = Some(view);
-    app.sel_regions.push(view);
     if view.height == 0 {
         return;
     }
     match &mut files.preview {
         Some(Ok(Preview::Text(text))) => {
+            app.sel_regions.push(view);
             if files.preview_layout.as_ref().is_none_or(|layout| layout.width != view.width) {
                 let anchor = files.preview_layout.as_ref().and_then(|layout| layout.rows.get(files.preview_top)).map(|row| row.origin);
                 let path_name = path.to_string_lossy();
@@ -4610,6 +4672,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         }
         Some(Ok(Preview::Image(picture))) => {
             draw_file_picture(buf, view, picture, &mut files.preview_top);
+        }
+        Some(Ok(Preview::Video(play))) => {
+            draw_file_video(buf, view, play, &mut app.hits, pal);
         }
         Some(Ok(Preview::Pdf { index, pages, picture })) => {
             let label = format!("Page {}/{}", *index + 1, *pages);
@@ -4656,6 +4721,146 @@ fn draw_file_picture(buf: &mut Buffer, r: Rect, picture: &mut crate::explorer::P
     for (n, line) in lines.iter().skip(*top).take(r.height as usize).enumerate() {
         buf.set_line(r.x, r.y + n as u16, line, r.width);
     }
+}
+
+fn format_media_time(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    if mins >= 60 {
+        format!("{}:{:02}:{:02}", mins / 60, mins % 60, rem)
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn draw_video_surface(
+    buf: &mut Buffer,
+    canvas: Rect,
+    bar: Option<Rect>,
+    play: &mut crate::video::Play,
+    surface_bg: Color,
+    bar_bg: Color,
+    toggle_hit: Hit,
+    loop_hit: Hit,
+    seek_hit: impl Fn(u16, u16, f64) -> Hit,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    let plain = Style::new().bg(surface_bg).fg(pal.ink);
+    let header = Style::new().bg(bar_bg).fg(pal.ink);
+    buf.set_style(canvas, plain);
+    if let Some(err) = play.err.clone() {
+        if canvas.height > 0 && canvas.width > 2 {
+            buf.set_string(canvas.x + 1, canvas.y, fit(&one_line(&err, 160), canvas.width as usize - 2), plain.fg(pal.ember));
+        }
+    } else if let Some(lines) = play.frame_lines_fit(canvas.width, canvas.height) {
+        let top_y = canvas.y + canvas.height.saturating_sub(lines.len() as u16) / 2;
+        for (i, line) in lines.iter().enumerate() {
+            if i >= canvas.height as usize {
+                break;
+            }
+            buf.set_line(canvas.x, top_y + i as u16, line, canvas.width);
+        }
+        hits.push((canvas, toggle_hit.clone()));
+    } else if canvas.height > 0 && canvas.width > 2 {
+        buf.set_string(canvas.x + 1, canvas.y, fit("Opening video…", canvas.width as usize - 2), plain.fg(pal.dim));
+    }
+
+    let Some(bar) = bar else { return };
+    if bar.width < 10 {
+        return;
+    }
+    buf.set_style(bar, header);
+    let mut cursor_x = bar.x;
+    let toggle_label = if play.ended {
+        " ↻ Replay "
+    } else if play.paused {
+        " ▶ Play "
+    } else {
+        " ⏸ Pause "
+    };
+    let toggle_w = (toggle_label.width() as u16).min(bar.width);
+    let toggle_r = Rect::new(cursor_x, bar.y, toggle_w, 1);
+    buf.set_string(toggle_r.x, toggle_r.y, fit(toggle_label, toggle_w as usize), header.fg(pal.beacon).add_modifier(Modifier::BOLD));
+    hits.push((toggle_r, toggle_hit));
+    cursor_x = toggle_r.right();
+
+    let loop_label = if play.looping { " ↻ loop " } else { " loop " };
+    let loop_w = loop_label.width() as u16;
+    if cursor_x + loop_w + 10 < bar.right() {
+        let loop_r = Rect::new(cursor_x, bar.y, loop_w, 1);
+        let loop_st = if play.looping { header.fg(pal.beacon).add_modifier(Modifier::BOLD) } else { header.fg(pal.dim) };
+        buf.set_string(loop_r.x, loop_r.y, loop_label, loop_st);
+        hits.push((loop_r, loop_hit));
+        cursor_x = loop_r.right();
+    }
+
+    let elapsed = format_media_time(play.elapsed_secs());
+    let time_str = match play.duration {
+        Some(d) => format!(" {elapsed} / {} ", format_media_time(d)),
+        None => format!(" {elapsed} "),
+    };
+    let time_w = time_str.width() as u16;
+    let meta_str = match play.dims {
+        Some((w, h)) => format!(" {w}×{h} · {:.0}fps ", play.fps),
+        None => String::new(),
+    };
+    let meta_w = meta_str.width() as u16;
+    let mut right_x = bar.right();
+    if cursor_x + time_w < right_x {
+        right_x -= time_w;
+        buf.set_string(right_x, bar.y, &time_str, header);
+    }
+    if !meta_str.is_empty() && cursor_x + meta_w + 8 < right_x {
+        right_x -= meta_w;
+        buf.set_string(right_x, bar.y, &meta_str, header.fg(pal.dim));
+    }
+
+    if let Some(dur) = play.duration.filter(|d| *d > 0.0) {
+        let track_start = cursor_x + 1;
+        let track_end = right_x.saturating_sub(1);
+        if track_end > track_start + 5 {
+            let track_w = track_end - track_start;
+            let track_r = Rect::new(track_start, bar.y, track_w, 1);
+            let frac = (play.elapsed_secs() / dur).clamp(0.0, 1.0);
+            let knob = ((f64::from(track_w - 1)) * frac).round() as u16;
+            if knob > 0 {
+                buf.set_string(track_start, bar.y, "━".repeat(knob as usize), header.fg(pal.beacon));
+            }
+            buf.set_string(track_start + knob, bar.y, "●", header.fg(pal.ink));
+            let rest = track_w.saturating_sub(knob + 1);
+            if rest > 0 {
+                buf.set_string(track_start + knob + 1, bar.y, "─".repeat(rest as usize), header.fg(pal.haze));
+            }
+            hits.push((track_r, seek_hit(track_start, track_w, dur)));
+        }
+    }
+}
+
+fn draw_file_video(buf: &mut Buffer, view: Rect, play: &mut crate::video::Play, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
+    play.poll();
+    let (canvas, bar) = if view.height >= 3 {
+        (
+            Rect::new(view.x, view.y, view.width, view.height - 1),
+            Some(Rect::new(view.x, view.bottom() - 1, view.width, 1)),
+        )
+    } else {
+        (view, None)
+    };
+    draw_video_surface(
+        buf,
+        canvas,
+        bar,
+        play,
+        pal.ground,
+        pal.wall,
+        Hit::FileVideoToggle,
+        Hit::FileVideoLoop,
+        |x, w, duration| Hit::FileVideoSeek { x, w, duration },
+        hits,
+        pal,
+    );
 }
 
 fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -7036,6 +7241,252 @@ mod tests {
         let unicode = "界e\u{0301}界e\u{0301}";
         let rows: Vec<_> = preview_wrap(unicode, 3).into_iter().map(|range| &unicode[range]).collect();
         assert_eq!(rows, ["界e\u{0301}", "界e\u{0301}"]);
+    }
+
+    #[tokio::test]
+    async fn files_tab_plays_mp4_in_high_quality_pixels_without_characters() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _ = crate::pic::take_pending();
+        if !crate::pic::kitty() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("demo.mp4");
+        let built = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=1.0", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mp4)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !built {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Test room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let files_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Files)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: files_tab.x, row: files_tab.y, modifiers: KeyModifiers::NONE }));
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        if !matches!(app.explorer.folders.get(&app.explorer.root), Some(Some(_))) {
+            loop {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+                let done = matches!(msg, crate::event::Msg::Explorer(_));
+                app.on_msg(msg);
+                if done {
+                    break;
+                }
+            }
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &mp4).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: row.x, row: row.y, modifiers: KeyModifiers::NONE }));
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            let done = matches!(msg, crate::event::Msg::Explorer(_));
+            app.on_msg(msg);
+            if done {
+                break;
+            }
+        }
+        assert!(matches!(app.explorer.preview, Some(Ok(crate::explorer::Preview::Video(_)))));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if app.explorer.video_mut().is_some_and(|p| p.frame.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(app.explorer.video_mut().is_some_and(|p| p.frame.is_some()), "expected decoded PNG video frame");
+        assert!(app.art_moving());
+        let pending = String::from_utf8_lossy(&crate::pic::take_pending()).into_owned();
+        assert!(pending.contains("a=T,U=1,f=100,"), "expected direct PNG Kitty graphics command: {pending}");
+
+        let preview = app.explorer.preview_area.unwrap();
+        let buf = terminal.backend().buffer();
+        let mut has_kitty_cells = false;
+        let mut has_block_chars = false;
+        for y in preview.y..preview.bottom() {
+            for x in preview.x..preview.right() {
+                let sym = buf[(x, y)].symbol();
+                if sym.starts_with('\u{10EEEE}') {
+                    has_kitty_cells = true;
+                }
+                if sym == "▀" {
+                    has_block_chars = true;
+                }
+            }
+        }
+        assert!(has_kitty_cells, "expected Kitty pixel cells in Files video preview");
+        assert!(!has_block_chars, "video preview must not render block characters");
+
+        let bar_y = preview.bottom() - 1;
+        let bar_line: String = (preview.x..preview.right()).map(|x| buf[(x, bar_y)].symbol()).collect();
+        assert!(bar_line.contains("1280×720"), "{bar_line}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FileVideoSeek { .. })));
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(app.explorer.video_mut().unwrap().paused);
+        assert!(!app.art_moving());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(!app.explorer.video_mut().unwrap().paused);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        assert!(app.explorer.video_mut().unwrap().looping);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.explorer.preview_path.is_none());
+        let _ = crate::pic::take_pending();
+    }
+
+    #[tokio::test]
+    async fn slash_video_opens_big_high_fps_popup_without_characters() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _ = crate::pic::take_pending();
+        if !crate::pic::kitty() {
+            return;
+        }
+        let launch = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("media")).unwrap();
+        let mp4 = repo.path().join("media/highfps.mp4");
+        let built = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=0.6", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mp4)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !built {
+            return;
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), launch.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Repo room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: repo.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        app.input = "/video media/highfps.mp4".into();
+        app.cursor = app.input.len();
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let play = app.video.as_ref().expect("popup video open");
+        assert_eq!(play.dims, Some((1280, 720)));
+        assert_eq!(play.fps, 60.0);
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 46)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if app.video.as_ref().is_some_and(|p| p.frame.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+        assert!(app.video.as_ref().is_some_and(|p| p.frame.is_some()), "expected decoded 60fps PNG frame");
+        assert!(app.art_moving());
+        let pending = String::from_utf8_lossy(&crate::pic::take_pending()).into_owned();
+        assert!(pending.contains("a=T,U=1,f=100,"), "{pending}");
+
+        let area = app.video_area.expect("popup video area");
+        assert!(area.width > 120, "expected large video popup, got width {}", area.width);
+        assert!(area.height > 30, "expected tall video popup, got height {}", area.height);
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(area.x, area.y)].symbol(), "╭");
+        let header_line: String = (area.x..area.right()).map(|x| buf[(x, area.y + 1)].symbol()).collect();
+        assert!(header_line.contains("1280×720"), "{header_line}");
+        assert!(header_line.contains("60fps"), "{header_line}");
+
+        let mut has_kitty_cells = false;
+        let mut has_block_chars = false;
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let sym = buf[(x, y)].symbol();
+                if sym.starts_with('\u{10EEEE}') {
+                    has_kitty_cells = true;
+                }
+                if sym == "▀" {
+                    has_block_chars = true;
+                }
+            }
+        }
+        assert!(has_kitty_cells, "expected Kitty pixel cells in video popup");
+        assert!(!has_block_chars, "video popup must not render block characters");
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(app.video.as_ref().unwrap().paused);
+        assert!(!app.art_moving());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        assert!(app.video.as_ref().unwrap().looping);
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::CloseVideo).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: close_btn.x, row: close_btn.y, modifiers: KeyModifiers::NONE }));
+        assert!(app.video.is_none());
+        let _ = crate::pic::take_pending();
     }
 
     #[test]
