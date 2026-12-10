@@ -15,6 +15,8 @@ enum Purpose {
     Auth,
     Session,
     Prompt,
+    /// A `session/prompt` sent while a turn is already open. It joins that turn.
+    Steer,
     SetConfig(String),
     SetThought(String),
     SetModel,
@@ -59,6 +61,10 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
 
     let mut session: Option<String> = None;
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
+    // A steer the agent refused because a prompt was already running, sent when that prompt returns.
+    let mut later: Vec<(String, Vec<String>)> = Vec::new();
+    // session/prompt id for a steer, so a "prompt already in progress" error can be retried.
+    let mut steer_sent: HashMap<i64, (String, Vec<String>)> = HashMap::new();
     let mut loading = false;
     let mut can_image = false;
     let mut resuming = false;
@@ -108,6 +114,19 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         }
                         _ => queued.push((text, images)),
                     }},
+                    Cmd::Steer { text, images } => match (&session, loading) {
+                        // A second session/prompt is the steer. Agy applies it with Lease.Steer;
+                        // other ACP agents take the same call as a follow-up in the open turn.
+                        (Some(s), false) => {
+                            let m = send_req(&mut pending, "session/prompt",
+                                json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Steer);
+                            if let Some(id) = m["id"].as_i64() {
+                                steer_sent.insert(id, (text, images));
+                            }
+                            p.send(&m).await?;
+                        }
+                        _ => queued.push((text, images)),
+                    },
                     Cmd::Interrupt => {
                         for id in asks.drain(..) {
                             p.send(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await?;
@@ -267,12 +286,27 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             p.send(&req).await?;
                         }
                         Purpose::Prompt => {
-                            if let Some(e) = err { emit.send(AgentEvent::Error(e)); }
-                            let stop = v["result"]["stopReason"].as_str().unwrap_or("end_turn");
-                            emit.send(AgentEvent::ApprovalGone);
-                            emit.send(AgentEvent::TurnDone {
-                                usage: (stop != "end_turn").then(|| stop.replace('_', " ")),
-                            });
+                            if let Some(e) = &err { emit.send(AgentEvent::Error(e.clone())); }
+                            if !prompt_open(&pending) {
+                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, &mut p).await?;
+                            }
+                        }
+                        Purpose::Steer => {
+                            let saved = v["id"].as_i64().and_then(|id| steer_sent.remove(&id));
+                            if let Some(e) = &err {
+                                // The agent only accepts one prompt at a time: keep the text
+                                // and send it when the open prompt returns.
+                                if prompt_busy(e) {
+                                    if let Some(item) = saved {
+                                        later.push(item);
+                                    }
+                                } else {
+                                    emit.send(AgentEvent::Error(e.clone()));
+                                }
+                            }
+                            if !prompt_open(&pending) {
+                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, &mut p).await?;
+                            }
                         }
                         Purpose::SetConfig(m) => match err {
                             None => {
@@ -457,6 +491,53 @@ fn finish_if_done(u: &Value, id: String, emit: &Emitter) {
         })
         .unwrap_or_default();
     emit.send(AgentEvent::ToolEnd { id, ok: status == "completed", output: tail_lines(&output, 8) });
+}
+
+/// True while a prompt or a steer is still waiting on the agent.
+fn prompt_open(pending: &HashMap<i64, Purpose>) -> bool {
+    pending.values().any(|p| matches!(p, Purpose::Prompt | Purpose::Steer))
+}
+
+/// The agent rejected a second prompt because one is still running.
+fn prompt_busy(err: &str) -> bool {
+    let err = err.to_lowercase();
+    err.contains("already in progress") || err.contains("active turn") || err.contains("prompt already")
+}
+
+/// End the turn once nothing is in flight. A steer the agent refused is sent
+/// first, as its own prompt, and the turn stays open until that prompt returns.
+async fn finish_prompt<F>(
+    v: &Value,
+    later: &mut Vec<(String, Vec<String>)>,
+    session: &Option<String>,
+    can_image: bool,
+    pending: &mut HashMap<i64, Purpose>,
+    send_req: &mut F,
+    emit: &Emitter,
+    p: &mut Proc,
+) -> anyhow::Result<()>
+where
+    F: FnMut(&mut HashMap<i64, Purpose>, &str, Value, Purpose) -> Value,
+{
+    if let Some(s) = session {
+        if !later.is_empty() {
+            let (text, images) = later.remove(0);
+            let m = send_req(
+                pending,
+                "session/prompt",
+                json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}),
+                Purpose::Prompt,
+            );
+            p.send(&m).await?;
+            return Ok(());
+        }
+    }
+    let stop = v["result"]["stopReason"].as_str().unwrap_or("end_turn");
+    emit.send(AgentEvent::ApprovalGone);
+    emit.send(AgentEvent::TurnDone {
+        usage: (stop != "end_turn").then(|| stop.replace('_', " ")),
+    });
+    Ok(())
 }
 
 /// ACP prompt content: images first (when the agent accepts them), then text.
@@ -717,5 +798,34 @@ mod own_tool_tests {
         assert_eq!(super::auth_method(true, false, &methods), None);
         assert_eq!(super::auth_method(false, true, &methods), None);
         assert_eq!(super::auth_method(false, false, &methods).as_deref(), Some("cursor_login"));
+    }
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::{prompt_busy, prompt_open, Purpose};
+    use std::collections::HashMap;
+
+    #[test]
+    fn only_a_busy_turn_holds_a_steer() {
+        assert!(prompt_busy("Request already in progress"));
+        assert!(prompt_busy("operation already in progress"));
+        assert!(prompt_busy("no active turn"));
+        assert!(prompt_busy("Prompt already running"));
+        assert!(!prompt_busy("already signed in"));
+        assert!(!prompt_busy("session not found"));
+    }
+
+    #[test]
+    fn a_steer_counts_as_an_open_prompt() {
+        let mut pending = HashMap::new();
+        assert!(!prompt_open(&pending));
+        pending.insert(1, Purpose::SetModel);
+        assert!(!prompt_open(&pending));
+        pending.insert(2, Purpose::Steer);
+        assert!(prompt_open(&pending));
+        pending.remove(&2);
+        pending.insert(3, Purpose::Prompt);
+        assert!(prompt_open(&pending));
     }
 }

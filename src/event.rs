@@ -104,8 +104,12 @@ pub enum AgentEvent {
 /// What the UI asks a provider to do.
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    /// Text plus local image paths.
+    /// Text plus local image paths. Starts a turn, or waits until the current one ends.
     Prompt { text: String, images: Vec<String> },
+    /// Text plus local image paths delivered into the turn that is already running.
+    /// Codex uses `turn/steer`. Claude takes a user message in the same turn.
+    /// ACP agents (agy, opencode, and the rest) take another `session/prompt`.
+    Steer { text: String, images: Vec<String> },
     Interrupt,
     SetModel(String),
     /// Reasoning effort for the next turn and after.

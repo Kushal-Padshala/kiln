@@ -102,6 +102,7 @@ pub struct HarnessSpec {
     pub subagent_policy: Option<String>,
     pub memory_summary: Option<String>,
     pub skills_index: Option<String>,
+    pub procedures: Option<String>,
 }
 
 impl HarnessSpec {
@@ -113,6 +114,7 @@ impl HarnessSpec {
             subagent_policy: self.subagent_policy.as_deref(),
             memory_summary: self.memory_summary.as_deref(),
             skills_index: self.skills_index.as_deref(),
+            procedures: self.procedures.as_deref(),
         }
     }
 
@@ -123,6 +125,7 @@ impl HarnessSpec {
             && self.subagent_policy.is_none()
             && self.memory_summary.is_none()
             && self.skills_index.is_none()
+            && self.procedures.is_none()
     }
 }
 
@@ -137,12 +140,14 @@ pub fn build_harness_spec(
     if let Some(s) = store {
         let provider_key = format!("{}:{project_id}", kind.name());
         if let Ok(Some((bundle, _rev))) = s.load_harness(&provider_key).or_else(|_| s.load_harness(project_id)) {
+            let procedures = bundle.procedure_prompt();
             let opt = |v: String| (!v.trim().is_empty()).then_some(v);
             out.instructions = opt(bundle.instructions);
             out.tool_guidance = opt(bundle.tool_guidance);
             out.guardrails = opt(bundle.guardrails);
             out.subagent_policy = opt(bundle.subagent_policy);
             out.skills_index = opt(bundle.skills_index);
+            out.procedures = procedures;
         }
     }
 

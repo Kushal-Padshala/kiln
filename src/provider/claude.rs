@@ -116,7 +116,9 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 let Some(cmd) = cmd else { return Ok(()) };
                 seq += 1;
                 match cmd {
-                    Cmd::Prompt { text, images } => {
+                    Cmd::Prompt { text, images } | Cmd::Steer { text, images } => {
+                        // A user message while a turn is open is Claude's steer: the CLI
+                        // delivers it when the current tool calls finish, in the same turn.
                         match user_message(&text, &images) {
                             Ok(message) => p.send(&message).await?,
                             Err(e) => {

@@ -5,8 +5,10 @@
 //! The bottom of the frame sinks into the ground colour, so text and the
 //! composer always sit on dark.
 //!
-//! Drawn in half-block pixels with continuous colour (a fine ordered grain
-//! gives it a painted texture). When nothing moves, nothing is redrawn.
+//! Drawn in half-block pixels with continuous colour. True colour keeps that
+//! colour; a coarse grain on a dark sky reads as black spots. A 256-colour
+//! terminal still dithers so its few levels don't band. When nothing moves,
+//! nothing is redrawn.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -292,8 +294,8 @@ pub struct Scene {
     seed: i32,
     weather: Option<Weather>,
     layers: [Layer; 2],
-    /// Full colour: a fine grain for texture. Otherwise ordered dither so the
-    /// 256-colour palette doesn't band.
+    /// True colour paints the computed colour. A coarse grain there turns a flat
+    /// night into a checker of darker cells. The 256-colour palette still dithers.
     tc: bool,
 }
 
@@ -549,11 +551,14 @@ impl Scene {
         lerp(col, self.ground, ease(((v - sink_start) / (1.0 - sink_start)).clamp(0.0, 1.0)).powf(0.85) * 0.94)
     }
 
-    /// Texture: a fine ordered grain in full colour, a proper dither otherwise.
+    /// 256-colour frames dither so a few levels don't band. True colour keeps the
+    /// computed colour: the same grain on a dark flat sky is a checker of black spots.
     fn finish(&self, c: Rgb, x: u16, py: u16) -> Rgb {
+        if self.tc {
+            return c;
+        }
         let b = BAYER[((py & 3) * 4 + (x & 3)) as usize] as f32 / 16.0 - 0.5;
-        let levels = if self.tc { 28.0 } else { 6.0 };
-        c.map(|v| ((v * levels + b).round() / levels).clamp(0.0, 1.0))
+        c.map(|v| ((v * 6.0 + b).round() / 6.0).clamp(0.0, 1.0))
     }
 }
 
@@ -570,24 +575,20 @@ thread_local! {
 /// Paint the sky for `frame` into `region`. Rendered pixels are kept while the
 /// camera is still, so a resting screen costs nothing; while it moves (scroll,
 /// drift) it re-renders in the smallest steps that show.
-pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, alpha: impl Fn(u16, u16) -> f32) {
-    paint_prose(buf, frame, pal, look, horizon, region, None, alpha);
-}
-
-pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, prose: Option<Rect>, alpha: impl Fn(u16, u16) -> f32) {
-    // The clouds drift about a pixel a second while an agent works, and warmth eases
-    // over half a second: rendering them at frame rate (up to 120 times a second,
-    // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
-    // change that shows, so a working screen re-renders the sky ~4 times a second.
-    let mut look = look;
+fn quantize(mut look: Look) -> Look {
     look.drift = (look.drift / DRIFT_STEP).floor() * DRIFT_STEP;
     look.warm = (look.warm * 24.0).round() / 24.0;
-    // Scrolling glides through fractional lines, but a line moves the near layer
-    // only ~0.2 px: whole lines look the same and render once per line, not per frame.
     look.pan = look.pan.round();
+    look
+}
+
+/// The sky's pixel buffer. The last two frames stay cached, so a dissolve can
+/// sample the sky being left and the sky being entered without drawing twice.
+fn field(frame: Rect, pal: &Pal, look: Look, horizon: f32) -> std::rc::Rc<(Vec<Rgb>, Vec<bool>)> {
+    let look = quantize(look);
     let wkey = look.weather.map(Weather::key);
     let key: Key = (frame, horizon.to_bits(), look.pan.to_bits(), look.drift.to_bits(), look.warm.to_bits(), pal.ground, look.variant, look.seed, wkey);
-    let data = CACHE.with(|c| {
+    CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(i) = c.iter().position(|(k, _)| *k == key) {
             return c[i].1.clone();
@@ -600,15 +601,14 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
             PRESETS[look.variant as usize % PRESETS.len()].stars && is_night(pal.ground)
         };
         // The same sky a moment earlier (only drift, warmth or pan moved). A pixel
-        // keeps its old colour unless it moved by more than a grain step: otherwise
-        // the grain flickers across the whole sky on every drift step, and every flip
-        // is an escape sequence to the terminal. Only what visibly moved is resent.
+        // keeps its old colour unless the change would show: otherwise one drift
+        // step repaints every cell, and every cell is an escape sequence.
         let prev = c
             .iter()
             .rev()
             .find(|(k, _)| k.0 == key.0 && k.1 == key.1 && k.5 == key.5 && k.6 == key.6 && k.7 == key.7 && k.8 == key.8)
             .map(|(_, d)| d.clone());
-        let step = if scene.tc { 1.5 / 28.0 } else { 0.0 };
+        let step = if scene.tc { 0.5 / 255.0 } else { 0.0 };
         let mut v = Vec::with_capacity(frame.width as usize * rows as usize);
         let mut clear = Vec::with_capacity(v.capacity());
         for py in 0..rows {
@@ -632,7 +632,36 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
         }
         c.push((key, v.clone()));
         v
-    });
+    })
+}
+
+pub fn paint(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon: f32, region: Rect, alpha: impl Fn(u16, u16) -> f32) {
+    paint_prose(buf, frame, pal, look, horizon, region, None, None, alpha);
+}
+
+/// `blend` is `(sky being left, 0..1 toward look)`. The two cached fields are
+/// mixed per pixel, so a preset change keeps a sky under the transcript instead
+/// of dipping the frame to empty ground.
+pub fn paint_prose(
+    buf: &mut Buffer,
+    frame: Rect,
+    pal: &Pal,
+    look: Look,
+    horizon: f32,
+    region: Rect,
+    prose: Option<Rect>,
+    blend: Option<(Look, f32)>,
+    alpha: impl Fn(u16, u16) -> f32,
+) {
+    // The clouds drift about a pixel a second while an agent works, and warmth eases
+    // over half a second: rendering them at frame rate (up to 120 times a second,
+    // ~10 noise lookups a pixel) bought nothing visible. Step each to the smallest
+    // change that shows, so a working screen re-renders the sky ~4 times a second.
+    let look = quantize(look);
+    let mix = blend.map(|(_, m)| m.clamp(0.0, 1.0)).unwrap_or(1.0);
+    let veil = if blend.is_some() { mix } else { 1.0 };
+    let data = field(frame, pal, look, horizon);
+    let under = blend.map(|(from, _)| field(frame, pal, from, horizon));
     let (px, clear) = (&data.0, &data.1);
     let ground = pix::of(pal.ground);
     let pr = &PRESETS[look.variant as usize % PRESETS.len()];
@@ -666,12 +695,18 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 continue;
             }
             let cx = (x - frame.x) as usize;
-            let mut top = lerp(ground, px[row * w + cx], a);
-            let mut low = lerp(ground, px[(row + 1) * w + cx], a);
-            if storm_flash > 0.0 {
+            let i = row * w + cx;
+            let (src_top, src_low) = if let Some(under) = under.as_ref() {
+                (lerp(under.0[i], px[i], mix), lerp(under.0[i + w], px[i + w], mix))
+            } else {
+                (px[i], px[i + w])
+            };
+            let mut top = lerp(ground, src_top, a);
+            let mut low = lerp(ground, src_low, a);
+            if veil > 0.01 && storm_flash > 0.0 {
                 let patch = pix::hash((x / 6) as i32 + (look.twinkle * 0.3) as i32, (y / 3) as i32);
                 if patch > 0.45 && y < hz_cell + 2 {
-                    let f = storm_flash * ((patch - 0.45) / 0.55) * a;
+                    let f = storm_flash * ((patch - 0.45) / 0.55) * a * veil;
                     top = lerp(top, pix::rgb(0xDCE6FF), f);
                     low = lerp(low, pix::rgb(0xDCE6FF), f);
                 }
@@ -683,27 +718,27 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
             // Stars in clear night sky, in braille: a dot each, twinkling slowly.
             let wx = ((x as f32 + pan_far) * 2.0).floor() as i32;
             let n = pix::hash(wx / 2, y as i32 * 7 + 3);
-            if stars && clear[row * w + cx] && clear[(row + 1) * w + cx] && n > 0.965 {
+            if veil > 0.01 && stars && clear[row * w + cx] && clear[(row + 1) * w + cx] && n > 0.965 {
                 let bit = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80][(pix::hash(wx / 2, y as i32) * 7.99) as usize];
                 let tw = 0.6 + 0.4 * (look.twinkle * (0.5 + pix::hash(wx, 5) * 1.5) + pix::hash(wx, 9) * std::f32::consts::TAU).sin();
-                let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a;
+                let b = (0.35 + 0.65 * ((n - 0.965) / 0.035).powi(2)) * tw * a * veil;
                 let bg = lerp(top, low, 0.5);
                 cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(lerp(bg, pix::rgb(0xDDE4FF), b))).set_bg(pix::to_color(bg));
-            } else if weather.is_none() && pr.mood == Mood::Ember && night_pal && y + 1 >= hz_cell.saturating_sub(4) && y < frame.bottom().saturating_sub(2) {
+            } else if veil > 0.01 && weather.is_none() && pr.mood == Mood::Ember && night_pal && y + 1 >= hz_cell.saturating_sub(4) && y < frame.bottom().saturating_sub(2) {
                 let drift_y = y as i32 + (look.twinkle * 2.2) as i32;
                 let e = pix::hash(x as i32 * 3 + 5, drift_y * 5 + 11);
                 if e > 0.986 {
                     let flicker = 0.45 + 0.55 * (look.twinkle * 4.0 + e * 40.0).sin().abs();
                     let bit = [0x01, 0x04, 0x10, 0x40][(e * 399.0) as usize % 4];
                     let bg = lerp(top, low, 0.5);
-                    let fg = lerp(bg, pix::rgb(0xFFAE52), flicker * a * 0.9);
+                    let fg = lerp(bg, pix::rgb(0xFFAE52), flicker * a * veil * 0.9);
                     cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
                 } else if pix::to_color(top) == pix::to_color(low) {
                     cell.set_bg(pix::to_color(top));
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if (weather.is_some_and(|w| w.rain_intensity > 0.0) || (weather.is_none() && pr.mood == Mood::Storm && night_pal)) && y < frame.bottom().saturating_sub(2) {
+            } else if veil > 0.01 && (weather.is_some_and(|w| w.rain_intensity > 0.0) || (weather.is_none() && pr.mood == Mood::Storm && night_pal)) && y < frame.bottom().saturating_sub(2) {
                 let (intensity, slant) = weather.map_or((0.65, 0.5), |w| (w.rain_intensity, w.wind_vx * 0.7));
                 let fall = (y as i32 - (look.twinkle * (9.0 + 5.0 * intensity)) as i32).rem_euclid(19);
                 let shift = ((y as f32) * slant).round() as i32;
@@ -712,7 +747,7 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 let thresh = 0.993 - 0.025 * intensity;
                 if r > thresh {
                     let bg = lerp(top, low, 0.5);
-                    let fg = lerp(bg, pix::rgb(0xA4B8DC), (0.28 + 0.22 * intensity) * a);
+                    let fg = lerp(bg, pix::rgb(0xA4B8DC), (0.28 + 0.22 * intensity) * a * veil);
                     let ch = if slant > 0.35 { '⢇' } else if slant < -0.35 { '⡎' } else if r > thresh + 0.008 { '⡇' } else { '⠇' };
                     cell.set_char(ch).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
                 } else if pix::to_color(top) == pix::to_color(low) {
@@ -720,7 +755,7 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if let Some(w) = weather.filter(|w| w.snow_intensity > 0.0) && y < frame.bottom().saturating_sub(2) {
+            } else if veil > 0.01 && let Some(w) = weather.filter(|w| w.snow_intensity > 0.0) && y < frame.bottom().saturating_sub(2) {
                 let speed = 2.6 + 1.4 * w.snow_intensity;
                 let fall = (y as i32 - (look.twinkle * speed) as i32).rem_euclid(23);
                 let drift = ((look.twinkle * 1.4 + y as f32 * 0.35).sin() * 1.2 + look.twinkle * w.wind_vx * 2.2).round() as i32;
@@ -730,20 +765,20 @@ pub fn paint_prose(buf: &mut Buffer, frame: Rect, pal: &Pal, look: Look, horizon
                 if r > thresh {
                     let bit = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20][(r * 599.0) as usize % 6];
                     let bg = lerp(top, low, 0.5);
-                    let fg = lerp(bg, pix::rgb(0xEAF2FF), (0.55 + 0.30 * w.snow_intensity) * a);
+                    let fg = lerp(bg, pix::rgb(0xEAF2FF), (0.55 + 0.30 * w.snow_intensity) * a * veil);
                     cell.set_char(char::from_u32(0x2800 + bit).unwrap_or(' ')).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
                 } else if pix::to_color(top) == pix::to_color(low) {
                     cell.set_bg(pix::to_color(top));
                 } else {
                     cell.set_char('▀').set_fg(pix::to_color(top)).set_bg(pix::to_color(low));
                 }
-            } else if weather.is_none() && pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
+            } else if veil > 0.01 && weather.is_none() && pr.mood == Mood::Sea && y >= hz_cell && y < frame.bottom().saturating_sub(2) {
                 let glint = pix::hash(x as i32 * 5 + (look.twinkle * 3.0) as i32, y as i32 * 13);
                 if glint > 0.988 {
                     let sun_col = (frame.x as f32 + frame.width as f32 * pr.sun_x - x as f32).abs();
                     if sun_col < frame.width as f32 * 0.16 {
                         let bg = lerp(top, low, 0.5);
-                        let fg = lerp(bg, pix::rgb(0xD8FAFF), 0.72 * a);
+                        let fg = lerp(bg, pix::rgb(0xD8FAFF), 0.72 * a * veil);
                         cell.set_char(if glint > 0.994 { '⠉' } else { '⠒' }).set_fg(pix::to_color(fg)).set_bg(pix::to_color(bg));
                         continue;
                     }
@@ -849,11 +884,28 @@ mod tests {
         let prose = Rect::new(10, 4, 40, 16);
         let mut buf = Buffer::empty(area);
         buf.set_style(area, ratatui::style::Style::new().bg(pal.ground).fg(pal.ink));
-        paint_prose(&mut buf, area, &pal, Look::default(), 0.5, area, Some(prose), |_, _| 0.6);
+        paint_prose(&mut buf, area, &pal, Look::default(), 0.5, area, Some(prose), None, |_, _| 0.6);
         for y in prose.top()..prose.bottom() {
             for x in prose.left()..prose.right() {
                 assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
             }
         }
+    }
+
+    #[test]
+    fn a_crossfade_matches_each_sky_at_its_ends() {
+        let pal = Pal::night();
+        let area = Rect::new(0, 0, 36, 14);
+        let dusk = Look { variant: by_name("dusk").unwrap(), ..Look::default() };
+        let dawn = Look { variant: by_name("dawn").unwrap(), ..Look::default() };
+        let paint_at = |look: Look, blend: Option<(Look, f32)>| {
+            let mut buf = Buffer::empty(area);
+            buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
+            paint_prose(&mut buf, area, &pal, look, 0.55, area, None, blend, |_, _| 1.0);
+            buf[(8, 3)].bg
+        };
+        assert_eq!(paint_at(dawn, Some((dusk, 0.0))), paint_at(dusk, None));
+        assert_eq!(paint_at(dawn, Some((dusk, 1.0))), paint_at(dawn, None));
+        assert_ne!(paint_at(dusk, None), paint_at(dawn, None));
     }
 }

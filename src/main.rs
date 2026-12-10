@@ -359,8 +359,9 @@ async fn run() -> anyhow::Result<()> {
     }
     ratatui::restore();
     if result.is_ok() && app.update_restart {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(current) = std::env::current_exe() {
             use std::os::unix::process::CommandExt;
+            let exe = crate::update::launch_exe(&current);
             let orig_args: Vec<String> = std::env::args().skip(1).collect();
             let err = std::process::Command::new(exe).args(orig_args).exec();
             return Err(err.into());

@@ -118,6 +118,35 @@ impl Pic {
         self
     }
 
+    /// A video frame. Same as [`for_terminal`](Self::for_terminal) on a kitty-style
+    /// terminal, but the PNG is packed for speed: a film encodes one of these
+    /// thirty times a second, on the decoder thread.
+    pub fn for_playback(self) -> Pic {
+        if !kitty() {
+            return self;
+        }
+        self.encode_png(image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::NoFilter)
+    }
+
+    fn encode_png(mut self, compression: image::codecs::png::CompressionType, filter: image::codecs::png::FilterType) -> Pic {
+        if self.png.is_some() || self.rgb.is_empty() {
+            return self;
+        }
+        let rgb = std::mem::take(&mut self.rgb);
+        let mut png = Vec::new();
+        let ok = {
+            use image::ImageEncoder;
+            let encoder = image::codecs::png::PngEncoder::new_with_quality(&mut png, compression, filter);
+            encoder.write_image(&rgb, self.w, self.h, image::ExtendedColorType::Rgb8).is_ok()
+        };
+        if ok {
+            self.png = Some(Arc::new(png));
+        } else {
+            self.rgb = rgb;
+        }
+        self
+    }
+
     /// Area-averaged resample to `w`×`h`: every source pixel counts, so thin lines
     /// in a chart fade rather than vanish.
     fn resample(&self, w: u32, h: u32) -> Vec<u8> {
@@ -179,11 +208,34 @@ impl Pic {
         }
     }
 
-    fn placeholders(&self, png: &[u8], width: usize) -> Vec<Line<'static>> {
+    fn placement(&self, width: usize) -> (usize, usize) {
         let cols = self.cols(width).min(DIACRITICS.len());
         // Cells aren't square: size the rows from the terminal's real cell shape.
         let rows = ((cols as f32 * self.h as f32 / self.w as f32 / cell_aspect()).round() as usize).clamp(1, DIACRITICS.len());
+        (cols, rows)
+    }
+
+    fn placeholders(&self, png: &[u8], width: usize) -> Vec<Line<'static>> {
+        let (cols, rows) = self.placement(width);
         show(self.id, png, cols, rows);
+        self.paint_placeholders(cols, rows, width)
+    }
+
+    /// Replace the pixels of this picture's id. Video calls this every frame;
+    /// the placeholder cells stay put, so the terminal updates the film in place.
+    pub(crate) fn push_pixels(&self, width: usize) {
+        let Some(png) = &self.png else { return };
+        let (cols, rows) = self.placement(width);
+        replace_frame(self.id, png, cols, rows);
+    }
+
+    /// Placeholder cells for a frame whose pixels were already sent with [`push_pixels`](Self::push_pixels).
+    pub(crate) fn live_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let (cols, rows) = self.placement(width);
+        self.paint_placeholders(cols, rows, width)
+    }
+
+    fn paint_placeholders(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
         let fg = Color::Rgb((self.id >> 16) as u8, (self.id >> 8) as u8, self.id as u8);
         let pad = " ".repeat(width.saturating_sub(cols) / 2);
         (0..rows)
@@ -264,6 +316,16 @@ fn command(out: &mut Vec<u8>, keys: &str, payload: &[u8]) {
         out.extend_from_slice(c);
         out.extend_from_slice(b"\x1b\\");
     }
+}
+
+/// Send a new PNG for an image the terminal already shows at `id`. Video frames
+/// share one id; `show` would skip the second transmit and the picture would freeze.
+fn replace_frame(id: u32, png: &[u8], cols: usize, rows: usize) {
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = shown.get_or_insert_with(HashMap::new);
+    let mut out = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    command(&mut out, &format!("a=T,U=1,f=100,i={id},p=1,c={cols},r={rows},q=2"), png);
+    shown.insert(id, (cols, rows));
 }
 
 /// Make sure the terminal has image `id` with a virtual placement `cols`×`rows`.
@@ -401,9 +463,13 @@ mod tests {
         assert_eq!(buf[(30, 0)].symbol(), " ");
         let sent = String::from_utf8_lossy(&take_pending()).into_owned();
         assert!(sent.contains(&format!("\x1b_Ga=T,U=1,f=100,i={id},p=1,c=20,r=10,q=2,m=0;AQID\x1b\\")), "{sent}");
-        // Drawn again at the same size: nothing new to send. Smaller: only a re-placement.
+        // Drawn again at the same size: nothing new to send. A film frame sends
+        // the picture again under the same id. Smaller: only a re-placement.
         p.lines(40);
         assert!(!String::from_utf8_lossy(&take_pending()).contains(&format!("i={id},")));
+        p.push_pixels(40);
+        let again = String::from_utf8_lossy(&take_pending()).into_owned();
+        assert!(again.contains(&format!("a=T,U=1,f=100,i={id},p=1,c=20,r=10")), "{again}");
         p.lines(20);
         assert!(String::from_utf8_lossy(&take_pending()).contains(&format!("a=p,U=1,i={id},p=1,c=16")));
         forget([id]);

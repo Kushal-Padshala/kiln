@@ -24,14 +24,26 @@ pub const STEP_MS: u64 = 125;
 pub const GLIDE_S: f32 = 0.62;
 /// Seconds of the restart animation.
 pub const REKINDLE_S: f32 = 1.9;
-/// Seconds of a landscape toggle or switch crossfade.
-pub const SCENE_FADE_S: f32 = 0.45;
+/// How fast a landscape blend settles. Same curve as the transcript glide:
+/// exponential, then a snap, so the 60 fps clock stops once the sky is still.
+const SCENE_TAU: f32 = 0.12;
 
 #[derive(Clone, Copy)]
 struct SceneFade {
-    at: Instant,
     from_scenery: bool,
     from_look: crate::scene::Look,
+    /// 0 is the sky on screen when the blend started, 1 is the live look.
+    mix: f32,
+}
+
+/// The landscape for this frame. Two skies dissolve in `from` → `look`; a reveal
+/// (scenery on or off) has no `from` and uses `strength` against the ground.
+#[derive(Clone, Copy)]
+pub struct ScenePaint {
+    pub look: crate::scene::Look,
+    pub strength: f32,
+    pub from: Option<crate::scene::Look>,
+    pub mix: f32,
 }
 
 /// What a click on part of the screen does.
@@ -75,7 +87,6 @@ pub enum Hit {
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
     ResizePane { x: u16, width: u16, compact: bool },
-    Compare,
     CancelCompare,
     /// Act as if this key was pressed.
     Key(KeyEvent),
@@ -137,8 +148,10 @@ pub enum Hit {
     Folders(Folders),
     FolderToggle(i64),
     SidebarScroll(isize),
-    /// Send room's composer (the rule's send button).
+    /// Send room's composer (the rule's send button). While the room is busy this queues.
     Send(usize),
+    /// Deliver the composer into the running turn. Enter still queues.
+    Steer(usize),
     /// Stop a background command: room, its key.
     StopProc(usize, String),
     /// Stop a running subagent lane: parent room, lane key.
@@ -895,7 +908,6 @@ pub struct App {
     pub evolve_mode: crate::harness::Mode,
     pub evolve_k: usize,
     evolve_jobs: HashMap<ThreadId, (u64, tokio::task::AbortHandle)>,
-    evolve_serial: u64,
     evolve_proposals: HashMap<i64, EvolveProposal>,
     idle_after: Option<Duration>,
     pub pal: Pal,
@@ -1153,7 +1165,6 @@ impl App {
             evolve_mode: crate::harness::Mode::Sequential,
             evolve_k: 1,
             evolve_jobs: HashMap::new(),
-            evolve_serial: 0,
             evolve_proposals: HashMap::new(),
             idle_after,
             pal,
@@ -1486,47 +1497,106 @@ impl App {
         {
             self.refresh_weather(false);
         }
-        if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
-            self.scene_fade = None;
+        if let Some(mut f) = self.scene_fade {
+            let k = 1.0 - (-dt / SCENE_TAU).exp();
+            f.mix += (1.0 - f.mix) * k;
+            self.scene_fade = (1.0 - f.mix >= 0.02).then_some(f);
         }
     }
 
-    /// Active landscape look and reveal strength (0..1), including any live toggle/switch fade.
-    pub fn scene_paint(&self) -> Option<(crate::scene::Look, f32)> {
-        if let Some(f) = self.scene_fade {
-            let p = (f.at.elapsed().as_secs_f32() / SCENE_FADE_S).clamp(0.0, 1.0);
-            if p < 1.0 {
-                return match (f.from_scenery, self.scenery) {
-                    (false, true) => Some((self.look, crate::pix::ease(p))),
-                    (true, false) => Some((f.from_look, 1.0 - crate::pix::ease(p))),
-                    (true, true) => {
-                        if p < 0.5 {
-                            Some((f.from_look, 1.0 - crate::pix::ease(p * 2.0)))
-                        } else {
-                            Some((self.look, crate::pix::ease((p - 0.5) * 2.0)))
-                        }
-                    }
-                    (false, false) => None,
-                };
-            }
+    /// The sky actually on screen, not the pin the last command asked for.
+    /// A second change during a blend starts here, so it does not pop to a sky
+    /// the fade had not reached yet.
+    fn shown_scene(&self) -> (bool, crate::scene::Look) {
+        let Some(f) = self.scene_fade else {
+            return (self.scenery, self.look);
+        };
+        match (f.from_scenery, self.scenery) {
+            (true, true) if f.mix < 0.5 => (true, f.from_look),
+            (true, false) if f.mix < 0.5 => (true, f.from_look),
+            (false, true) if f.mix < 0.5 => (false, self.look),
+            _ => (self.scenery, self.look),
         }
-        self.scenery.then_some((self.look, 1.0))
+    }
+
+    fn same_sky(a: crate::scene::Look, b: crate::scene::Look) -> bool {
+        a.variant == b.variant && a.seed == b.seed && a.weather == b.weather
+    }
+
+    /// Keep the camera of the live look. Only the preset and the weather change
+    /// across the blend, so scroll does not jump when the sky does.
+    fn with_camera(mut from: crate::scene::Look, live: crate::scene::Look) -> crate::scene::Look {
+        from.pan = live.pan;
+        from.drift = live.drift;
+        from.warm = live.warm;
+        from.twinkle = live.twinkle;
+        from
+    }
+
+    fn begin_fade(&mut self, from_scenery: bool, from_look: crate::scene::Look) {
+        if !self.motion_ok {
+            self.scene_fade = None;
+            return;
+        }
+        let carry = self
+            .scene_fade
+            .and_then(|f| (f.mix < 0.5 && f.from_scenery == from_scenery && Self::same_sky(f.from_look, from_look)).then_some(f.mix))
+            .unwrap_or(0.0);
+        self.scene_fade = Some(SceneFade { from_scenery, from_look, mix: carry });
+    }
+
+    /// Active landscape. A switch between two skies dissolves; it does not dip to the ground.
+    pub fn scene_paint(&self) -> Option<ScenePaint> {
+        if let Some(f) = self.scene_fade {
+            let mix = f.mix.clamp(0.0, 1.0);
+            return match (f.from_scenery, self.scenery) {
+                (false, true) => Some(ScenePaint { look: self.look, strength: mix, from: None, mix }),
+                (true, false) => Some(ScenePaint { look: Self::with_camera(f.from_look, self.look), strength: 1.0 - mix, from: None, mix }),
+                (true, true) => Some(ScenePaint {
+                    look: self.look,
+                    strength: 1.0,
+                    from: Some(Self::with_camera(f.from_look, self.look)),
+                    mix,
+                }),
+                (false, false) => None,
+            };
+        }
+        self.scenery.then_some(ScenePaint { look: self.look, strength: 1.0, from: None, mix: 1.0 })
     }
 
     fn set_scene(&mut self, scenery: bool, pin: Option<u8>) {
         self.tick_look();
-        let (prev_scenery, prev_look) = (self.scenery, self.look);
+        let (from_scenery, from_look) = self.shown_scene();
+        let before = (self.scenery, self.look.variant, self.look.seed, self.look.weather);
+        let was_on = self.scenery;
         self.scenery = scenery;
         self.scene_pin = pin;
         self.tick_look();
-        if self.motion_ok
-            && (prev_scenery != self.scenery
-                || prev_look.variant != self.look.variant
-                || prev_look.seed != self.look.seed
-                || prev_look.weather != self.look.weather)
-        {
-            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
+        let after = (self.scenery, self.look.variant, self.look.seed, self.look.weather);
+        if before == after {
+            return;
         }
+        // A sky that is still arriving is only partly there. Turning it off continues
+        // from that strength; starting the exit at full strength would flash it.
+        let arriving = self.scene_fade.filter(|f| !f.from_scenery).map(|f| f.mix);
+        if was_on && !self.scenery && let Some(visible) = arriving {
+            if self.motion_ok {
+                self.scene_fade = Some(SceneFade {
+                    from_scenery: true,
+                    from_look: self.look,
+                    mix: (1.0 - visible).clamp(0.0, 1.0),
+                });
+            } else {
+                self.scene_fade = None;
+            }
+            return;
+        }
+        // Ground to ground paints nothing, so do not keep a clock running for it.
+        if !from_scenery && !self.scenery {
+            self.scene_fade = None;
+            return;
+        }
+        self.begin_fade(from_scenery, from_look);
     }
 
     pub fn refresh_weather(&mut self, announce: bool) {
@@ -1651,7 +1721,7 @@ impl App {
         self.ambient()
             || self.rekindling()
             || (self.motion_ok && self.update_stage.is_some())
-            || (self.motion_ok && self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() < SCENE_FADE_S))
+            || (self.motion_ok && self.scene_fade.is_some())
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
             || self.video.as_ref().is_some_and(|v| !v.ended && v.err.is_none())
     }
@@ -1817,62 +1887,13 @@ impl App {
         crate::memory::Scope::Project { id, root }
     }
 
-    fn compare_draft(&mut self) {
-        self.compare_with_args("");
-    }
-
-    fn compare_with_args(&mut self, raw_args: &str) {
-        let i = self.focus;
-        let Some(t) = self.threads.get(i) else { return };
-        if t.meta.lane.is_some() || t.meta.bili {
-            return self.say("Compare needs a direct room");
-        }
-        if t.busy || t.meta.drive.is_some() || self.comparisons.contains_key(&t.meta.id) {
-            return self.say("Finish the active run before comparing a draft");
-        }
-        let trimmed = raw_args.trim();
-        let mut cfg = if trimmed.is_empty() {
-            if self.input.trim().is_empty() || !self.attach.is_empty() || self.input.starts_with('/') {
-                return self.say("Write the task in the composer or run /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
-            }
-            let task = std::mem::take(&mut self.input);
-            self.cursor = 0;
-            CompareArgs {
-                k: self.evolve_k,
-                mode: self.evolve_mode,
-                verify_cmd: None,
-                task,
-            }
-        } else {
-            match parse_compare_args(trimmed, self.evolve_mode, self.evolve_k) {
-                Ok(mut parsed) => {
-                    if parsed.task.is_empty() {
-                        if !self.input.trim().is_empty() && !self.input.starts_with('/') && self.attach.is_empty() {
-                            parsed.task = std::mem::take(&mut self.input);
-                            self.cursor = 0;
-                        } else {
-                            return self.say("usage: /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
-                        }
-                    }
-                    parsed
-                }
-                Err(e) => return self.say(e),
-            }
-        };
-        if cfg.task.trim().is_empty() {
-            return self.say("usage: /compare [k=N] [parallel|sequential] [check: <cmd>] <task>");
-        }
-        cfg.k = cfg.k.max(1);
-        self.start_comparison(i, cfg, "compare");
-    }
-
     fn start_comparison(&mut self, i: usize, cfg_args: CompareArgs, source: &'static str) {
         let Some(t) = self.threads.get(i) else { return };
         if t.meta.lane.is_some() || t.meta.bili {
-            return self.say("Compare needs a direct room");
+            return self.say("This run needs a direct room");
         }
         if t.busy || t.meta.drive.is_some() || self.comparisons.contains_key(&t.meta.id) {
-            return self.say("Finish the active run before comparing or evolving");
+            return self.say("Finish the active run first");
         }
         let (id, dir, model, effort) = (t.meta.id, t.meta.cwd.clone(), t.meta.model.clone(), t.meta.effort.clone());
         let kind = t.meta.kind.clone();
@@ -2025,7 +2046,7 @@ impl App {
                 crate::harness::Mode::Parallel => "parallel",
             };
             let status = format!(
-                "harness v{rev} · learns after each substantive turn · {mode} k={}\n\
+                "harness v{rev} · learns when a command fails and then passes · {mode} k={}\n\
                 /evolve history · /evolve rollback <rev>",
                 self.evolve_k,
             );
@@ -2038,7 +2059,7 @@ impl App {
             return;
         }
         if tokens == ["on"] || tokens == ["off"] || tokens == ["now"] {
-            return self.say("The harness already learns. After a substantive turn it revises this project's instructions, and the agent keeps memory and skills as it works. /evolve history · /evolve rollback <rev>");
+            return self.say("The harness already learns. When a command fails and then passes, kiln keeps it for the next turn. The agent still keeps memory and skills as it works. /evolve history · /evolve rollback <rev>");
         }
         if tokens == ["history"] {
             let (kind, dir) = match self.focused() {
@@ -2302,76 +2323,99 @@ impl App {
         }
     }
 
-    fn maybe_auto_evolve(&mut self, i: usize, check_failure: Option<String>) {
-        let Some(t) = self.threads.get(i) else { return };
-        if t.meta.parent.is_some()
-            || t.meta.lane.is_some()
-            || t.delegated.is_some()
-            || t.meta.helper
-            || t.meta.bili
-        {
-            return;
+    fn maybe_auto_evolve(&mut self, i: usize) {
+        self.witness_turn(i);
+    }
+
+    /// A side chat's commands count for its parent. Helpers, delegated rooms, and bili do not write the record.
+    fn witness_index(&self, i: usize) -> Option<usize> {
+        let t = self.threads.get(i)?;
+        if t.meta.helper || t.meta.bili || t.delegated.is_some() {
+            return None;
         }
-        let room = t.meta.id;
+        if let Some(parent) = t.meta.parent {
+            let p = self.idx(parent)?;
+            let pt = self.threads.get(p)?;
+            if pt.meta.helper || pt.meta.bili || pt.delegated.is_some() {
+                return None;
+            }
+            return Some(p);
+        }
+        Some(i)
+    }
+
+    fn witness_turn(&mut self, i: usize) {
+        let Some(record_at) = self.witness_index(i) else { return };
+        let room = self.threads[record_at].meta.id;
         if self.evolve_jobs.contains_key(&room) || self.comparisons.contains_key(&room) {
             return;
         }
-        let (has_error, tool_count, objective, outcome, derived_err) = summarize_last_turn(t);
-        let error_or_check = check_failure.or(derived_err);
-        let substantive = error_or_check.is_some() || has_error || (tool_count >= 2 && !outcome.is_empty());
-        if !substantive {
+        let events = shell_events(&self.threads[i]);
+        if events.is_empty() {
             return;
         }
-        let (kind, dir, model, effort) = (t.meta.kind.clone(), t.meta.cwd.clone(), t.meta.model.clone(), t.meta.effort.clone());
-        let Ok((project, bundle, expected_rev)) = self.load_harness_for(&kind, &dir) else {
+        let (kind, dir) = {
+            let t = &self.threads[record_at];
+            (t.meta.kind.clone(), t.meta.cwd.clone())
+        };
+        let Ok((project, mut bundle, expected_rev)) = self.load_harness_for(&kind, &dir) else { return };
+        let Some(update) = bundle.note_commands(&events) else { return };
+        self.commit_witness(record_at, &project, expected_rev, bundle, update);
+    }
+
+    fn note_goal_witness(&mut self, i: usize, goal: &str, cmd: &str, ok: bool) {
+        let Some(record_at) = self.witness_index(i) else { return };
+        let room = self.threads[record_at].meta.id;
+        if self.evolve_jobs.contains_key(&room) || self.comparisons.contains_key(&room) {
+            return;
+        }
+        let (kind, dir) = {
+            let t = &self.threads[record_at];
+            (t.meta.kind.clone(), t.meta.cwd.clone())
+        };
+        let Ok((project, mut bundle, expected_rev)) = self.load_harness_for(&kind, &dir) else { return };
+        let Some(update) = bundle.note_goal(goal, cmd, ok) else { return };
+        self.commit_witness(record_at, &project, expected_rev, bundle, update);
+    }
+
+    fn commit_witness(
+        &mut self,
+        i: usize,
+        project: &str,
+        expected_rev: i64,
+        mut bundle: crate::store::HarnessBundle,
+        update: crate::store::WitnessUpdate,
+    ) {
+        if bundle.instructions.trim() == "Complete the supplied task accurately." {
+            bundle.instructions.clear();
+        }
+        let saved = match self.store.as_ref().map(|s| s.adopt_harness(project, expected_rev, &bundle, &update.lesson, "witness")) {
+            Some(Ok(rev)) => rev,
+            Some(Err(e)) => {
+                self.threads[i].push(Block::Notice(format!("could not save harness: {e}")));
+                self.save(i);
+                return;
+            }
+            None => return,
+        };
+        let Some(rev) = saved else {
+            self.threads[i].push(Block::Notice("harness moved to a newer revision".into()));
+            self.save(i);
             return;
         };
-        let prompt = format!(
-            "{}\n\n\
-            Return ONLY a JSON object with keys:\n\
-            {{\"adopt\": true|false, \"lesson\": \"...\", \"instructions\": \"...\", \"tool_guidance\": \"...\", \"guardrails\": \"...\", \"subagent_policy\": \"...\", \"meta_prompt\": \"...\"}}.\n\
-            Set \"adopt\": false when no durable harness change is needed.",
-            crate::drive::reflection_prompt(&objective, &outcome, error_or_check.as_deref())
-        );
-        self.evolve_serial += 1;
-        let serial = self.evolve_serial;
-        let out = self.out.clone();
-        let worker = tokio::spawn(async move {
-            let result = match prepare_isolated_evolve_dir(&dir).await {
-                Ok((_isolated, exec_dir)) => {
-                    use crate::harness::{ExecRequest, Executor, ProviderExecutor};
-                    let exec = ProviderExecutor::new(kind, model, effort);
-                    let req = ExecRequest {
-                        stage: 5,
-                        label: "auto-evolve".into(),
-                        dir: exec_dir,
-                        instruction: prompt,
-                        input: serde_json::json!({
-                            "objective": objective,
-                            "outcome": outcome,
-                            "error_or_check": error_or_check,
-                            "current_bundle": bundle,
-                        }),
-                        tools_enabled: false,
-                        timeout: Duration::from_secs(90),
-                    };
-                    match exec.call(req).await {
-                        Ok(resp) => Ok(parse_evolve_proposal(&resp.text, &bundle, &objective, expected_rev)),
-                        Err(e) => Err(format!("{e:#}")),
-                    }
-                }
-                Err(e) => Err(format!("auto-evolve isolated workspace failed: {e:#}")),
-            };
-            let _ = out.send(Msg::EvolveProposal {
-                room,
-                serial,
-                project,
-                expected_rev,
-                result,
-            });
-        })
-        .abort_handle();
-        self.evolve_jobs.insert(room, (serial, worker));
+        if !update.prompt_changed {
+            return;
+        }
+        {
+            let t = &mut self.threads[i];
+            if t.resumable && t.tx.is_some() && !t.busy {
+                t.tx = None;
+                t.starting = false;
+                t.asleep = true;
+            }
+            t.push(Block::Notice(format!("harness v{rev} · {}", provider::one_line(&update.lesson, 120))));
+        }
+        self.save(i);
     }
 
     fn on_evolve_proposal(
@@ -3125,6 +3169,11 @@ impl App {
 
     fn goal_checked(&mut self, i: usize, ok: bool, out: String) {
         use crate::drive::{retry_prompt, Drive};
+        let Some(t) = self.threads.get(i) else { return };
+        let (goal_text, check_cmd) = match &t.meta.drive {
+            Some(Drive::Goal { text, check, .. }) => (text.clone(), check.clone().unwrap_or_default()),
+            _ => return,
+        };
         let t = &mut self.threads[i];
         let Some(Drive::Goal { text, check, turns, budget, status, paused }) = t.meta.drive.as_mut() else { return };
         if ok {
@@ -3133,6 +3182,7 @@ impl App {
             t.push(Block::Notice(format!("◎ goal met; `{c}` passes")));
             self.notify.push(format!("goal met · {}", t.meta.title));
             self.save(i);
+            self.note_goal_witness(i, &goal_text, &check_cmd, true);
             return;
         }
         if *paused || t.busy {
@@ -3145,17 +3195,15 @@ impl App {
             let msg = format!("goal not met after {turns} turns; `{}` still fails", check.clone().unwrap_or_default());
             t.push(Block::Error(msg));
             self.save(i);
-            self.maybe_auto_evolve(i, Some(out));
+            self.note_goal_witness(i, &goal_text, &check_cmd, false);
             return;
         }
         *turns += 1;
         *status = "check failing".into();
         let prompt = retry_prompt(text, check.as_deref(), Some(&out));
-        self.maybe_auto_evolve(i, Some(out));
+        self.note_goal_witness(i, &goal_text, &check_cmd, false);
         self.send_prompt(i, prompt, Vec::new());
     }
-
-    /// When the next timed loop run is due (rooms that are free to take it).
     pub fn next_loop(&self) -> Option<i64> {
         self.threads
             .iter()
@@ -3255,6 +3303,7 @@ impl App {
     }
 
     /// On-message triggers are admitted into the next thing the person sends.
+
     fn take_message_triggers(&mut self, i: usize) -> Option<String> {
         if i >= self.threads.len() {
             return None;
@@ -4790,15 +4839,12 @@ impl App {
                 match res {
                     Ok(w) => {
                         let summary = w.summary();
+                        let (from_scenery, from_look) = self.shown_scene();
                         let prev = self.look.weather;
                         self.weather = Some(w);
                         self.tick_look();
                         if self.motion_ok && self.scenery && prev != self.look.weather {
-                            self.scene_fade = Some(SceneFade {
-                                at: Instant::now(),
-                                from_scenery: true,
-                                from_look: crate::scene::Look { weather: prev, ..self.look },
-                            });
+                            self.begin_fade(from_scenery, from_look);
                         }
                         if announce {
                             self.say(format!("weather: {summary}"));
@@ -4997,7 +5043,7 @@ impl App {
                 self.refresh_live(id);
                 self.delegate_done(i, if stopped { "stopped" } else { "done" });
                 if !stopped {
-                    self.maybe_auto_evolve(i, None);
+                    self.maybe_auto_evolve(i);
                 }
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
@@ -5179,11 +5225,19 @@ impl App {
 
     /// Allow one request for a full-access room, with its allow-once answer only, so
     /// switching full access off later leaves no standing trust behind in the agent.
+    /// A tool call already has a row in the transcript. Writing "wants to" beside it
+    /// turned every turn into a permission log, so only a handoff (no tool row) keeps a line.
     fn auto_answer(&mut self, i: usize, req: ApprovalReq) {
         let Some(value) = req.allow.clone() else { return };
-        let first = req.detail.lines().next().unwrap_or("").to_string();
-        let note = if first.is_empty() { format!("auto-allowed · {}", req.title) } else { format!("auto-allowed · {} · {}", req.title, provider::one_line(&first, 120)) };
-        self.threads[i].push(Block::Notice(note));
+        if req.token.get("kiln_delegate").is_some() {
+            let first = req.detail.lines().next().unwrap_or("").to_string();
+            let note = if first.is_empty() {
+                format!("auto-allowed · {}", req.title)
+            } else {
+                format!("auto-allowed · {} · {}", req.title, provider::one_line(&first, 120))
+            };
+            self.threads[i].push(Block::Notice(note));
+        }
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             self.delegate_answer(n, true);
             return;
@@ -5379,6 +5433,23 @@ impl App {
 
     fn send_prompt(&mut self, i: usize, text: String, images: Vec<String>) {
         self.send_as(i, text, images, None);
+    }
+
+    /// A correction for the turn already running. The transcript shows it, and the
+    /// turn clock, the scroll position and the queue stay as they are.
+    fn send_steer(&mut self, i: usize, text: String, images: Vec<String>) {
+        self.ensure_running(i);
+        let said = text.split(ATTACHED).next().unwrap_or(&text).to_string();
+        let t = &mut self.threads[i];
+        t.push(Block::User(said));
+        for p in &images {
+            t.push(Block::Image(p.clone()));
+        }
+        if let Some(tx) = &t.tx {
+            let _ = tx.send(Cmd::Steer { text, images });
+        }
+        self.say("steered; it lands at the next step");
+        self.save(i);
     }
 
     /// A turn kiln starts on the agent's behalf (a helper's result coming back): the room
@@ -7039,7 +7110,10 @@ impl App {
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Answer { token: req.token, value: choice.value });
         }
-        t.push(Block::Notice(format!("{}; {}", req.title, choice.label)));
+        // Allowing is the tool row. A refusal has nothing else to show it.
+        if choice.key != 'y' && choice.key != 'a' {
+            t.push(Block::Notice(format!("{}; {}", req.title, choice.label)));
+        }
         true
     }
 
@@ -8728,6 +8802,7 @@ impl App {
                 }
             }
             KeyCode::Enter if alt || shift => self.insert('\n'),
+            KeyCode::Enter if ctrl => self.steer(),
             KeyCode::Enter => self.submit(),
             KeyCode::Char(c) if !ctrl => self.insert(c),
             KeyCode::Backspace if self.input.is_empty() && !self.attach.is_empty() => {
@@ -9319,12 +9394,9 @@ impl App {
             items.push(Item::new(format!("New {a} room"), "", Act::Run(format!("new {a}"))).dot(c).hint(if items.is_empty() { "↵" } else { "" }));
         }
         if let Some(t) = self.focused().filter(|t| !t.meta.bili && t.meta.lane.is_none()) {
-            let (label, command) = if self.comparisons.contains_key(&t.meta.id) {
-                ("Stop comparison", "stop")
-            } else {
-                ("Compare draft · Harness²", "compare")
-            };
-            items.push(Item::new(label, "compare execution instructions on one task", Act::Run(command.into())));
+            if self.comparisons.contains_key(&t.meta.id) {
+                items.push(Item::new("Stop comparison", "stop this run", Act::Run("stop".into())));
+            }
         }
         let acts: [(&str, &str, &str, Act); 27] = [
             ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
@@ -9911,18 +9983,12 @@ impl App {
         }
         let target = seq.min(t.blocks.len() - 1);
         t.jump_block = Some(target);
-        match &t.blocks[target] {
-            Block::Thinking(_) => {
+        if work_block(&t.blocks[target]) {
+            let head = fold_anchor(&t.blocks, target);
+            t.open.insert(head);
+            if matches!(t.blocks[target], Block::Thinking(_)) && head != target {
                 t.open.insert(target);
             }
-            Block::Tool { .. } => {
-                let mut a = target;
-                while a > 0 && matches!(t.blocks[a - 1], Block::Tool { .. }) {
-                    a -= 1;
-                }
-                t.open.insert(a);
-            }
-            _ => {}
         }
         let est_below: usize = (target + 1..t.blocks.len())
             .map(|k| t.heights.get(k).map(|&(_, _, h)| h as usize).filter(|&h| h > 0).unwrap_or(3) + 1)
@@ -10218,7 +10284,17 @@ impl App {
         }
     }
 
+    /// Enter while a room is busy queues. Ctrl-enter, and the steer button, deliver
+    /// into the turn that is already running.
+    fn steer(&mut self) {
+        self.submit_kind(true);
+    }
+
     fn submit(&mut self) {
+        self.submit_kind(false);
+    }
+
+    fn submit_kind(&mut self, steer: bool) {
         if self.attachment_room == Some(self.focused().map(|t| t.meta.id)) {
             return self.say("Finish adding the attachment before sending");
         }
@@ -10267,10 +10343,14 @@ impl App {
             self.cursor = self.input.len();
             return;
         }
-        self.deliver_prompt(i, text);
+        if steer {
+            self.deliver_steer(i, text);
+        } else {
+            self.deliver_prompt(i, text);
+        }
     }
 
-    fn deliver_prompt(&mut self, i: usize, text: String) {
+    fn prepare_outgoing(&mut self, i: usize, text: String) -> (String, Vec<String>) {
         let (images, files): (Vec<String>, Vec<String>) = std::mem::take(&mut self.attach).into_iter().partition(|p| is_image(p));
         // Images go to the agent as images; other files as paths it can read, documents
         // through kiln's doc_read (PDF, epub, Office), the rest with its own tools.
@@ -10299,6 +10379,11 @@ impl App {
             Some(p) => format!("Earlier conversation (read this file for context): {p}\n\n{text}"),
             None => text,
         };
+        (text, images)
+    }
+
+    fn deliver_prompt(&mut self, i: usize, text: String) {
+        let (text, images) = self.prepare_outgoing(i, text);
         if self.threads[i].busy {
             self.threads[i].queue.push((text, images));
             let n = self.threads[i].queue.len();
@@ -10306,6 +10391,15 @@ impl App {
         } else {
             self.send_prompt(i, text, images);
         }
+    }
+
+    fn deliver_steer(&mut self, i: usize, text: String) {
+        let (text, images) = self.prepare_outgoing(i, text);
+        if !self.threads[i].busy {
+            self.send_prompt(i, text, images);
+            return;
+        }
+        self.send_steer(i, text, images);
     }
 
     /// Another room in the side panel, beside this one.
@@ -10466,7 +10560,6 @@ impl App {
                 }
             }
             Hit::DockClose => self.toggle_dock(),
-            Hit::Compare => self.compare_draft(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
             Hit::NewMenu => {
                 self.prune_focused_unused_room();
@@ -10524,6 +10617,12 @@ impl App {
                     self.set_focus(i);
                 }
                 self.submit();
+            }
+            Hit::Steer(i) => {
+                if i != self.focus {
+                    self.set_focus(i);
+                }
+                self.steer();
             }
             Hit::Focus(i) => self.set_focus(i),
             Hit::Code { room, block, line, width } => {
@@ -11063,7 +11162,6 @@ impl App {
                 None => self.add_todo(&rest),
             },
             "remind" => self.remind(&rest),
-            "compare" => self.compare_with_args(&rest),
             "evolve" => self.evolve_cmd(&rest),
             "memory" => self.memory_cmd(&rest),
             "skills" => self.skills_cmd(&rest),
@@ -11438,7 +11536,7 @@ fn block_fields(block: &Block) -> (&'static str, &str, &str, &str) {
 }
 
 fn is_builtin_slash(name: &str) -> bool {
-    menu::command(name).is_some() || matches!(name, "rail" | "file" | "compare" | "drive" | "orch" | "py")
+    menu::command(name).is_some() || matches!(name, "rail" | "file" | "drive" | "orch" | "py")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11599,36 +11697,30 @@ fn last_user_prompt(t: &Thread) -> Option<String> {
     })
 }
 
-fn summarize_last_turn(t: &Thread) -> (bool, usize, String, String, Option<String>) {
-    let start = t
-        .blocks
-        .iter()
-        .rposition(|b| matches!(b, Block::User(_)))
-        .unwrap_or(0);
-    let mut objective = t.meta.title.clone();
-    let mut outcome = String::new();
-    let mut tool_count = 0usize;
-    let mut err_parts = Vec::new();
-    for b in &t.blocks[start..] {
-        match b {
-            Block::User(s) => objective = s.clone(),
-            Block::Assistant(s) => outcome = s.clone(),
-            Block::Tool { title, detail, state, output, .. } => {
-                tool_count += 1;
-                if *state == ToolState::Failed {
-                    let snippet = provider::one_line(output, 240);
-                    err_parts.push(format!("{title} ({detail}) failed: {snippet}"));
-                }
-            }
-            Block::Error(e) => err_parts.push(e.clone()),
-            _ => {}
-        }
-    }
-    let has_error = t.failed || !err_parts.is_empty();
-    let derived_err = (!err_parts.is_empty()).then(|| err_parts.join("\n"));
-    (has_error, tool_count, objective, outcome, derived_err)
+fn is_shell_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "sh" | "run" | "exec" | "command" | "terminal" | "commandexecution"
+    )
 }
 
+fn shell_events(t: &Thread) -> Vec<(String, bool)> {
+    let start = t.blocks.iter().rposition(|b| matches!(b, Block::User(_))).unwrap_or(0);
+    let mut out = Vec::new();
+    for b in &t.blocks[start..] {
+        let Block::Tool { title, detail, state, .. } = b else { continue };
+        if !is_shell_title(title) || detail.trim().is_empty() {
+            continue;
+        }
+        let ok = match state {
+            ToolState::Ok => true,
+            ToolState::Failed => false,
+            ToolState::Running => continue,
+        };
+        out.push((detail.clone(), ok));
+    }
+    out
+}
 fn extract_json_map(raw: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
     use serde_json::Value;
     let trimmed = raw.trim();
@@ -12007,7 +12099,6 @@ mod tests {
             evolve_mode: crate::harness::Mode::Sequential,
             evolve_k: 1,
             evolve_jobs: HashMap::new(),
-            evolve_serial: 0,
             evolve_proposals: HashMap::new(),
             idle_after: None,
             pal: Pal::night(),
@@ -12226,6 +12317,72 @@ mod tests {
         assert_eq!(app.input, "Look at this");
         drop(app);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn steer_lands_in_the_turn_and_enter_still_queues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.welcome = false;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut room = Thread::new(test_meta(1, "room", None, None), vec![], true);
+        room.tx = Some(cmd_tx);
+        room.busy = true;
+        room.scroll = 4;
+        let since = room.since;
+        app.threads.push(room);
+        app.focus = 0;
+
+        app.input = "keep the parser".into();
+        app.cursor = app.input.len();
+        app.click(Hit::Steer(0), 0, 0);
+        assert!(app.threads[0].queue.is_empty());
+        assert_eq!(app.threads[0].scroll, 4);
+        assert_eq!(app.threads[0].since, since);
+        assert!(matches!(app.threads[0].blocks.last(), Some(Block::User(s)) if s == "keep the parser"));
+        match cmd_rx.try_recv() {
+            Ok(Cmd::Steer { text, images }) => {
+                assert_eq!(text, "keep the parser");
+                assert!(images.is_empty());
+            }
+            other => panic!("expected Cmd::Steer, got {other:?}"),
+        }
+        let flash = app.flash.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+        assert!(flash.contains("steered"), "{flash}");
+
+        app.input = "after the turn".into();
+        app.cursor = app.input.len();
+        app.submit();
+        assert_eq!(app.threads[0].queue, [("after the turn".into(), vec![])]);
+        assert!(cmd_rx.try_recv().is_err());
+
+        app.input = "and the tests".into();
+        app.cursor = app.input.len();
+        app.plain_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        match cmd_rx.try_recv() {
+            Ok(Cmd::Steer { text, .. }) => assert_eq!(text, "and the tests"),
+            other => panic!("expected Cmd::Steer, got {other:?}"),
+        }
+        assert_eq!(app.threads[0].scroll, 4);
+        assert_eq!(app.threads[0].since, since);
+
+        app.threads[0].meta.kind = Kind::Agy;
+        app.input = "note for later".into();
+        app.cursor = app.input.len();
+        app.steer();
+        assert_eq!(app.threads[0].queue.len(), 1);
+        assert_eq!(app.threads[0].queue[0].0, "after the turn");
+        match cmd_rx.try_recv() {
+            Ok(Cmd::Steer { text, .. }) => assert_eq!(text, "note for later"),
+            other => panic!("expected Cmd::Steer, got {other:?}"),
+        }
+        let flash = app.flash.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+        assert!(flash.contains("steered"), "{flash}");
+        assert_eq!(app.threads[0].scroll, 4);
+        assert_eq!(app.threads[0].since, since);
     }
 
     #[test]
@@ -13629,6 +13786,8 @@ index 111..222 100644
         // Readable labels in kiln_tool_label.
         assert_eq!(kiln_tool_label("mcp__kiln__memory_manage".into(), "upsert".into()).0, "memory");
         assert_eq!(kiln_tool_label("mcp__kiln__skill_manage".into(), "read".into()).0, "skill");
+        assert_eq!(kiln_tool_label("run mcp_kiln_bash".into(), "cargo test".into()), ("Bash".into(), "cargo test".into()));
+        assert_eq!(kiln_tool_label("use_tool".into(), "kiln__read".into()), ("Read".into(), String::new()));
     }
 
     #[tokio::test]
@@ -13715,11 +13874,11 @@ index 111..222 100644
     }
 
     #[tokio::test]
-    async fn compare_and_experiment_update_adopt_harness_bundle_and_lesson() {
+    async fn evolve_now_adopts_the_reflected_harness() {
         let tmp = tempfile::tempdir().unwrap();
         // Supports OpenCode/Agy/Acp in addition to Claude/Codex.
         let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::OpenCode);
-        app.slash("compare k=2 parallel check: \"true\" improve error handling");
+        app.slash("evolve now k=2 parallel check: \"true\" improve error handling");
         let comp = app.comparisons.get(&1).expect("comparison should start");
         let serial = comp.serial;
         let project = comp.project.clone();
@@ -13762,7 +13921,7 @@ index 111..222 100644
 
         let history = app.store.as_ref().unwrap().harness_history(&project, 10).unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0].3, "compare");
+        assert_eq!(history[0].3, "evolve");
     }
 
     #[tokio::test]
@@ -13945,8 +14104,94 @@ index 111..222 100644
         app.threads[0].failed = true;
         let h3 = tokio::spawn(async {}).abort_handle();
         app.evolve_jobs.insert(1, (99, h3));
-        app.maybe_auto_evolve(0, Some("cargo test failed".into()));
+        app.maybe_auto_evolve(0);
         assert_eq!(app.evolve_jobs.get(&1).map(|(s, _)| *s), Some(99));
+    }
+
+    #[tokio::test]
+    async fn a_witnessed_command_is_saved_without_a_model_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _guard) = setup_evolve_test_app(&tmp, Kind::Claude);
+        let key = app.harness_key(&Kind::Claude, tmp.path());
+
+        app.threads[0].push(Block::User("look".into()));
+        app.threads[0].push(Block::Tool {
+            id: "ok".into(),
+            title: "Bash".into(),
+            detail: "cargo test -q".into(),
+            state: ToolState::Ok,
+            output: "ok".into(),
+        });
+        app.maybe_auto_evolve(0);
+        assert!(app.store.as_ref().unwrap().load_harness(&key).unwrap().is_none());
+        assert!(app.evolve_jobs.is_empty());
+
+        app.threads[0].push(Block::User("fix".into()));
+        app.threads[0].push(Block::Tool {
+            id: "bad".into(),
+            title: "Bash".into(),
+            detail: "cargo test -q".into(),
+            state: ToolState::Failed,
+            output: "fail".into(),
+        });
+        app.threads[0].push(Block::Tool {
+            id: "good".into(),
+            title: "Bash".into(),
+            detail: "cargo test -q".into(),
+            state: ToolState::Ok,
+            output: "ok".into(),
+        });
+        app.maybe_auto_evolve(0);
+        assert!(app.evolve_jobs.is_empty());
+        let (bundle, rev) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert_eq!(rev, 1);
+        assert_eq!(bundle.procedures[0].witness, "cargo test -q");
+        assert!(bundle.instructions.is_empty(), "{}", bundle.instructions);
+        let notice = match app.threads[0].blocks.iter().rev().find(|b| matches!(b, Block::Notice(_))) {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(notice.contains("harness v1"), "{notice}");
+
+        let spec = app.prepare_spec(0);
+        let procedures = spec.harness.and_then(|h| h.procedures).unwrap();
+        assert!(procedures.contains("cargo test -q"), "{procedures}");
+
+        app.threads[0].push(Block::User("again".into()));
+        app.threads[0].push(Block::Tool {
+            id: "f1".into(),
+            title: "run".into(),
+            detail: "cargo test -q".into(),
+            state: ToolState::Failed,
+            output: "no".into(),
+        });
+        app.maybe_auto_evolve(0);
+        app.threads[0].push(Block::User("again 2".into()));
+        app.threads[0].push(Block::Tool {
+            id: "f2".into(),
+            title: "run".into(),
+            detail: "cargo test -q".into(),
+            state: ToolState::Failed,
+            output: "no".into(),
+        });
+        app.maybe_auto_evolve(0);
+        let (bundle, _) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert!(bundle.procedures[0].retired);
+        let spec = app.prepare_spec(0);
+        assert!(spec.harness.and_then(|h| h.procedures).is_none());
+
+        app.threads[0].meta.drive = Some(crate::drive::Drive::Goal {
+            text: "ship it".into(),
+            check: Some("kiln --version".into()),
+            turns: 1,
+            budget: 4,
+            status: "checking".into(),
+            paused: false,
+        });
+        app.goal_checked(0, true, "kiln 0.1.3".into());
+        let (bundle, _) = app.store.as_ref().unwrap().load_harness(&key).unwrap().unwrap();
+        assert!(bundle.procedures.iter().any(|p| p.witness == "kiln --version"));
+        assert!(app.threads[0].meta.drive.is_none());
     }
 
     #[tokio::test]
@@ -14410,6 +14655,47 @@ index 111..222 100644
         app.welcome = false;
         app.tick_look();
         assert!(app.animating());
+    }
+
+    #[test]
+    fn a_second_scene_blends_from_the_sky_on_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.scenery = true;
+        app.motion_ok = true;
+        app.welcome = false;
+        let dusk = crate::scene::by_name("dusk").unwrap();
+        let night = crate::scene::by_name("night").unwrap();
+        app.scene_pin = Some(dusk);
+        app.tick_look();
+        app.scene_fade = None;
+
+        app.slash("scene dawn");
+        app.slash("scene night");
+
+        let paint = app.scene_paint().expect("blend");
+        assert_eq!(paint.look.variant, night);
+        let from = paint.from.expect("sky-to-sky keeps the sky being left");
+        assert_eq!(from.variant, dusk, "a second switch starts from the sky on screen, not the one just asked for");
+        assert!(paint.mix < 0.05, "mix {}", paint.mix);
+        assert!((paint.strength - 1.0).abs() < 0.001, "strength {}", paint.strength);
+        assert!(app.art_moving());
+
+        app.look_at = Instant::now() - Duration::from_millis(250);
+        app.tick_look();
+        let paint = app.scene_paint().expect("still blending");
+        assert!(paint.mix > 0.5, "mix {}", paint.mix);
+        assert!(paint.strength > 0.99, "strength {}", paint.strength);
+        assert!(paint.from.is_some());
+        assert_eq!(paint.look.variant, night);
+
+        app.look_at = Instant::now() - Duration::from_millis(250);
+        app.tick_look();
+        assert!(app.scene_fade.is_none());
+        let paint = app.scene_paint().expect("sky stays");
+        assert!(paint.from.is_none());
+        assert_eq!(paint.look.variant, night);
+        assert!((paint.strength - 1.0).abs() < 0.001);
     }
 
     #[test]
@@ -15265,13 +15551,84 @@ async fn serve_link(stream: tokio::net::UnixStream, out: UnboundedSender<Msg>) {
     let _ = w.write_all(s.as_bytes()).await;
 }
 
-/// kiln's own MCP tools under a person's words instead of `mcp__kiln__agent_start`.
-fn kiln_tool_label(title: String, detail: String) -> (String, String) {
-    let bare = title.trim_start_matches("run mcp kiln ").trim_start_matches("mcp__kiln__").trim_start_matches("mcp_kiln_").trim_start_matches("kiln.");
-    if bare.len() == title.len() {
-        return (title, detail);
+/// A permission line that only repeats a tool call. Handoffs ("wants claude to help") stay.
+pub(crate) fn permission_notice(text: &str) -> bool {
+    let t = text.trim();
+    if t.starts_with("auto-allowed · ") {
+        return t.contains(" wants to ");
     }
-    let label = match bare {
+    t.contains(" wants to ") && (t.ends_with("; allow") || t.ends_with("; allow once") || t.contains("; always "))
+}
+
+/// Tool, thought, or the permission line that sits beside a tool. These are one stretch of work.
+pub(crate) fn work_block(b: &Block) -> bool {
+    match b {
+        Block::Tool { .. } | Block::Thinking(_) => true,
+        Block::Notice(t) if permission_notice(t) => true,
+        _ => false,
+    }
+}
+
+/// The step head that covers block `k`: the first tool in this stretch of work.
+pub(crate) fn fold_anchor(blocks: &[Block], k: usize) -> usize {
+    if k >= blocks.len() || !work_block(&blocks[k]) {
+        return k;
+    }
+    let mut a = k;
+    while a > 0 && work_block(&blocks[a - 1]) {
+        a -= 1;
+    }
+    let mut end = a;
+    while end < blocks.len() && work_block(&blocks[end]) {
+        end += 1;
+    }
+    let mut i = a;
+    while i < end {
+        if matches!(blocks[i], Block::Tool { .. }) {
+            return i;
+        }
+        i += 1;
+    }
+    a
+}
+
+/// `run mcp_kiln_read`, `mcp__kiln__read`, `kiln__read`, or a `use_tool` whose detail is that name.
+pub(crate) fn kiln_name_in<'a>(title: &'a str, detail: &'a str) -> Option<&'a str> {
+    if matches!(title, "use_tool" | "search_tool") {
+        let d = detail.trim();
+        if d.is_empty() || d.contains(' ') || d.contains('/') || d.contains('\\') {
+            return None;
+        }
+        return strip_kiln(d);
+    }
+    strip_kiln(title.trim())
+}
+
+fn strip_kiln(s: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "run mcp kiln ",
+        "run mcp_kiln_",
+        "run mcp__kiln__",
+        "mcp__kiln__",
+        "mcp_kiln_",
+        "kiln__",
+        "kiln.",
+        "kiln_",
+    ];
+    for p in PREFIXES {
+        if let Some(rest) = s.strip_prefix(p) {
+            let name = rest.split(|c: char| c.is_whitespace() || c == '.').next().unwrap_or(rest);
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Short name for one of kiln's own tools. Unknown names stay as the caller wrote them.
+pub(crate) fn kiln_label(name: &str) -> Option<&'static str> {
+    Some(match name {
         "agent_start" => "hand off to",
         "agent_wait" => "waiting on helper",
         "side_chat" => "open side chat",
@@ -15294,8 +15651,22 @@ fn kiln_tool_label(title: String, detail: String) -> (String, String) {
         "memory_manage" => "memory",
         "skill_manage" => "skill",
         "octopus" => "octopus",
-        _ => return (title, detail),
+        _ => return None,
+    })
+}
+
+/// kiln's own MCP tools under a person's words instead of `mcp__kiln__agent_start`.
+fn kiln_tool_label(title: String, detail: String) -> (String, String) {
+    let Some(name) = kiln_name_in(&title, &detail) else {
+        return (title, detail);
     };
-    let detail = if bare == "agent_wait" { String::new() } else { detail };
+    let Some(label) = kiln_label(name) else {
+        return (title, detail);
+    };
+    let detail = if matches!(title.as_str(), "use_tool" | "search_tool") || name == "agent_wait" {
+        String::new()
+    } else {
+        detail
+    };
     (label.to_string(), detail)
 }

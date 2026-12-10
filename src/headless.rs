@@ -2565,6 +2565,7 @@ mod tests {
             subagent_policy: "old subs".into(),
             skills_index: "keep me".into(),
             meta_prompt: "old meta".into(),
+            procedures: Vec::new(),
             lessons: vec![crate::store::LessonEntry {
                 revision: 1,
                 task: "prior".into(),

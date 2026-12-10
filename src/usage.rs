@@ -179,10 +179,26 @@ pub fn project_of(cwd: &str, cache: &mut HashMap<String, String>) -> String {
     if let Some(p) = cache.get(cwd) {
         return p.clone();
     }
-    // Symlinked paths (~/hosh → ~/kiln) are one project.
-    let mut dir = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    // A relative path that is not on disk must not be walked. `pop` reaches ""
+    // and `"".join(".git")` is this process's own repo, so a missing cwd would
+    // be stored as an empty project whenever kiln was started inside a git tree.
+    let mut dir = match std::fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(_) => {
+            let raw = PathBuf::from(cwd);
+            if raw.is_absolute() {
+                raw
+            } else {
+                cache.insert(cwd.to_string(), cwd.to_string());
+                return cwd.to_string();
+            }
+        }
+    };
     let mut found = None;
     loop {
+        if !dir.is_absolute() {
+            break;
+        }
         let g = dir.join(".git");
         if g.is_dir() {
             found = Some(dir.clone());
@@ -223,7 +239,7 @@ impl Index {
     pub fn open(dir: &Path) -> rusqlite::Result<Index> {
         let db = Connection::open(dir.join("usage.db"))?;
         // Bump when the way rows are keyed changes; the index rebuilds from the logs.
-        const VERSION: i64 = 2;
+        const VERSION: i64 = 3;
         if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != VERSION {
             db.execute_batch(&format!("DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS usage; PRAGMA user_version={VERSION};"))?;
         }
@@ -319,17 +335,36 @@ impl Index {
         // transcript_full.jsonl are copies of it, so only transcript.jsonl counts.
         let cli = home.join(".gemini/antigravity-cli");
         let workspaces = agy_cli_workspaces(&cli);
+        let mut brain: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(cli.join("brain")) {
             for e in rd.flatten() {
                 let id = e.file_name().to_string_lossy().into_owned();
                 let f = e.path().join(".system_generated/logs/transcript.jsonl");
-                if !f.is_file() {
-                    continue;
+                if f.is_file() {
+                    brain.push((id, f));
                 }
-                self.agy_cwd = workspaces.get(&id).cloned();
-                n += self.file(&f, Self::agy_cli_line, agy_cli_wanted) as usize;
-                self.agy_cwd = None;
             }
+        }
+        let mut direct = HashMap::new();
+        let mut refs = HashMap::new();
+        for (id, f) in &brain {
+            let (hint, mentioned) = agy_scan_transcript(f, &mut self.projects);
+            if let Some(p) = hint {
+                direct.insert(id.clone(), p);
+            }
+            if let Some(ws) = workspaces.get(id).filter(|s| !s.is_empty()) {
+                let project = project_of(ws, &mut self.projects);
+                if !project.is_empty() && project != "?" {
+                    direct.entry(id.clone()).or_insert(project);
+                }
+            }
+            refs.insert(id.clone(), mentioned);
+        }
+        let resolved = link_agy_projects(&direct, &refs);
+        for (id, f) in &brain {
+            self.agy_cwd = resolved.get(id).cloned();
+            n += self.file(f, Self::agy_cli_line, agy_cli_wanted) as usize;
+            self.agy_cwd = None;
         }
         let oc_base = home.join(".local/share/opencode");
         let oc_db = oc_base.join("opencode.db");
@@ -727,18 +762,19 @@ impl Index {
     /// One step from an Antigravity CLI transcript. Tokens sit on the line
     /// itself (`input_tokens`, `output_tokens`), not under a usage object.
     fn agy_cli_line(&mut self, s: &str, st: &mut Value) {
+        // An empty cwd is "not found yet". A file:// link often sits on a line
+        // that has no tokens, and the token line itself may only mention the repo later.
+        if st["cwd"].as_str().is_none_or(|c| c.is_empty()) {
+            if let Some(c) = self.agy_cwd.clone().filter(|c| !c.is_empty()).or_else(|| agy_repo_hint(s, &mut self.projects)) {
+                st["cwd"] = Value::String(c);
+            }
+        }
         let Ok(v) = serde_json::from_str::<Value>(s) else { return };
         let input = v["input_tokens"].as_u64().unwrap_or(0);
         let output = v["output_tokens"].as_u64().unwrap_or(0);
         let cread = v["cache_read_tokens"].as_u64().or(v["cached_read_tokens"].as_u64()).unwrap_or(0);
         if input == 0 && output == 0 && cread == 0 {
             return;
-        }
-        if st["cwd"].as_str().is_none() {
-            let cwd = self.agy_cwd.clone().or_else(|| agy_repo_hint(s, &mut self.projects));
-            if let Some(c) = cwd {
-                st["cwd"] = Value::String(c);
-            }
         }
         let ts = v["created_at"].as_str().and_then(|t| day_of(t, self.off))
             .or_else(|| st["mtime"].as_i64().map(|t| (t + self.off).div_euclid(86400)))
@@ -1120,32 +1156,98 @@ fn agy_cli_workspaces(cli: &Path) -> HashMap<String, String> {
 }
 
 /// First absolute path in a transcript line that belongs to a git repo.
+/// Antigravity writes workspace paths as markdown `file://` links. `//` and `//!`
+/// are not paths, and a path that is itself the git root still counts.
 fn agy_repo_hint(line: &str, projects: &mut HashMap<String, String>) -> Option<String> {
-    let mut rest = line;
-    while let Some(i) = rest.find("/" ) {
-        if i == 0 || !rest.as_bytes().get(i - 1).is_some_and(|b| *b == b'"' || *b == b' ') {
-            rest = &rest[i + 1..];
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'/' {
+            i += 1;
             continue;
         }
-        let tail = &rest[i..];
-        let end = tail.find(['"', '\\', ' ', '\n']).unwrap_or(tail.len());
+        // Keep the index in the original line. Slicing off earlier slashes would
+        // drop the `file://` sitting just before this one.
+        let file_url = i >= 7 && &b[i - 7..i] == b"file://";
+        let prev = i.checked_sub(1).map(|j| b[j]);
+        if !file_url && !matches!(prev, Some(b'"' | b' ')) {
+            i += 1;
+            continue;
+        }
+        let tail = &line[i..];
+        let end = tail.find(['"', '\\', ' ', '\n', '#', ')']).unwrap_or(tail.len());
         let path = &tail[..end];
-        rest = &rest[i + 1..];
-        if path.len() < 2
-            || path.contains("/.gemini/")
-            || path.contains("/antigravity-cli/")
-            || path.contains("/.grok/")
-            || path.contains("/.codex/")
-            || path.contains("/.claude/")
-        {
+        i += 1;
+        if !agy_path_ok(path) {
             continue;
         }
         let project = project_of(path, projects);
-        if project != path {
+        if project.is_empty() {
+            continue;
+        }
+        if project != path || Path::new(&project).join(".git").exists() {
             return Some(project);
         }
     }
     None
+}
+
+fn agy_path_ok(path: &str) -> bool {
+    path.len() >= 2
+        && path.starts_with('/')
+        && path.chars().any(|c| c.is_ascii_alphanumeric())
+        && !path.contains("/.gemini/")
+        && !path.contains("/antigravity-cli/")
+        && !path.contains("/.grok/")
+        && !path.contains("/.codex/")
+        && !path.contains("/.claude/")
+}
+
+/// Project hinted by the transcript itself, plus any `/worktrees/<id>/` it mentions.
+fn agy_scan_transcript(path: &Path, projects: &mut HashMap<String, String>) -> (Option<String>, Vec<String>) {
+    let Ok(file) = File::open(path) else { return (None, Vec::new()) };
+    let mut direct = None;
+    let mut refs = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        agy_worktree_ids(&line, &mut refs);
+        if direct.is_none() {
+            direct = agy_repo_hint(&line, projects);
+        }
+    }
+    (direct, refs)
+}
+
+fn agy_worktree_ids(line: &str, out: &mut Vec<String>) {
+    let marker = "/worktrees/";
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(marker) {
+        let at = start + rel + marker.len();
+        let bytes = line[at..].as_bytes();
+        let mut n = 0;
+        while n < bytes.len() && (bytes[n].is_ascii_hexdigit() || bytes[n] == b'-') {
+            n += 1;
+        }
+        if n == 36 && !out.iter().any(|id| id == &line[at..at + n]) {
+            out.push(line[at..at + n].to_string());
+        }
+        start = at;
+    }
+}
+
+/// A subagent transcript often has no repo path of its own, only
+/// `antigravity-cli/worktrees/<parent-id>/...` after that checkout is gone.
+fn link_agy_projects(direct: &HashMap<String, String>, refs: &HashMap<String, Vec<String>>) -> HashMap<String, String> {
+    let mut out = direct.clone();
+    for (id, mentioned) in refs {
+        if out.contains_key(id) {
+            continue;
+        }
+        if let Some(project) = mentioned.iter().find_map(|r| direct.get(r).cloned()) {
+            out.insert(id.clone(), project);
+        }
+    }
+    out
 }
 
 fn acp_wanted(h: &[u8]) -> bool {
@@ -1536,6 +1638,9 @@ pub fn dollars(s: &Sum) -> String {
 
 /// Short project label: the repo's folder name.
 pub fn short(project: &str) -> String {
+    if project.is_empty() || project == "?" {
+        return "unknown".into();
+    }
     let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
     if project == home {
         return "~".into();
@@ -1941,6 +2046,82 @@ mod tests {
         let (again, _) = scan_in(&data, &home);
         let input2: u64 = again.iter().filter(|r| r.agent == "agy").map(|r| r.input).sum();
         assert_eq!(input2, 1000);
+    }
+
+    #[test]
+    fn unknown_paths_do_not_become_the_process_repo() {
+        let mut cache = std::collections::HashMap::new();
+        assert_eq!(project_of("?", &mut cache), "?");
+        assert_eq!(project_of("no-such-relative", &mut cache), "no-such-relative");
+        let url = "file:///Users/ratnamshah/kiln/src/main.rs";
+        assert_eq!(project_of(url, &mut cache), url);
+        assert_eq!(short(""), "unknown");
+        assert_eq!(short("?"), "unknown");
+        let mut projects = std::collections::HashMap::new();
+        assert_eq!(agy_repo_hint("//! not a path", &mut projects), None);
+        assert_eq!(agy_repo_hint("code // comment", &mut projects), None);
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let got = project_of(root.join("Cargo.toml").to_str().unwrap(), &mut std::collections::HashMap::new());
+        assert_eq!(std::path::PathBuf::from(got), std::fs::canonicalize(&root).unwrap());
+    }
+
+    #[test]
+    fn agy_file_url_sets_the_project_and_comments_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+        let cli = home.join(".gemini/antigravity-cli");
+        let logs = cli.join("brain/conv-file/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let line = format!(
+            "{{\"created_at\":\"2026-12-07T21:00:00Z\",\"model\":\"gemini-4-hydrogen\",\"input_tokens\":500,\"output_tokens\":10,\"text\":\"//! see [a](file://{proj_canon}/src/lib.rs#L1)\"}}\n"
+        );
+        std::fs::write(logs.join("transcript.jsonl"), line).unwrap();
+        let (rows, _) = scan_in(&data, &home);
+        let agy: Vec<_> = rows.iter().filter(|r| r.agent == "agy").collect();
+        assert_eq!(agy.len(), 1, "{agy:?}");
+        assert_eq!(agy[0].project, proj_canon);
+        assert_eq!((agy[0].input, agy[0].output), (500, 10));
+    }
+
+    #[test]
+    fn agy_subagent_inherits_the_parent_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let proj_canon = std::fs::canonicalize(&proj).unwrap().to_string_lossy().into_owned();
+        let parent = "11111111-2222-3333-4444-555555555555";
+        let child = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for (id, body) in [
+            (
+                parent,
+                format!(
+                    "{{\"created_at\":\"2026-12-07T21:00:00Z\",\"model\":\"gemini-4-hydrogen\",\"input_tokens\":10,\"output_tokens\":1,\"text\":\"see [a](file://{proj_canon}/src/lib.rs)\"}}\n"
+                ),
+            ),
+            (
+                child,
+                format!(
+                    "{{\"created_at\":\"2026-12-07T21:00:00Z\",\"model\":\"gemini-4-hydrogen\",\"input_tokens\":40,\"output_tokens\":2,\"text\":\"/Users/x/.gemini/antigravity-cli/worktrees/{parent}/src/lib.rs\"}}\n"
+                ),
+            ),
+        ] {
+            let logs = home.join(format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs"));
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("transcript.jsonl"), body).unwrap();
+        }
+        let (rows, _) = scan_in(&data, &home);
+        let agy: Vec<_> = rows.iter().filter(|r| r.agent == "agy").collect();
+        let input: u64 = agy.iter().map(|r| r.input).sum();
+        assert_eq!(input, 50, "{agy:?}");
+        assert!(agy.iter().all(|r| r.project == proj_canon), "{agy:?}");
     }
 
     #[test]

@@ -171,6 +171,7 @@ pub struct HarnessContext<'a> {
     pub subagent_policy: Option<&'a str>,
     pub memory_summary: Option<&'a str>,
     pub skills_index: Option<&'a str>,
+    pub procedures: Option<&'a str>,
 }
 
 const HARNESS_INSTRUCTIONS_CAP: usize = 6_000;
@@ -179,6 +180,7 @@ const HARNESS_GUARDRAILS_CAP: usize = 4_000;
 const HARNESS_POLICY_CAP: usize = 3_000;
 const HARNESS_MEMORY_CAP: usize = 6_000;
 const HARNESS_SKILLS_CAP: usize = 4_000;
+const HARNESS_PROCEDURES_CAP: usize = 2_000;
 
 fn cap_section(text: &str, max_chars: usize) -> Option<String> {
     let trimmed = text.trim();
@@ -274,11 +276,11 @@ In case you're asked: you are running in kiln as {model}. No need to mention thi
 
     let mut prompt = base + &project;
     // Learning is the harness, not a mode. Every kiln-harnessed room keeps
-    // Hermes notes during the turn; Harness² revises the project instructions after one.
+    // Hermes notes during the turn. A witnessed command is kept for the next turn.
     prompt.push_str(
         "\n\n# How this room learns\n\
 This is how kiln works, not a command and not a mode.\n\
-- Harness: after a substantive turn, kiln reflects and may revise this project's instructions, tool guidance, guardrails, and subagent policy. A full-access room adopts that; otherwise the person gets a card.\n\
+- Harness: when a command fails and then passes, kiln keeps that procedure and tells the next turn. Two later failures of the same command remove it.\n\
 - Hermes: while you work, keep what should outlive this turn.\n\
   - `memory_manage`: `upsert` or `remove` a verified fact or pitfall (`scope`: `\"project\"` or `\"user\"`).\n\
   - `skill_manage`: `list`, `read`, `create`, or `patch` a playbook when the same multi-step workflow will be reused. Read a skill before you follow it.\n\
@@ -295,6 +297,12 @@ Save only what this work proved. Skip one-off noise.",
             if let Some(body) = raw.and_then(|s| cap_section(s, cap)) {
                 prompt.push_str(&format!("\n\n# {heading}\n{body}"));
             }
+        }
+        if let Some(procedures) = h.procedures.and_then(|s| cap_section(s, HARNESS_PROCEDURES_CAP)) {
+            prompt.push_str(&format!(
+                "\n\n# Procedures\n\
+                Commands this project watched fail and then pass. Repeat the change that made the witness pass:\n{procedures}"
+            ));
         }
         if let Some(mem) = h.memory_summary.and_then(|s| cap_section(s, HARNESS_MEMORY_CAP)) {
             prompt.push_str(&format!(
@@ -531,6 +539,7 @@ mod tests {
             subagent_policy: Some("Delegate independent searches only."),
             memory_summary: Some("- test_runner: cargo test"),
             skills_index: Some("- release-check: verify build and changelog"),
+            procedures: Some("- `cargo test -q` - repeat the change (passes 1, fails 0)"),
         };
         let rendered = system_with_harness(dir.path(), "claude", true, Some(&ctx));
         assert!(rendered.starts_with(&system(dir.path(), "claude", true)));
@@ -544,6 +553,8 @@ mod tests {
         assert!(rendered.contains("- test_runner: cargo test"));
         assert!(rendered.contains("# Skills (on-demand)\n"));
         assert!(rendered.contains("- release-check: verify build and changelog"));
+        assert!(rendered.contains("# Procedures"));
+        assert!(rendered.contains("cargo test -q"));
         assert!(rendered.contains("`memory_manage`"));
         assert!(rendered.contains("`skill_manage`"));
 

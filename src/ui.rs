@@ -58,14 +58,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         if settle < 1.0 {
             fade_cells(f.buffer_mut(), area, pal.ground, settle);
         }
-        if let Some((look, strength)) = app.scene_paint() {
+        if let Some(scene) = app.scene_paint() {
             if app.connection.is_none() {
                 // Composer first: the sky fills the screen, the card is glass.
-                crate::scene::paint(f.buffer_mut(), area, &pal, look, 0.62, area, |_, _| settle * strength);
+                let blend = scene.from.map(|from| (from, scene.mix));
+                crate::scene::paint_prose(f.buffer_mut(), area, &pal, scene.look, 0.62, area, None, blend, |_, _| settle * scene.strength);
                 let g = app.glass.clone();
                 glass(f.buffer_mut(), &g, &pal, 0.78 * settle);
             } else {
-                paint_welcome(f.buffer_mut(), area, look, &pal, settle * strength, app.emblem);
+                paint_welcome(f.buffer_mut(), area, scene.look, &pal, settle * scene.strength, scene.from.map(|from| (from, scene.mix)), app.emblem);
             }
         }
         draw_kiln(f.buffer_mut(), area, app, &pal, t, settle);
@@ -1275,9 +1276,9 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         let ah = approval_hits(app, i, appr.x, appr.y + last as u16, appr.width);
         app.hits.extend(ah);
     }
-    if let Some((look, strength)) = scene {
+    if let Some(scene) = scene {
         let (x0, x1) = if rd.gutter > 0 { (rd.x, rd.x + rd.gutter + rd.text) } else { (r.x + 2, r.right().saturating_sub(2)) };
-        paint_margins(buf, r, body_r.y + 1, x0, x1, look, pal, open, strength);
+        paint_margins(buf, r, body_r.y + 1, x0, x1, scene, pal, open);
     }
     if !live {
         return None;
@@ -1308,8 +1309,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The landscape behind the room. Slabs, code and the composer float over it;
 /// across the reading column it is a faint glass so text stays crisp, and it
 /// comes up to full strength toward the window edges.
-fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: crate::scene::Look, pal: &Pal, open: f32, strength: f32) {
-    if r.height < 8 || strength <= 0.01 {
+fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, scene: crate::app::ScenePaint, pal: &Pal, open: f32) {
+    if r.height < 8 || scene.strength <= 0.01 {
         return;
     }
     // A fresh room shows the whole sky; it settles to glass as the talk starts.
@@ -1317,7 +1318,9 @@ fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, look: cr
     let fade = 12.0f32;
     let region = Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top));
     let prose = (open < 0.5).then(|| Rect::new(x0, top, x1.saturating_sub(x0), region.height));
-    crate::scene::paint_prose(buf, r, pal, look, 0.5, region, prose, |x, y| {
+    let blend = scene.from.map(|from| (from, scene.mix));
+    let strength = scene.strength;
+    crate::scene::paint_prose(buf, r, pal, scene.look, 0.5, region, prose, blend, |x, y| {
         let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
         let v = ((y - top) as f32 / 3.0).min(1.0);
         let t = (d / fade).clamp(0.0, 1.0);
@@ -2007,22 +2010,17 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     }
     if let Some(target) = t.jump_block {
         if target < t.blocks.len() {
-            match &t.blocks[target] {
-                Block::Thinking(_) => {
+            if crate::app::work_block(&t.blocks[target]) {
+                let head = crate::app::fold_anchor(&t.blocks, target);
+                t.open.insert(head);
+                if matches!(t.blocks[target], Block::Thinking(_)) && head != target {
                     t.open.insert(target);
                 }
-                Block::Tool { .. } => {
-                    let mut a = target;
-                    while a > 0 && matches!(t.blocks[a - 1], Block::Tool { .. }) {
-                        a -= 1;
-                    }
-                    t.open.insert(a);
-                }
-                _ => {}
             }
         }
     }
-    // Finished tool runs and thoughts fold to one line each; a click opens them.
+    // A finished stretch of work folds to one step line. Thoughts and permission
+    // lines belong to that stretch. A click opens it.
     let plan = fold_plan(t);
     for (k, f) in plan.iter().enumerate() {
         t.refold(k, f.sig());
@@ -2320,25 +2318,39 @@ impl Fold {
     }
 }
 
+/// What the row should say. `use_tool` / `kiln__read` is just "Read"; a real path or command stays.
+fn tool_face(title: &str, detail: &str) -> (String, String) {
+    if let Some(name) = crate::app::kiln_name_in(title, detail) {
+        let verb = crate::app::kiln_label(name).map(str::to_string).unwrap_or_else(|| tool_verb(name));
+        let shown = if matches!(title, "use_tool" | "search_tool") { String::new() } else { detail.to_string() };
+        return (verb, shown);
+    }
+    (tool_verb(title), detail.to_string())
+}
+
+fn tool_is_bash(title: &str, detail: &str) -> bool {
+    matches!(title, "run" | "bash" | "Bash") || crate::app::kiln_name_in(title, detail) == Some("bash")
+}
+
 fn tool_repeat_key(b: &Block) -> Option<(String, String)> {
     let Block::Tool { title, detail, state: ToolState::Ok, output, .. } = b else {
         return None;
     };
-    let is_bash = matches!(title.as_str(), "run" | "bash" | "Bash");
-    if is_bash && output.lines().any(|l| !l.trim().is_empty()) {
+    if tool_is_bash(title, detail) && output.lines().any(|l| !l.trim().is_empty()) {
         return None;
     }
     Some((title.clone(), one_line(detail, 400).trim().to_string()))
 }
 
-fn tool_groups(run: &[Block]) -> Vec<(usize, usize)> {
+/// Groups of identical tools, as ranges into `idxs` (tool positions in the thread).
+fn tool_groups_at(blocks: &[Block], idxs: &[usize]) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     let mut i = 0;
-    while i < run.len() {
+    while i < idxs.len() {
         let start = i;
-        if let Some(key) = tool_repeat_key(&run[i]) {
+        if let Some(key) = tool_repeat_key(&blocks[idxs[i]]) {
             i += 1;
-            while i < run.len() && tool_repeat_key(&run[i]).as_ref() == Some(&key) {
+            while i < idxs.len() && tool_repeat_key(&blocks[idxs[i]]).as_ref() == Some(&key) {
                 i += 1;
             }
         } else {
@@ -2349,12 +2361,12 @@ fn tool_groups(run: &[Block]) -> Vec<(usize, usize)> {
     groups
 }
 
-fn tool_summary(run: &[Block]) -> (String, usize) {
+fn tool_summary<'a>(run: impl IntoIterator<Item = &'a Block>) -> (String, usize) {
     let mut counts: Vec<(String, usize)> = Vec::new();
     let mut failed = 0;
     for b in run {
-        if let Block::Tool { title, state, .. } = b {
-            let v = tool_verb(title);
+        if let Block::Tool { title, detail, state, .. } = b {
+            let v = tool_face(title, detail).0;
             match counts.iter_mut().find(|c| c.0 == v) {
                 Some(c) => c.1 += 1,
                 None => counts.push((v, 1)),
@@ -2367,13 +2379,13 @@ fn tool_summary(run: &[Block]) -> (String, usize) {
     (summary, failed)
 }
 
-fn apply_tool_groups(plan: &mut [Fold], a: usize, groups: &[(usize, usize)]) {
-    for &(gs, ge) in groups {
+fn apply_groups_at(plan: &mut [Fold], idxs: &[usize], groups: &[(usize, usize)], from: usize, to: usize) {
+    for &(gs, ge) in groups.iter().take(to).skip(from) {
         let len = ge - gs;
         if len > 1 {
-            plan[a + gs] = Fold::Repeat(len);
-            for p in plan.iter_mut().take(a + ge).skip(a + gs + 1) {
-                *p = Fold::Hide;
+            plan[idxs[gs]] = Fold::Repeat(len);
+            for &i in &idxs[gs + 1..ge] {
+                plan[i] = Fold::Hide;
             }
         }
     }
@@ -2385,75 +2397,93 @@ fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
     let mut plan: Vec<Fold> = (0..n).map(|_| Fold::Show).collect();
     let mut k = 0;
     while k < n {
-        match &t.blocks[k] {
-            Block::Thinking(_) => {
-                if !(t.busy && k + 1 == n) {
-                    plan[k] = Fold::Think { open: open(k) };
-                }
+        if crate::app::work_block(&t.blocks[k]) {
+            let a = k;
+            while k < n && crate::app::work_block(&t.blocks[k]) {
                 k += 1;
             }
-            Block::Tool { .. } => {
-                let a = k;
-                while k < n && matches!(t.blocks[k], Block::Tool { .. }) {
-                    k += 1;
-                }
-                let run = &t.blocks[a..k];
-                let groups = tool_groups(run);
-                let running = run.iter().any(|b| matches!(b, Block::Tool { state: ToolState::Running, .. }));
-                let live_run = running || (t.busy && k == n);
-                if !live_run {
-                    if run.len() >= 3 {
-                        let (summary, failed) = tool_summary(run);
-                        let o = open(a);
-                        let head_end = groups[0].1;
-                        plan[a] = Fold::Head { n: run.len(), summary, failed, open: o, repeat: head_end };
-                        if o {
-                            for p in plan.iter_mut().take(a + head_end).skip(a + 1) {
-                                *p = Fold::Hide;
-                            }
-                            apply_tool_groups(&mut plan, a, &groups[1..]);
-                        } else {
-                            for p in plan.iter_mut().take(k).skip(a + 1) {
-                                *p = Fold::Hide;
-                            }
-                        }
-                    } else {
-                        apply_tool_groups(&mut plan, a, &groups);
-                    }
-                } else {
-                    let first_running = groups.iter().position(|&(gs, ge)| {
-                        (gs..ge).any(|idx| matches!(run[idx], Block::Tool { state: ToolState::Running, .. }))
-                    });
-                    let mut tail_group = groups.len().saturating_sub(2);
-                    if let Some(rg) = first_running {
-                        tail_group = tail_group.min(rg);
-                    }
-                    let split = if tail_group > 0 { groups[tail_group].0 } else { 0 };
-                    if split >= 3 {
-                        let (summary, failed) = tool_summary(&run[..split]);
-                        let o = open(a);
-                        let head_end = groups[0].1;
-                        plan[a] = Fold::Head { n: split, summary, failed, open: o, repeat: head_end };
-                        if o {
-                            for p in plan.iter_mut().take(a + head_end).skip(a + 1) {
-                                *p = Fold::Hide;
-                            }
-                            apply_tool_groups(&mut plan, a, &groups[1..tail_group]);
-                        } else {
-                            for p in plan.iter_mut().take(a + split).skip(a + 1) {
-                                *p = Fold::Hide;
-                            }
-                        }
-                        apply_tool_groups(&mut plan, a, &groups[tail_group..]);
-                    } else {
-                        apply_tool_groups(&mut plan, a, &groups);
-                    }
-                }
-            }
-            _ => k += 1,
+            // Thoughts and "wants to" lines sit between the tools. They are the same
+            // stretch of work, or a finished turn never collapses.
+            fold_work(&mut plan, &t.blocks, a, k, t.busy, &open);
+        } else {
+            k += 1;
         }
     }
     plan
+}
+
+fn fold_work(plan: &mut [Fold], blocks: &[Block], a: usize, end: usize, busy: bool, open: &impl Fn(usize) -> bool) {
+    let idxs: Vec<usize> = (a..end).filter(|&i| matches!(blocks[i], Block::Tool { .. })).collect();
+    if idxs.is_empty() {
+        for i in a..end {
+            if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
+                plan[i] = Fold::Think { open: open(i) };
+            }
+        }
+        return;
+    }
+    for i in a..end {
+        if let Block::Notice(text) = &blocks[i] {
+            if crate::app::permission_notice(text) {
+                plan[i] = Fold::Hide;
+            }
+        }
+    }
+    let groups = tool_groups_at(blocks, &idxs);
+    let running = idxs.iter().any(|&i| matches!(blocks[i], Block::Tool { state: ToolState::Running, .. }));
+    let live = running || (busy && end == blocks.len());
+    let (head_tools, tail_group) = if !live {
+        if idxs.len() >= 3 { (idxs.len(), groups.len()) } else { (0, 0) }
+    } else {
+        let first_running = groups.iter().position(|&(gs, ge)| {
+            idxs[gs..ge].iter().any(|&i| matches!(blocks[i], Block::Tool { state: ToolState::Running, .. }))
+        });
+        let mut tail_group = groups.len().saturating_sub(2);
+        if let Some(rg) = first_running {
+            tail_group = tail_group.min(rg);
+        }
+        let split = if tail_group > 0 { groups[tail_group].0 } else { 0 };
+        if split >= 3 { (split, tail_group) } else { (0, 0) }
+    };
+    if head_tools == 0 {
+        for i in a..end {
+            if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
+                plan[i] = Fold::Think { open: open(i) };
+            }
+        }
+        apply_groups_at(plan, &idxs, &groups, 0, groups.len());
+        return;
+    }
+    let head_at = idxs[0];
+    let (summary, failed) = tool_summary(idxs[..head_tools].iter().map(|&i| &blocks[i]));
+    let o = open(head_at);
+    let repeat = groups[0].1 - groups[0].0;
+    plan[head_at] = Fold::Head { n: head_tools, summary, failed, open: o, repeat };
+    let tail_block = idxs.get(head_tools).copied().unwrap_or(end);
+    if o {
+        let first_end = groups[0].1.min(head_tools);
+        for &i in &idxs[1..first_end] {
+            plan[i] = Fold::Hide;
+        }
+        apply_groups_at(plan, &idxs, &groups, 1, tail_group);
+        for i in a..tail_block {
+            if i != head_at && matches!(blocks[i], Block::Thinking(_)) {
+                plan[i] = Fold::Think { open: open(i) };
+            }
+        }
+    } else {
+        for i in a..tail_block {
+            if i != head_at {
+                plan[i] = Fold::Hide;
+            }
+        }
+    }
+    apply_groups_at(plan, &idxs, &groups, tail_group, groups.len());
+    for i in tail_block..end {
+        if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
+            plan[i] = Fold::Think { open: open(i) };
+        }
+    }
 }
 
 fn render_fold(b: &Block, f: &Fold, width: u16, pal: &Pal, hue: Color, spine: bool) -> Vec<Line<'static>> {
@@ -2562,21 +2592,21 @@ fn render_block_repeat(b: &Block, repeat: usize, width: u16, pal: &Pal, hue: Col
             Block::Tool { title, detail, state, output, .. } => {
                 // The verb leads in full ink so a column of tools scans as actions;
                 // what it touched follows, quieter.
-                let v = tool_verb(title);
+                let (v, shown) = tool_face(title, detail);
                 let running = matches!(state, ToolState::Running);
                 let vst = Style::new().fg(if running { pal.ink } else { mix(pal.ink, pal.dim, 0.45) });
                 let tag = if repeat > 1 { format!("  ×{repeat}") } else { String::new() };
-                let room = w.saturating_sub(v.width() + 2 + tag.width());
-                let mut spans = vec![
-                    Span::styled(v.clone(), vst),
-                    Span::raw("  "),
-                    Span::styled(fit(one_line(detail, 400).trim(), room), Style::new().fg(pal.dim)),
-                ];
+                let mut spans = vec![Span::styled(v.clone(), vst)];
+                if !shown.trim().is_empty() {
+                    let room = w.saturating_sub(v.width() + 2 + tag.width());
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(fit(one_line(shown.trim(), 400).trim(), room), Style::new().fg(pal.dim)));
+                }
                 if repeat > 1 {
                     spans.push(Span::styled(tag, vst));
                 }
                 let mut out = vec![Line::from(spans)];
-                let is_bash = matches!(title.as_str(), "run" | "bash" | "Bash");
+                let is_bash = tool_is_bash(title, detail);
                 let keep = match state {
                     ToolState::Failed => 8,
                     ToolState::Running if is_bash => 6,
@@ -2645,13 +2675,14 @@ fn render_block_repeat(b: &Block, repeat: usize, width: u16, pal: &Pal, hue: Col
                 ToolState::Ok => ("✓", pal.ok),
                 ToolState::Failed => ("✕", pal.ember),
             };
+            let (v, shown) = tool_face(title, detail);
             let tag = if repeat > 1 { format!("  ×{repeat}") } else { String::new() };
-            let head = format!("{title}  ");
+            let head = format!("{v}  ");
             let room = w.saturating_sub(head.width() + 3 + tag.width());
             let mut spans = vec![
                 Span::styled(format!("{g} "), Style::new().fg(c)),
                 Span::styled(head, Style::new().fg(pal.ink)),
-                Span::styled(fit(detail, room), Style::new().fg(pal.dim)),
+                Span::styled(fit(one_line(shown.trim(), 400).trim(), room), Style::new().fg(pal.dim)),
             ];
             if repeat > 1 {
                 spans.push(Span::styled(tag, Style::new().fg(pal.dim)));
@@ -2659,7 +2690,7 @@ fn render_block_repeat(b: &Block, repeat: usize, width: u16, pal: &Pal, hue: Col
             let mut out = vec![Line::from(spans)];
             let keep = match state {
                 ToolState::Failed => 8,
-                ToolState::Ok if title == "run" || title == "bash" => 2,
+                ToolState::Ok if tool_is_bash(title, detail) => 2,
                 _ => 0,
             };
             let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -2997,7 +3028,7 @@ fn glass(buf: &mut Buffer, rects: &[Rect], pal: &Pal, k: f32) {
 
 /// The welcome screen stands in front of the whole landscape; its text column
 /// stays clear from the first written row to the last.
-fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal, strength: f32, emblem: Option<Rect>) {
+fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal, strength: f32, blend: Option<(crate::scene::Look, f32)>, emblem: Option<Rect>) {
     let w = r.width.saturating_sub(4).min(76);
     let x0 = r.x + (r.width - w) / 2;
     let x1 = x0 + w;
@@ -3006,7 +3037,7 @@ fn paint_welcome(buf: &mut Buffer, r: Rect, look: crate::scene::Look, pal: &Pal,
     let (first, last) = (used.first().copied().unwrap_or(foot), used.last().copied().unwrap_or(foot));
     // The emblem belongs to the column: keep its rows clear too.
     let first = emblem.map_or(first, |e| first.min(e.y));
-    crate::scene::paint(buf, r, pal, look, 0.62, Rect::new(r.x, r.y, r.width, foot - r.y), |x, y| {
+    crate::scene::paint_prose(buf, r, pal, look, 0.62, Rect::new(r.x, r.y, r.width, foot - r.y), None, blend, |x, y| {
         // Distance from the text column (padded), in cells; the landscape comes
         // up smoothly from nothing at its edge instead of stopping at a wall.
         let (l, rr) = (x0.saturating_sub(3), x1 + 3);
@@ -3132,8 +3163,7 @@ fn draw_video(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(panel.x + 1, panel.y + 2, fit(&err, panel.width as usize - 2), bg.fg(pal.ember));
         return;
     }
-    if let Some(pic) = play.frame.clone() {
-        let lines = pic.lines(panel.width.saturating_sub(2) as usize);
+    if let Some(lines) = play.frame_lines(panel.width.saturating_sub(2)) {
         for (i, line) in lines.iter().enumerate() {
             let yy = panel.y + 2 + i as u16;
             if yy + 1 >= panel.bottom() {
@@ -4861,7 +4891,7 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
             format!("Message {} to start a room…", app.default_kind().name())
         } else if !live {
             if side { "ask the side chat…".to_string() } else { format!("message {who}…") }
-        } else if busy { format!("{who} is working; type to queue the next message") } else if side { format!("ask the side chat · {who} · esc back to the room") } else { format!("Message {who}…") };
+        } else if busy { format!("{who} is working · enter queues · ctrl-enter steers") } else if side { format!("ask the side chat · {who} · esc back to the room") } else { format!("Message {who}…") };
         return (vec![Line::from(vec![Span::styled("› ", prompt), Span::styled(ph, Style::new().fg(pal.dim))])], (0, 0));
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -5038,15 +5068,16 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
     if let Some(t) = focused.filter(|t| t.meta.lane.is_none()) {
         let i = app.focus;
         let typed = !app.input.trim().is_empty() || !app.attach.is_empty();
-        if !t.meta.bili && !t.busy && t.meta.drive.is_none() && !app.comparisons.contains_key(&t.meta.id) && r.width >= 110 {
-            tail.push((" compare ".into(), base, Hit::Compare));
-        }
         if crate::attachment::NATIVE && r.width >= 45 {
             tail.push((" paste ".into(), base, key(KeyCode::Char('v'), ctrl)));
         }
         if t.busy && !typed {
             tail.push((" ■ stop ".into(), base.fg(pal.ink).add_modifier(Modifier::BOLD), Hit::Stop(i)));
         } else {
+            if t.busy && typed {
+                let st = Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD);
+                tail.push((" steer ⌃⏎ ".into(), st, Hit::Steer(i)));
+            }
             let lbl = if t.busy { " queue ⏎ " } else { " send ⏎ " };
             let st = if typed { Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD) } else { base };
             tail.push((lbl.into(), st, Hit::Send(i)));
@@ -5332,6 +5363,12 @@ mod tests {
         assert_eq!(tool_verb("bash"), "bash");
         assert_eq!(tool_verb("kiln.agent_start"), "agent start");
         assert_eq!(tool_verb("toolsearch"), "load tool");
+        let (v, shown) = tool_face("use_tool", "kiln__read");
+        assert_eq!(v, "Read");
+        assert!(shown.is_empty());
+        let (v, shown) = tool_face("run mcp_kiln_bash", "cargo test");
+        assert_eq!(v, "Bash");
+        assert_eq!(shown, "cargo test");
     }
 
     #[test]
@@ -6063,6 +6100,117 @@ new file mode 100644
         assert!(matches!(&plan[1], Fold::Show));
         assert!(matches!(&plan[2], Fold::Show));
         assert!(matches!(&plan[3], Fold::Show));
+    }
+
+    fn tool_room(blocks: Vec<Block>, busy: bool) -> Thread {
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Work".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        let mut t = Thread::new(meta, blocks, true);
+        t.busy = busy;
+        t
+    }
+
+    fn tool(id: &str, title: &str, detail: &str) -> Block {
+        Block::Tool {
+            id: id.into(),
+            title: title.into(),
+            detail: detail.into(),
+            state: ToolState::Ok,
+            output: "ok".into(),
+        }
+    }
+
+    fn painted(t: &Thread, plan: &[Fold]) -> String {
+        let pal = Pal::night();
+        plan.iter().enumerate().filter_map(|(i, f)| {
+            let lines = render_fold(&t.blocks[i], f, 80, &pal, pal.beacon, true);
+            if lines.is_empty() { None } else { Some(lines.into_iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")) }
+        }).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn permission_lines_fold_into_one_step_line() {
+        let allow = |name: &str| Block::Notice(format!("auto-allowed · cursor wants to {name} · {name}"));
+        let blocks = vec![
+            Block::User("fix the updater".into()),
+            Block::Thinking("check the brew path".into()),
+            tool("1", "use_tool", "kiln__edit"),
+            allow("kiln__edit"),
+            tool("2", "use_tool", "kiln__edit"),
+            allow("kiln__edit"),
+            Block::Thinking("then the tests".into()),
+            tool("3", "use_tool", "kiln__bash"),
+            allow("kiln__bash"),
+            Block::Assistant("it restarts the linked binary".into()),
+        ];
+        let t = tool_room(blocks, false);
+        let plan = fold_plan(&t);
+        assert!(matches!(&plan[2], Fold::Head { n: 3, open: false, .. }), "{:?}", plan.iter().map(|f| f.sig()).collect::<Vec<_>>());
+        assert!(matches!(&plan[1], Fold::Hide));
+        assert!(matches!(&plan[3], Fold::Hide));
+        assert!(matches!(&plan[5], Fold::Hide));
+        assert!(matches!(&plan[6], Fold::Hide));
+        let text = painted(&t, &plan);
+        assert!(text.contains("3 steps"), "{text}");
+        assert!(text.contains("Edit"), "{text}");
+        assert!(!text.contains("wants to"), "{text}");
+        assert!(!text.contains("use_tool"), "{text}");
+        assert!(text.contains("it restarts the linked binary"), "{text}");
+
+        let mut t = t;
+        t.open.insert(2);
+        let opened = fold_plan(&t);
+        assert!(matches!(&opened[2], Fold::Head { n: 3, open: true, .. }));
+        assert!(matches!(&opened[3], Fold::Hide), "the allow line stays out of the way");
+        assert!(matches!(&opened[1], Fold::Think { .. }));
+        let open_text = painted(&t, &opened);
+        assert!(!open_text.contains("wants to"), "{open_text}");
+        assert!(open_text.contains("check the brew path"), "{open_text}");
+    }
+
+    #[test]
+    fn one_tool_hides_its_allow_line_and_a_lone_allow_stays() {
+        let blocks = vec![
+            tool("1", "use_tool", "kiln__read"),
+            Block::Notice("auto-allowed · cursor wants to kiln__read · kiln__read".into()),
+            Block::Assistant("done".into()),
+            Block::Notice("auto-allowed · cursor wants to write `/tmp/note`".into()),
+        ];
+        let t = tool_room(blocks, false);
+        let plan = fold_plan(&t);
+        assert!(matches!(&plan[0], Fold::Show));
+        assert!(matches!(&plan[1], Fold::Hide));
+        assert!(matches!(&plan[3], Fold::Show));
+        let text = painted(&t, &plan);
+        assert!(text.contains("Read"), "{text}");
+        assert!(!text.contains("kiln__read"), "{text}");
+        assert!(text.contains("wants to write"), "{text}");
     }
 
     #[tokio::test]

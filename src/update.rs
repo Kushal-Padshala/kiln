@@ -237,6 +237,76 @@ pub async fn check_for_update(data_dir: &Path, force: bool) -> Option<ReleaseInf
     rel.filter(|r| is_newer(&r.version, CURRENT_VERSION))
 }
 
+/// `kiln --version` from `exe` on disk (not the running process).
+async fn installed_binary_version(exe: &Path) -> Option<String> {
+    let out = tokio::process::Command::new(exe).arg("--version").output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    line.split_whitespace().nth(1).map(|s| s.to_string())
+}
+
+/// `brew upgrade` installs a new keg and retargets `$(prefix)/bin/kiln`.
+/// The running process stays the old Cellar file, so its `--version` does not move.
+fn homebrew_linked_bin(exe: &Path) -> PathBuf {
+    let text = exe.to_string_lossy();
+    for marker in ["/Cellar/", "/Caskroom/"] {
+        if let Some(idx) = text.find(marker) {
+            return Path::new(&text[..idx]).join("bin").join("kiln");
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// Binary to exec after a successful update. Homebrew must relaunch the prefix
+/// link: `current_exe()` is the keg brew may already have deleted.
+pub fn launch_exe(current: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    let next = match detect_install_at(&resolved) {
+        InstallKind::Homebrew { .. } => homebrew_linked_bin(&resolved),
+        InstallKind::Standalone { exe } => exe,
+    };
+    if next.is_file() { next } else { resolved }
+}
+
+fn same_release(installed: &str, release: &str) -> bool {
+    match (parse_semver(installed), parse_semver(release)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn brew_output_error(out: &std::process::Output, fallback: &str) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let mut msg = err.trim().to_string();
+    if msg.is_empty() {
+        msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    if msg.is_empty() {
+        return fallback.to_string();
+    }
+    const MAX: usize = 320;
+    if msg.chars().count() > MAX {
+        let tail: String = msg.chars().rev().take(MAX).collect::<String>().chars().rev().collect();
+        format!("…{tail}")
+    } else {
+        msg
+    }
+}
+
+/// `brew` exited 0. Reforged only when the linked binary is the GitHub release.
+fn brew_installed_stage(installed: Option<&str>, release: &str, formula: &str, linked: &Path) -> Stage {
+    match installed {
+        Some(ver) if same_release(ver, release) => Stage::Done { version: release.to_string(), already_latest: false },
+        Some(ver) if is_newer(release, ver) => Stage::Failed(format!(
+            "brew left kiln at v{ver} (release is v{release}). Run: brew update && brew upgrade {formula}"
+        )),
+        Some(ver) => Stage::Done { version: ver.trim().trim_start_matches(['v', 'V']).to_string(), already_latest: true },
+        None => Stage::Failed(format!("brew finished but kiln --version could not be read at {}", linked.display())),
+    }
+}
+
 fn find_extracted_bin(root: &Path) -> Option<PathBuf> {
     let direct = root.join("kiln");
     if direct.is_file() {
@@ -286,17 +356,47 @@ pub async fn perform_upgrade(on_stage: impl Fn(Stage) + Send + Sync) -> Stage {
     };
     match detect_install_at(&exe) {
         InstallKind::Homebrew { formula } => {
-            on_stage(Stage::Installing { detail: format!("brew upgrade {formula}"), progress: 0.55 });
-            let out = tokio::process::Command::new("brew").args(["upgrade", formula]).output().await;
+            on_stage(Stage::Installing {
+                detail: "refreshing Homebrew taps".into(),
+                progress: 0.40,
+            });
+            let updated = tokio::process::Command::new("brew")
+                .args(["update", "--quiet"])
+                .output()
+                .await;
+            match updated {
+                Err(e) => {
+                    let s = Stage::Failed(format!("could not run brew: {e}"));
+                    on_stage(s.clone());
+                    return s;
+                }
+                Ok(o) if !o.status.success() => {
+                    let s = Stage::Failed(brew_output_error(&o, "brew update failed"));
+                    on_stage(s.clone());
+                    return s;
+                }
+                Ok(_) => {}
+            }
+            on_stage(Stage::Installing {
+                detail: format!("brew upgrade {formula}"),
+                progress: 0.55,
+            });
+            let out = tokio::process::Command::new("brew")
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                .env("HOMEBREW_NO_ENV_HINTS", "1")
+                .args(["upgrade", formula])
+                .output()
+                .await;
+            let linked = homebrew_linked_bin(&exe);
             match out {
                 Ok(o) if o.status.success() => {
-                    let s = Stage::Done { version: rel.version, already_latest: false };
+                    let installed = installed_binary_version(&linked).await;
+                    let s = brew_installed_stage(installed.as_deref(), &rel.version, formula, &linked);
                     on_stage(s.clone());
                     s
                 }
                 Ok(o) => {
-                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    let s = Stage::Failed(if err.is_empty() { "brew upgrade failed".into() } else { err });
+                    let s = Stage::Failed(brew_output_error(&o, "brew upgrade failed"));
                     on_stage(s.clone());
                     s
                 }
@@ -512,6 +612,58 @@ mod tests {
             Some("kiln-x86_64-unknown-linux-gnu.tar.gz")
         );
         assert!(pick_asset(&info.assets, "x86_64-pc-windows-msvc").is_none());
+    }
+
+    #[test]
+    fn homebrew_success_requires_the_linked_binary_version() {
+        let link = Path::new("/opt/homebrew/bin/kiln");
+        assert!(matches!(
+            brew_installed_stage(Some("0.1.2"), "0.1.3", HOMEBREW_TAP, link),
+            Stage::Failed(msg) if msg.contains("v0.1.2") && msg.contains("v0.1.3")
+        ));
+        assert_eq!(
+            brew_installed_stage(Some("v0.1.3"), "0.1.3", HOMEBREW_TAP, link),
+            Stage::Done { version: "0.1.3".into(), already_latest: false }
+        );
+        assert!(matches!(
+            brew_installed_stage(None, "0.1.3", HOMEBREW_TAP, link),
+            Stage::Failed(msg) if msg.contains("/opt/homebrew/bin/kiln")
+        ));
+    }
+
+    #[test]
+    fn launch_exe_restarts_the_homebrew_link_not_the_old_keg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keg = tmp.path().join("Cellar/kiln/0.1.2/bin");
+        std::fs::create_dir_all(&keg).unwrap();
+        let old = keg.join("kiln");
+        std::fs::write(&old, b"old").unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("kiln");
+        std::fs::write(&link, b"new").unwrap();
+        assert_eq!(launch_exe(&old), link.canonicalize().unwrap());
+        let solo = tmp.path().join("kiln-standalone");
+        std::fs::write(&solo, b"solo").unwrap();
+        assert_eq!(launch_exe(&solo), solo.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn homebrew_version_check_follows_the_link_brew_retargets() {
+        assert_eq!(
+            homebrew_linked_bin(Path::new("/opt/homebrew/Cellar/kiln/0.1.2/bin/kiln")),
+            PathBuf::from("/opt/homebrew/bin/kiln")
+        );
+        assert_eq!(
+            homebrew_linked_bin(Path::new("/usr/local/Cellar/kiln/0.1.2/bin/kiln")),
+            PathBuf::from("/usr/local/bin/kiln")
+        );
+        assert_eq!(
+            homebrew_linked_bin(Path::new("/home/linuxbrew/.linuxbrew/Cellar/kiln/0.1.2/bin/kiln")),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/kiln")
+        );
+        let link = Path::new("/opt/homebrew/bin/kiln");
+        assert_eq!(homebrew_linked_bin(link), link);
     }
 
     #[test]

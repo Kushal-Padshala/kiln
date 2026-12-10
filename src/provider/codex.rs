@@ -75,6 +75,12 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let mut model = spec.model.clone();
     let mut effort = spec.effort.clone();
     let mut queued: Vec<(String, Vec<String>)> = Vec::new();
+    // Steers that arrived after turn/start and before turn/started named the turn.
+    let mut steer_hold: Vec<(String, Vec<String>)> = Vec::new();
+    // turn/steer request id → the text, so a "no active turn" error can start one.
+    let mut steer_sent: std::collections::HashMap<i64, (String, Vec<String>)> = Default::default();
+    // True from turn/start until the parent turn/completed. The id arrives later.
+    let mut turn_open = false;
     // Child threads (spawned subagents) reporting on this connection: thread id -> active turn id.
     let mut lanes: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut stopped_lanes: std::collections::HashSet<String> = Default::default();
@@ -91,10 +97,29 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                     Cmd::Prompt { text, images } => match &thread_id {
                         Some(t) => {
                             next_id += 1;
+                            turn_open = true;
                             p.send(&turn_start(next_id, t, &text, &images, &model, &effort)).await?;
                         }
                         None => queued.push((text, images)),
                     },
+                    Cmd::Steer { text, images } => {
+                        let thread = thread_id.clone();
+                        let turn = turn_id.clone();
+                        match (thread, turn) {
+                        (Some(t), Some(u)) => {
+                            next_id += 1;
+                            steer_sent.insert(next_id, (text.clone(), images.clone()));
+                            p.send(&turn_steer(next_id, &t, &u, &text, &images)).await?;
+                        }
+                        (Some(_), None) if turn_open => steer_hold.push((text, images)),
+                        (Some(t), None) => {
+                            next_id += 1;
+                            turn_open = true;
+                            p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
+                        }
+                        (None, _) => queued.push((text, images)),
+                        }
+                    }
                     Cmd::Interrupt => {
                         if let (Some(t), Some(u)) = (&thread_id, &turn_id) {
                             next_id += 1;
@@ -140,6 +165,22 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                 // Responses to our own requests.
                 if v.get("method").is_none() {
                     if handle_stop_response(&v, &mut lanes, &mut stop_interrupt_ids, &mut stop_fallback_ids, &emit) {
+                        continue;
+                    }
+                    if let Some((text, images)) = v["id"].as_i64().and_then(|id| steer_sent.remove(&id)) {
+                        if let Some(err) = v.get("error") {
+                            let msg = err["message"].as_str().unwrap_or("steer failed");
+                            // The turn ended before the steer landed: start a fresh one with the same text.
+                            if msg.contains("no active turn") {
+                                if let Some(t) = thread_id.clone() {
+                                    next_id += 1;
+                                    turn_open = true;
+                                    p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
+                                }
+                            } else {
+                                emit.send(AgentEvent::Error(one_line(msg, 300)));
+                            }
+                        }
                         continue;
                     }
                     if let Some(err) = v.get("error") {
@@ -196,6 +237,7 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                             emit.send(AgentEvent::Ready { session: t.clone(), resumable: true });
                             for (text, images) in queued.drain(..) {
                                 next_id += 1;
+                                turn_open = true;
                                 p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
                             }
                             thread_id = Some(t);
@@ -252,18 +294,48 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                         }
                     }
                 }
+                let parent_turn = turn_id.clone();
                 route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes, &mut stopped_lanes);
+                if parent_turn.is_some() && turn_id.is_none() {
+                    turn_open = false;
+                }
+                if let Some(t) = thread_id.clone() {
+                    if let Some(u) = turn_id.clone() {
+                        for (text, images) in steer_hold.drain(..) {
+                            next_id += 1;
+                            steer_sent.insert(next_id, (text.clone(), images.clone()));
+                            p.send(&turn_steer(next_id, &t, &u, &text, &images)).await?;
+                        }
+                    } else if !turn_open {
+                        for (text, images) in steer_hold.drain(..) {
+                            next_id += 1;
+                            turn_open = true;
+                            p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>, effort: &Option<String>) -> Value {
+fn turn_input(text: &str, images: &[String]) -> Vec<Value> {
     let mut input: Vec<Value> = images.iter().filter(|p| crate::app::is_image(p))
         .map(|p| json!({"type":"localImage","path":p})).collect();
     input.push(json!({"type":"text","text":text}));
+    input
+}
+
+fn turn_start(id: i64, thread: &str, text: &str, images: &[String], model: &Option<String>, effort: &Option<String>) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"turn/start","params":{
-        "threadId":thread,"model":model,"effort":effort,"input":input}})
+        "threadId":thread,"model":model,"effort":effort,"input":turn_input(text, images)}})
+}
+
+/// Mid-turn correction. `expected` is the turn that is running; codex rejects the
+/// request when that is no longer the active turn.
+fn turn_steer(id: i64, thread: &str, expected: &str, text: &str, images: &[String]) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"turn/steer","params":{
+        "threadId":thread,"expectedTurnId":expected,"input":turn_input(text, images)}})
 }
 
 fn approval(method: &str, p: &Value) -> Option<(String, String)> {
@@ -617,6 +689,18 @@ mod tests {
             {"type":"localImage","path":"/tmp/Clipboard image 1.png"},
             {"type":"localImage","path":"/tmp/photo.JPEG"},
             {"type":"text","text":"Look at these"},
+        ]));
+    }
+
+    #[test]
+    fn turn_steer_names_the_active_turn() {
+        let request = turn_steer(11, "room", "turn-9", "keep the parser", &["/tmp/photo.JPEG".into()]);
+        assert_eq!(request["method"], "turn/steer");
+        assert_eq!(request["params"]["threadId"], "room");
+        assert_eq!(request["params"]["expectedTurnId"], "turn-9");
+        assert_eq!(request["params"]["input"], json!([
+            {"type":"localImage","path":"/tmp/photo.JPEG"},
+            {"type":"text","text":"keep the parser"},
         ]));
     }
 

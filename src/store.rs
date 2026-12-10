@@ -109,6 +109,30 @@ pub struct LessonEntry {
 pub const MAX_COMPONENT_BYTES: usize = 16_384;
 /// Maximum number of reflected lessons retained inside a harness bundle (newest kept).
 pub const MAX_LESSONS: usize = 32;
+/// Procedures kept on a bundle. The prompt shows at most the eight live ones.
+pub const MAX_PROCEDURES: usize = 32;
+pub const LIVE_PROCEDURES: usize = 8;
+const RETIRE_FAILS: u32 = 2;
+
+/// A command this project watched fail and then pass.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Procedure {
+    pub trigger: String,
+    pub action: String,
+    pub witness: String,
+    pub passes: u32,
+    pub fails: u32,
+    pub retired: bool,
+}
+
+/// What a witnessed turn changed. `prompt_changed` is true when a procedure
+/// enters or leaves the next prompt, which is the only time the room restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessUpdate {
+    pub lesson: String,
+    pub prompt_changed: bool,
+}
 
 fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
     if s.len() <= max_bytes {
@@ -132,6 +156,7 @@ pub struct HarnessBundle {
     pub skills_index: String,
     pub meta_prompt: String,
     pub lessons: Vec<LessonEntry>,
+    pub procedures: Vec<Procedure>,
 }
 
 impl HarnessBundle {
@@ -156,7 +181,157 @@ impl HarnessBundle {
             truncate_utf8_bytes(&mut entry.verdict, MAX_COMPONENT_BYTES);
             truncate_utf8_bytes(&mut entry.lesson, MAX_COMPONENT_BYTES);
         }
+        if self.procedures.len() > MAX_PROCEDURES {
+            let drop_count = self.procedures.len() - MAX_PROCEDURES;
+            self.procedures.drain(..drop_count);
+        }
+        for p in &mut self.procedures {
+            truncate_utf8_bytes(&mut p.trigger, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut p.action, MAX_COMPONENT_BYTES);
+            truncate_utf8_bytes(&mut p.witness, MAX_COMPONENT_BYTES);
+        }
     }
+
+    /// Lines for the next prompt. Retired procedures stay stored and out of the prompt.
+    pub fn procedure_prompt(&self) -> Option<String> {
+        let mut live: Vec<&Procedure> = self.procedures.iter().filter(|p| !p.retired).collect();
+        if live.is_empty() {
+            return None;
+        }
+        live.sort_by(|a, b| b.passes.cmp(&a.passes).then(a.witness.cmp(&b.witness)));
+        live.truncate(LIVE_PROCEDURES);
+        let lines: Vec<String> = live
+            .iter()
+            .map(|p| format!("- `{}` — {} (passes {}, fails {})", p.witness, p.action, p.passes, p.fails))
+            .collect();
+        Some(lines.join("\n"))
+    }
+    /// Shell results from one turn. A command that fails and later passes is kept.
+    /// A pass with no earlier failure only scores a procedure that already exists.
+    /// A trailing failure scores one fail, and the second fail retires it.
+    pub fn note_commands(&mut self, events: &[(String, bool)]) -> Option<WitnessUpdate> {
+        let mut groups: Vec<(String, Vec<bool>)> = Vec::new();
+        for (cmd, ok) in events {
+            let key = witness_key(cmd);
+            if key.is_empty() {
+                continue;
+            }
+            if let Some((_, outcomes)) = groups.iter_mut().find(|(c, _)| c == &key) {
+                outcomes.push(*ok);
+            } else {
+                groups.push((key, vec![*ok]));
+            }
+        }
+        let mut notes = Vec::new();
+        let mut prompt_changed = false;
+        for (cmd, outcomes) in groups {
+            let mut saw_fail = false;
+            for ok in outcomes {
+                if ok && saw_fail {
+                    if let Some(update) = self.mark_pass(&cmd, None, true) {
+                        prompt_changed |= update.prompt_changed;
+                        notes.push(update.lesson);
+                    }
+                    saw_fail = false;
+                } else if ok {
+                    if let Some(update) = self.mark_pass(&cmd, None, false) {
+                        prompt_changed |= update.prompt_changed;
+                        notes.push(update.lesson);
+                    }
+                    saw_fail = false;
+                } else {
+                    saw_fail = true;
+                }
+            }
+            if saw_fail {
+                if let Some(update) = self.mark_fail(&cmd) {
+                    prompt_changed |= update.prompt_changed;
+                    notes.push(update.lesson);
+                }
+            }
+        }
+        if notes.is_empty() {
+            return None;
+        }
+        self.enforce_caps();
+        Some(WitnessUpdate { lesson: notes.join("; "), prompt_changed })
+    }
+
+    /// A goal check. Passing creates the procedure. Failing only scores one that exists.
+    pub fn note_goal(&mut self, goal: &str, cmd: &str, ok: bool) -> Option<WitnessUpdate> {
+        let update = if ok { self.mark_pass(cmd, Some(goal), true) } else { self.mark_fail(cmd) }?;
+        self.enforce_caps();
+        Some(update)
+    }
+
+    fn mark_pass(&mut self, witness: &str, goal: Option<&str>, create: bool) -> Option<WitnessUpdate> {
+        let key = witness_key(witness);
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(p) = self.procedures.iter_mut().find(|p| p.witness == key) {
+            let was_retired = p.retired;
+            p.passes = p.passes.saturating_add(1);
+            p.fails = 0;
+            p.retired = false;
+            if let Some(goal) = goal.map(witness_key).filter(|g| !g.is_empty()) {
+                p.trigger = goal;
+            }
+            let lesson = if was_retired {
+                format!("`{key}` passed again; restored")
+            } else {
+                format!("`{key}` passed ({})", p.passes)
+            };
+            return Some(WitnessUpdate { lesson, prompt_changed: was_retired });
+        }
+        if !create {
+            return None;
+        }
+        let trigger = goal
+            .map(witness_key)
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| format!("when `{key}` fails"));
+        let action = if goal.is_some() {
+            format!("keep going until `{key}` passes")
+        } else {
+            "repeat the change that made this command pass".to_string()
+        };
+        self.procedures.push(Procedure {
+            trigger,
+            action,
+            witness: key.clone(),
+            passes: 1,
+            fails: 0,
+            retired: false,
+        });
+        Some(WitnessUpdate {
+            lesson: format!("`{key}` failed, then passed"),
+            prompt_changed: true,
+        })
+    }
+
+    fn mark_fail(&mut self, witness: &str) -> Option<WitnessUpdate> {
+        let key = witness_key(witness);
+        let p = self.procedures.iter_mut().find(|p| p.witness == key && !p.retired)?;
+        p.fails = p.fails.saturating_add(1);
+        if p.fails >= RETIRE_FAILS {
+            p.retired = true;
+            Some(WitnessUpdate {
+                lesson: format!("`{key}` failed twice; retired"),
+                prompt_changed: true,
+            })
+        } else {
+            Some(WitnessUpdate {
+                lesson: format!("`{key}` failed once"),
+                prompt_changed: false,
+            })
+        }
+    }
+}
+
+fn witness_key(cmd: &str) -> String {
+    let flat = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(160).collect::<String>().trim().to_string()
 }
 
 const HARNESS_HISTORY_SQL: &str = "CREATE TABLE IF NOT EXISTS harness_history(
@@ -181,6 +356,7 @@ fn decode_harness(raw: &str) -> anyhow::Result<HarnessBundle> {
                     "skills_index",
                     "meta_prompt",
                     "lessons",
+                    "procedures",
                 ];
                 if map.keys().any(|k| KEYS.contains(&k.as_str())) {
                     return serde_json::from_value(value)
@@ -1061,6 +1237,7 @@ mod tests {
                 score: Some(0.75),
                 at: 42,
             }],
+            procedures: Vec::new(),
         }
     }
 
@@ -1172,6 +1349,7 @@ mod tests {
             skills_index: giant_utf8.clone(),
             meta_prompt: giant_utf8,
             lessons,
+            procedures: Vec::new(),
         };
 
         assert_eq!(store.adopt_harness("p", 0, &big, &"y".repeat(MAX_COMPONENT_BYTES + 500), "evolve").unwrap(), Some(1));
@@ -1640,5 +1818,44 @@ mod tests {
         let loaded = s.load().unwrap();
         let ids_and_ts: Vec<(u64, u64)> = loaded.into_iter().map(|(m, ts)| (m.id, ts)).collect();
         assert_eq!(ids_and_ts, vec![(1, 1_700_000_100), (3, 1_700_000_500), (2, 1_700_000_900)]);
+    }
+    #[test]
+    fn witnessed_command_is_kept_scored_and_retired() {
+        let mut bundle = HarnessBundle::default();
+        assert!(bundle.note_commands(&[("cargo test -q".into(), true)]).is_none());
+
+        let created = bundle
+            .note_commands(&[("cargo test -q".into(), false), ("cargo  test   -q".into(), true)])
+            .unwrap();
+        assert!(created.prompt_changed);
+        assert!(created.lesson.contains("failed, then passed"));
+        assert_eq!(bundle.procedures.len(), 1);
+        assert_eq!(bundle.procedures[0].witness, "cargo test -q");
+        assert_eq!(bundle.procedures[0].passes, 1);
+        let prompt = bundle.procedure_prompt().unwrap();
+        assert!(prompt.contains("cargo test -q") && prompt.contains("passes 1"), "{prompt}");
+
+        let once = bundle.note_commands(&[("cargo test -q".into(), false)]).unwrap();
+        assert!(!once.prompt_changed);
+        assert_eq!(bundle.procedures[0].fails, 1);
+        assert!(!bundle.procedures[0].retired);
+
+        let twice = bundle.note_commands(&[("cargo test -q".into(), false)]).unwrap();
+        assert!(twice.prompt_changed && bundle.procedures[0].retired);
+        assert!(bundle.procedure_prompt().is_none());
+
+        let back = bundle
+            .note_commands(&[("cargo test -q".into(), false), ("cargo test -q".into(), true)])
+            .unwrap();
+        assert!(back.prompt_changed);
+        assert!(!bundle.procedures[0].retired);
+        assert_eq!(bundle.procedures[0].fails, 0);
+        assert_eq!(bundle.procedures[0].passes, 2);
+
+        let goal = bundle.note_goal("ship the crate", "kiln --version", true).unwrap();
+        assert!(goal.prompt_changed);
+        assert!(bundle.procedures.iter().any(|p| p.witness == "kiln --version" && p.action.contains("keep going")));
+        assert!(bundle.note_goal("ship", "kiln --version", false).unwrap().lesson.contains("failed once"));
+        assert!(bundle.note_goal("nope", "false", false).is_none());
     }
 }
