@@ -261,6 +261,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.room_menu.is_some() {
         draw_room_menu(f.buffer_mut(), area, app, &pal);
     }
+    if app.file_menu.is_some() {
+        draw_file_menu(f.buffer_mut(), area, app, &pal);
+    }
     if app.branches_dropdown.is_some() {
         draw_branches_dropdown(f.buffer_mut(), area, app, &pal);
     }
@@ -3842,6 +3845,38 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x + 2, yy, fit(text, w as usize - 7), st.fg(if danger { pal.signal } else { pal.ink }).fg(if danger && confirm && on { pal.ground } else if danger { pal.signal } else { pal.ink }));
         buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
         hits.push((row, Hit::RoomAct(k)));
+    }
+    app.hits.extend(hits);
+}
+
+fn draw_file_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(m) = app.file_menu.as_ref() else { return };
+    let acts = crate::app::FILE_ACTIONS;
+    let w = 26u16.min(area.width);
+    let h = acts.len() as u16 + 4;
+    let x = m.x.min(area.right().saturating_sub(w));
+    let y = if m.y + h > area.bottom() { m.y.saturating_sub(h) } else { m.y + 1 }.max(area.y);
+    let card = Rect::new(x, y, w, h.min(area.height));
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    for yy in card.top()..card.bottom() {
+        buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+    }
+    let name = m.path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+    buf.set_string(x + 2, y + 1, fit(name, w as usize - 4), base.add_modifier(Modifier::BOLD));
+    let sel = m.sel;
+    let mut hits = Vec::new();
+    for (k, (label, key, _)) in acts.iter().enumerate() {
+        let yy = y + 3 + k as u16;
+        if yy >= card.bottom() {
+            break;
+        }
+        let row = Rect::new(x, yy, w, 1);
+        let st = if k == sel { base.bg(pal.wall) } else { base };
+        buf.set_style(row, st);
+        buf.set_string(x + 2, yy, fit(label, w as usize - 7), st);
+        buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
+        hits.push((row, Hit::FileAct(k)));
     }
     app.hits.extend(hits);
 }
@@ -10225,6 +10260,120 @@ index 111..222 100644
         click(&mut app, close_btn);
         assert!(app.side_file.is_none());
         assert!(matches!(app.view, View::Chat));
+    }
+
+    #[tokio::test]
+    async fn files_right_click_opens_split_or_new_tab() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "# Hello").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Test room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let files_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Files)).then_some(*r)).expect("files tab");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: files_tab.x,
+            row: files_tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::Explorer(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("explorer load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let entry = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &file).then_some(*r)).expect("file entry hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: entry.x,
+            row: entry.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.file_menu.is_some());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let split_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileAct(0)).then_some(*r)).expect("split hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: split_hit.x,
+            row: split_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.file_menu.is_none());
+        assert!(matches!(app.view, View::File));
+        assert!(!app.side_file.as_ref().unwrap().full);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let files_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Files)).then_some(*r)).expect("files tab");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: files_tab.x,
+            row: files_tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let entry = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &file).then_some(*r)).expect("file entry hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: entry.x,
+            row: entry.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let tab_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileAct(1)).then_some(*r)).expect("new tab hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab_hit.x,
+            row: tab_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::File));
+        assert!(app.side_file.as_ref().unwrap().full);
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::File));
     }
 }
 

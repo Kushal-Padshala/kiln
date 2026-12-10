@@ -98,6 +98,7 @@ pub enum Hit {
     Link(&'static str),
     /// An item of the room menu, by index into ROOM_ACTIONS.
     RoomAct(usize),
+    FileAct(usize),
     /// Toggle the rooms sidebar.
     Sidebar,
     RunSheet,
@@ -962,6 +963,18 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Delete", 'd', "delete"),
 ];
 
+pub struct FileMenu {
+    pub path: PathBuf,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+}
+
+pub const FILE_ACTIONS: [(&str, char, &str); 2] = [
+    ("Open in split", 's', "split"),
+    ("Open in new tab", 't', "tab"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchAction {
     Rename,
@@ -1255,6 +1268,7 @@ pub struct App {
     pub sheet_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
+    pub file_menu: Option<FileMenu>,
     pub branch_menu: Option<BranchMenu>,
     pub branches_dropdown: Option<BranchesDropdown>,
     pub image_popup: Option<ImagePopup>,
@@ -1574,6 +1588,7 @@ impl App {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
@@ -7635,6 +7650,36 @@ impl App {
         }
     }
 
+    pub fn file_act(&mut self, k: usize) {
+        let Some(m) = self.file_menu.take() else { return };
+        let what = FILE_ACTIONS[k.min(FILE_ACTIONS.len() - 1)].2;
+        match what {
+            "split" => self.open_file_side(m.path, None),
+            "tab" => self.open_file_mode(m.path, None, true),
+            _ => {}
+        }
+    }
+
+    fn file_menu_key(&mut self, k: KeyEvent) {
+        let n = FILE_ACTIONS.len();
+        let Some(m) = self.file_menu.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.file_menu = None,
+            KeyCode::Up | KeyCode::BackTab => m.sel = (m.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => m.sel = (m.sel + 1) % n,
+            KeyCode::Enter => {
+                let s = m.sel;
+                self.file_act(s);
+            }
+            KeyCode::Char(c) => {
+                if let Some(p) = FILE_ACTIONS.iter().position(|a| a.1 == c) {
+                    self.file_act(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn open_archived(&mut self) {
         self.archived = self.store.as_ref().and_then(|s| s.archived().ok()).unwrap_or_default();
         self.welcome = false;
@@ -10633,6 +10678,21 @@ impl App {
                             self.open_branch_menu(gref, m.column, m.row);
                             return;
                         }
+                        if matches!(self.view, View::Files)
+                            && let Some(path) = self.hits.iter().rev().find_map(|(r, h)| match h {
+                                Hit::FileEntry(p) if hit(r) => Some(p.clone()),
+                                _ => None,
+                            })
+                            && self.explorer.rows().into_iter().any(|(e, _)| e.path == path && e.kind == crate::explorer::Kind::File)
+                        {
+                            self.explorer.selected = Some(path.clone());
+                            self.file_menu = Some(FileMenu { path, x: m.column, y: m.row, sel: 0 });
+                            self.branch_menu = None;
+                            self.branches_dropdown = None;
+                            self.room_menu = None;
+                            return;
+                        }
+                        self.file_menu = None;
                         self.branch_menu = None;
                         self.branches_dropdown = None;
                         let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
@@ -10675,6 +10735,12 @@ impl App {
                         match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
                             Some(Hit::RoomAct(k)) => self.room_act(k),
                             _ => self.room_menu = None,
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.file_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(Hit::FileAct(k)) => self.file_act(k),
+                            _ => self.file_menu = None,
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -10745,7 +10811,7 @@ impl App {
         if self.focused().is_some_and(|t| t.meta.research) {
             return self.say("Research uses public sources; paste a public URL instead");
         }
-        if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
+        if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some() || self.file_menu.is_some()
             || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
             || self.focused().is_some_and(|t| t.meta.lane.is_some())
             || self.threads.is_empty() && !matches!(self.view, View::Chat)
@@ -10982,6 +11048,9 @@ impl App {
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.file_menu.is_some() {
+            return self.file_menu_key(k);
         }
         if self.branch_menu.is_some() {
             return self.branch_menu_key(k);
@@ -12983,6 +13052,7 @@ impl App {
                 self.slash(&c)
             }
             Hit::RoomAct(k) => self.room_act(k),
+            Hit::FileAct(k) => self.file_act(k),
             Hit::Folders(page) => {
                 let pos = ratatui::layout::Position::new(col, row);
                 let anchor = self.hits.iter().rev()
@@ -14953,6 +15023,7 @@ mod tests {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
