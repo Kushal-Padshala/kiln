@@ -187,6 +187,39 @@ impl Pic {
         }
     }
 
+    /// Fit the picture within `(max_w, max_h)` cells without the 36-row inline cap.
+    /// When `upsize` is false, small images keep their natural ~8px/col width.
+    pub fn fit_lines_in(&self, max_w: usize, max_h: usize, upsize: bool) -> Vec<Line<'static>> {
+        if max_w == 0 || max_h == 0 {
+            return Vec::new();
+        }
+        let w_cap = if upsize {
+            max_w
+        } else {
+            (self.w as usize).div_ceil(8).clamp(16.min(max_w), max_w)
+        };
+        let aspect = if self.png.is_some() { cell_aspect() } else { 2.0 };
+        let max_cols = if self.png.is_some() { w_cap.clamp(1, DIACRITICS.len()) } else { w_cap.max(1) };
+        let max_rows = if self.png.is_some() { max_h.clamp(1, DIACRITICS.len()) } else { max_h.max(1) };
+        let pw = self.w.max(1) as f32;
+        let ph = self.h.max(1) as f32;
+        let mut cols = max_cols;
+        let mut rows = ((cols as f32 * ph) / (pw * aspect)).round() as usize;
+        if rows > max_rows {
+            rows = max_rows;
+            cols = ((rows as f32 * aspect * pw) / ph).round() as usize;
+        }
+        let cols = cols.clamp(1, max_cols);
+        let rows = rows.clamp(1, max_rows);
+        match &self.png {
+            Some(png) => {
+                show(self.id, png, cols, rows);
+                self.paint_placeholders(cols, rows, max_w)
+            }
+            None => self.blocks_sized(cols, rows, max_w),
+        }
+    }
+
     fn placement(&self, width: usize) -> (usize, usize) {
         let cols = self.cols(width).min(DIACRITICS.len());
         // Cells aren't square: size the rows from the terminal's real cell shape.
@@ -243,6 +276,10 @@ impl Pic {
     fn blocks(&self, width: usize) -> Vec<Line<'static>> {
         let cols = self.cols(width);
         let rows = ((cols as f32 * self.h as f32 / self.w as f32 / 2.0).round() as usize).max(1);
+        self.blocks_sized(cols, rows, width)
+    }
+
+    fn blocks_sized(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
         let px = self.resample(cols as u32, rows as u32 * 2);
         let pad = " ".repeat(width.saturating_sub(cols) / 2);
         let at = |x: usize, y: usize| {

@@ -57,6 +57,7 @@ pub enum Hit {
     FileRefresh,
     FileClosePreview,
     FilePdfPage(isize),
+    FileDocPage(isize),
     FilePdfInstall,
     FileVideoToggle,
     FileVideoLoop,
@@ -3098,7 +3099,18 @@ impl App {
         if sf.edit.is_some() {
             return;
         }
-        let Some(Ok(crate::explorer::Preview::Text(text))) = &sf.preview else { return };
+        let text = match &sf.preview {
+            Some(Ok(crate::explorer::Preview::Text(text))) => text,
+            Some(Ok(crate::explorer::Preview::Doc(doc))) if sf.raw_mode => match &doc.raw {
+                Some(text) if !text.truncated => text,
+                Some(_) => {
+                    self.say("file is over 256 KB preview limit · read-only");
+                    return;
+                }
+                None => return,
+            },
+            _ => return,
+        };
         let crlf = text.contents.contains("\r\n");
         let trailing_nl = text.contents.ends_with('\n');
         let normalized = text.contents.replace("\r\n", "\n");
@@ -3611,6 +3623,11 @@ impl App {
                 _ => return false,
             }
         }
+        let has_raw_toggle = sf.csv.is_some()
+            || matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.raw.is_some());
+        let is_pdf_needs_engine = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })));
+        let is_pdf = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Pdf { .. })));
+        let is_paged_doc = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.doc.pages.len() > 1 && !sf.raw_mode);
         match k.code {
             KeyCode::Up => sf.scroll = sf.scroll.saturating_sub(1),
             KeyCode::Down => sf.scroll += 1,
@@ -3618,14 +3635,33 @@ impl App {
             KeyCode::PageDown | KeyCode::Char(' ') => sf.scroll += page,
             KeyCode::Home => sf.scroll = 0,
             KeyCode::End => sf.scroll = usize::MAX / 2,
+            KeyCode::Left if is_pdf => self.side_file_pdf_page(-1),
+            KeyCode::Right if is_pdf => self.side_file_pdf_page(1),
+            KeyCode::Left if is_paged_doc => self.side_file_doc_page(-1),
+            KeyCode::Right if is_paged_doc => self.side_file_doc_page(1),
+            KeyCode::Enter if is_pdf_needs_engine => self.side_file_install_pdf(),
             KeyCode::Enter => self.side_file_enter_edit(),
             KeyCode::Char('e') if full => self.side_file_enter_edit(),
-            KeyCode::Char('r') if full && sf.csv.is_some() => sf.raw_mode = !sf.raw_mode,
+            KeyCode::Char('r') if full && has_raw_toggle => sf.raw_mode = !sf.raw_mode,
             KeyCode::Char('w') if full && sf.csv.is_some() => sf.csv_wrap = !sf.csv_wrap,
             KeyCode::Esc => self.toggle_dock(),
             _ => return false,
         }
         true
+    }
+
+    fn side_file_doc_page(&mut self, delta: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::Doc(doc))) = &mut sf.preview else { return };
+        let total = doc.doc.pages.len();
+        if total <= 1 {
+            return;
+        }
+        let next = doc.index.saturating_add_signed(delta).min(total - 1);
+        if next != doc.index {
+            doc.set_page(next);
+            sf.scroll = 0;
+        }
     }
 
     fn side_file_pdf_page(&mut self, delta: isize) {
@@ -3674,11 +3710,16 @@ impl App {
             }
             return true;
         }
-        if matches!(k.code, KeyCode::Left | KeyCode::Right)
-            && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
-        {
-            self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
-            return true;
+        if matches!(k.code, KeyCode::Left | KeyCode::Right) {
+            let delta = if k.code == KeyCode::Left { -1 } else { 1 };
+            if matches!(&self.explorer.preview, Some(Ok(crate::explorer::Preview::Pdf { .. }))) {
+                self.explorer.pdf_page(delta, &self.out);
+                return true;
+            }
+            if matches!(&self.explorer.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.doc.pages.len() > 1) {
+                self.explorer.doc_page(delta);
+                return true;
+            }
         }
         if let Some(play) = self.explorer.video_mut() {
             match k.code {
@@ -13112,6 +13153,8 @@ impl App {
             Hit::FileClosePreview => self.explorer.close_preview(),
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
             Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
+            Hit::FileDocPage(delta) if matches!(self.view, View::Files) => self.explorer.doc_page(delta),
+            Hit::FileDocPage(delta) if matches!(self.view, View::File) => self.side_file_doc_page(delta),
             Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
             Hit::FilePdfInstall if matches!(self.view, View::File) => self.side_file_install_pdf(),
             Hit::FileVideoToggle if matches!(self.view, View::Files | View::File) => {
@@ -13145,7 +13188,7 @@ impl App {
                     play.seek_to(frac * duration);
                 }
             }
-            Hit::FilePdfPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
+            Hit::FilePdfPage(_) | Hit::FileDocPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
             Hit::ChatLink { room, block, line, width, col: span_col } => {
                 self.open_chat_link(room, block, line, width, span_col);
             }

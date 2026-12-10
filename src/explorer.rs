@@ -47,11 +47,61 @@ pub enum Preview {
     Video(crate::video::Play),
     Pdf { index: usize, pages: usize, picture: Picture },
     PdfNeedsEngine { installing: bool },
+    Doc(Box<DocPreview>),
+}
+
+pub struct DocPreview {
+    pub kind: crate::doc::Kind,
+    pub index: usize,
+    pub doc: crate::docfmt::Pages,
+    pub under: [u8; 3],
+    pub figs: HashMap<String, crate::pic::Pic>,
+    pub raw: Option<Text>,
+    pub layout: Option<(u16, usize, Vec<Line<'static>>)>,
+}
+
+impl DocPreview {
+    pub fn set_page(&mut self, page: usize) {
+        let total = self.doc.pages.len().max(1);
+        let page = page.min(total - 1);
+        if page == self.index {
+            return;
+        }
+        crate::pic::forget(self.figs.values().map(|p| p.id));
+        self.index = page;
+        self.layout = None;
+        self.figs = load_doc_figs(&self.doc, page, self.under);
+    }
+
+    pub fn unit_name(&self) -> &'static str {
+        match self.kind {
+            crate::doc::Kind::Office => {
+                if self.doc.pages.first().is_some_and(|p| p.starts_with("## ") && p.contains('|'))
+                    && matches!(self.doc.source, crate::docfmt::Source::None)
+                {
+                    "Sheet"
+                } else {
+                    "Slide"
+                }
+            }
+            _ => "Part",
+        }
+    }
+}
+
+impl Drop for DocPreview {
+    fn drop(&mut self) {
+        crate::pic::forget(self.figs.values().map(|p| p.id));
+    }
+}
+
+fn load_doc_figs(doc: &crate::docfmt::Pages, page: usize, under: [u8; 3]) -> HashMap<String, crate::pic::Pic> {
+    doc.figures(page, under).into_iter().map(|(k, p)| (k, p.for_terminal())).collect()
 }
 
 pub struct Picture {
     pic: crate::pic::Pic,
-    layout: Option<(u16, Vec<Line<'static>>)>,
+    layout: Option<(u16, u16, bool, Vec<Line<'static>>)>,
 }
 
 impl Picture {
@@ -64,10 +114,17 @@ impl Picture {
     }
 
     pub fn lines(&mut self, width: u16) -> &[Line<'static>] {
-        if self.layout.as_ref().is_none_or(|(w, _)| *w != width) {
-            self.layout = Some((width, self.pic.lines(width as usize)));
+        if self.layout.as_ref().is_none_or(|(w, h, u, _)| *w != width || *h != 0 || *u) {
+            self.layout = Some((width, 0, false, self.pic.lines(width as usize)));
         }
-        &self.layout.as_ref().unwrap().1
+        &self.layout.as_ref().unwrap().3
+    }
+
+    pub fn fit_view_lines(&mut self, max_w: u16, max_h: u16, upsize: bool) -> &[Line<'static>] {
+        if self.layout.as_ref().is_none_or(|(w, h, u, _)| *w != max_w || *h != max_h || *u != upsize) {
+            self.layout = Some((max_w, max_h, upsize, self.pic.fit_lines_in(max_w as usize, max_h as usize, upsize)));
+        }
+        &self.layout.as_ref().unwrap().3
     }
 
     pub fn fit_lines(&mut self, max_w: u16, max_h: u16) -> (u16, &[Line<'static>]) {
@@ -215,6 +272,19 @@ impl Explorer {
         }
     }
 
+    pub fn doc_page(&mut self, delta: isize) {
+        let Some(Ok(Preview::Doc(doc))) = &mut self.preview else { return };
+        let total = doc.doc.pages.len();
+        if total <= 1 {
+            return;
+        }
+        let next = doc.index.saturating_add_signed(delta).min(total - 1);
+        if next != doc.index {
+            doc.set_page(next);
+            self.preview_top = 0;
+        }
+    }
+
     pub fn install_pdf_engine(&mut self, out: &UnboundedSender<Msg>) {
         let Some(Ok(Preview::PdfNeedsEngine { installing: false })) = self.preview else { return };
         let Some(path) = self.preview_path.clone() else { return };
@@ -286,6 +356,14 @@ pub fn read_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Pre
             Err(e) => Err(e),
         },
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(path, under).map(Preview::Image),
+        "docx" | "pptx" | "xlsx" | "xlsm" | "xls" | "ods" | "epub" | "html" | "htm" | "xhtml" => {
+            let doc = crate::docfmt::open(path)?;
+            let kind = crate::doc::kind_of(path).unwrap_or(crate::doc::Kind::Office);
+            let index = page.min(doc.pages.len().saturating_sub(1));
+            let figs = load_doc_figs(&doc, index, under);
+            let raw = matches!(ext.as_str(), "html" | "htm" | "xhtml").then(|| read_text(path).ok()).flatten();
+            Ok(Preview::Doc(Box::new(DocPreview { kind, index, doc, under, figs, raw, layout: None })))
+        }
         e if crate::video::is_video_ext(e) => crate::video::Play::open(path).map(Preview::Video),
         _ => read_text(path).map(Preview::Text).map_err(|e| e.to_string()),
     }
@@ -438,5 +516,48 @@ mod tests {
                 assert!(err.contains("Kitty graphics"), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn office_and_html_files_preview_as_docs_and_images_fit_bounds() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let pptx_path = root.path().join("deck.pptx");
+        let s1 = r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Intro</a:t></a:r></a:p></p:sld>"#;
+        let s2 = r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Details</a:t></a:r></a:p></p:sld>"#;
+        let mut z = zip::ZipWriter::new(File::create(&pptx_path).unwrap());
+        for (name, body) in [("ppt/slides/slide1.xml", s1), ("ppt/slides/slide2.xml", s2)] {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+
+        let Preview::Doc(mut doc) = read_preview(root.path(), &pptx_path, 0, [0; 3]).unwrap() else {
+            panic!("expected Preview::Doc for pptx");
+        };
+        assert_eq!(doc.index, 0);
+        assert_eq!(doc.doc.pages.len(), 2);
+        assert_eq!(doc.unit_name(), "Slide");
+        doc.set_page(1);
+        assert_eq!(doc.index, 1);
+        assert!(doc.doc.pages[1].contains("Details"));
+
+        let html_path = root.path().join("page.html");
+        fs::write(&html_path, "<html><body><h1>Hello</h1><p>World</p></body></html>").unwrap();
+        let Preview::Doc(html_doc) = read_preview(root.path(), &html_path, 0, [0; 3]).unwrap() else {
+            panic!("expected Preview::Doc for html");
+        };
+        assert!(html_doc.doc.pages[0].contains("Hello"));
+        assert!(html_doc.raw.as_ref().is_some_and(|r| r.contents.contains("<h1>Hello</h1>")));
+
+        let img_path = root.path().join("tall.png");
+        let img = image::RgbaImage::from_pixel(100, 400, image::Rgba([10, 20, 30, 255]));
+        img.save(&img_path).unwrap();
+        let Preview::Image(mut pic) = read_preview(root.path(), &img_path, 0, [0; 3]).unwrap() else {
+            panic!("expected Preview::Image");
+        };
+        let fitted = pic.fit_view_lines(40, 20, true);
+        assert!(!fitted.is_empty() && fitted.len() <= 20, "fitted height={}", fitted.len());
     }
 }

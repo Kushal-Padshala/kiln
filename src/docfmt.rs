@@ -220,14 +220,16 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A Word paragraph as Markdown: headings from their style, list items, bold runs.
+/// A Word paragraph as Markdown: headings from their style, list items, bold/italic runs.
 fn docx_para(p: roxmltree::Node) -> String {
     let style = named(p, "pStyle").next().and_then(|s| attr(s, "val")).unwrap_or("");
+    let is_heading = style.to_ascii_lowercase().starts_with("heading") || style.eq_ignore_ascii_case("title");
     let mut text = String::new();
     for r in p.children().filter(|c| c.is_element() && matches!(c.tag_name().name(), "r" | "hyperlink")) {
         let runs: Vec<roxmltree::Node> = if r.tag_name().name() == "r" { vec![r] } else { r.children().filter(|c| c.tag_name().name() == "r").collect() };
         for run in runs {
             let bold = named(run, "b").next().is_some_and(|b| !matches!(attr(b, "val"), Some("0" | "false")));
+            let italic = named(run, "i").next().is_some_and(|i| !matches!(attr(i, "val"), Some("0" | "false")));
             let mut t = String::new();
             for n in run.descendants() {
                 match n.tag_name().name() {
@@ -237,10 +239,16 @@ fn docx_para(p: roxmltree::Node) -> String {
                     _ => {}
                 }
             }
-            if bold && !t.trim().is_empty() && !style.to_ascii_lowercase().starts_with("heading") {
+            if (bold || italic) && !t.trim().is_empty() && !is_heading {
                 let (lead, rest) = t.split_at(t.len() - t.trim_start().len());
                 let trail = &rest[rest.trim_end().len()..];
-                text.push_str(&format!("{lead}**{}**{trail}", rest.trim()));
+                let mark = match (bold, italic) {
+                    (true, true) => "***",
+                    (true, false) => "**",
+                    (false, true) => "*",
+                    _ => "",
+                };
+                text.push_str(&format!("{lead}{mark}{}{mark}{trail}", rest.trim()));
             } else {
                 text.push_str(&t);
             }
@@ -269,7 +277,7 @@ fn table_md(rows: &[Vec<String>]) -> String {
         return String::new();
     }
     let line = |r: &[String]| {
-        let mut cells: Vec<String> = r.iter().map(|c| c.replace('|', "\\|").replace('\n', " ")).collect();
+        let mut cells: Vec<String> = r.iter().map(|c| c.replace('|', "\\|").replace(['\r', '\n'], " ")).collect();
         cells.resize(cols, String::new());
         format!("| {} |", cells.join(" | "))
     };
@@ -278,20 +286,13 @@ fn table_md(rows: &[Vec<String>]) -> String {
     out.join("\n")
 }
 
-fn docx(path: &Path) -> Result<Pages, String> {
-    let mut z = archive(path)?;
-    let xml = entry(&mut z, "word/document.xml").ok_or("not a Word document: no word/document.xml")?;
-    let title = entry(&mut z, "docProps/core.xml").and_then(|c| dc_title(&c));
-    let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
-    let body = named(doc.root(), "body").next().ok_or("the document has no body")?;
-    let links = rels(&mut z, "word/document.xml");
-    let mut blocks: Vec<String> = Vec::new();
-    for n in body.children().filter(|c| c.is_element()) {
+fn docx_blocks(container: roxmltree::Node, links: &std::collections::HashMap<String, String>, blocks: &mut Vec<String>) {
+    for n in container.children().filter(|c| c.is_element()) {
         match n.tag_name().name() {
             "p" => {
                 let md = docx_para(n);
                 // Pictures in the paragraph go after its text, each on its own.
-                let pics = blips(n, &links);
+                let pics = blips(n, links);
                 if !md.is_empty() {
                     // List items in a row stay one list.
                     if md.starts_with("- ") && blocks.last().is_some_and(|b| b.starts_with("- ")) {
@@ -313,16 +314,45 @@ fn docx(path: &Path) -> Result<Pages, String> {
                 if !rows.is_empty() {
                     blocks.push(table_md(&rows));
                 }
+                blocks.extend(blips(n, links));
+            }
+            "sdt" => {
+                for content in n.children().filter(|c| c.is_element() && c.tag_name().name() == "sdtContent") {
+                    docx_blocks(content, links, blocks);
+                }
             }
             _ => {}
         }
     }
+}
+
+fn docx(path: &Path) -> Result<Pages, String> {
+    let mut z = archive(path)?;
+    let xml = entry(&mut z, "word/document.xml").ok_or("not a Word document: no word/document.xml")?;
+    let title = entry(&mut z, "docProps/core.xml").and_then(|c| dc_title(&c));
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
+    let body = named(doc.root(), "body").next().ok_or("the document has no body")?;
+    let links = rels(&mut z, "word/document.xml");
+    let mut blocks: Vec<String> = Vec::new();
+    docx_blocks(body, &links, &mut blocks);
     Ok(Pages { title, pages: vec![blocks.join("\n\n")], source: Source::Zip(path.to_path_buf()) })
 }
 
-fn pptx(path: &Path) -> Result<Pages, String> {
-    let mut z = archive(path)?;
-    let title = entry(&mut z, "docProps/core.xml").and_then(|c| dc_title(&c));
+fn pptx_slide_order(z: &mut zip::ZipArchive<std::fs::File>) -> Vec<(usize, String)> {
+    if let Some(pres) = entry(z, "ppt/presentation.xml")
+        && let Ok(doc) = roxmltree::Document::parse(&pres)
+    {
+        let rmap = rels(z, "ppt/presentation.xml");
+        let ordered: Vec<(usize, String)> = named(doc.root(), "sldId")
+            .filter_map(|s| s.attributes().find(|a| a.name() == "id" && a.namespace().is_some()).map(|a| a.value()))
+            .filter_map(|id| rmap.get(id).cloned())
+            .enumerate()
+            .map(|(i, name)| (i + 1, name))
+            .collect();
+        if !ordered.is_empty() {
+            return ordered;
+        }
+    }
     let mut slides: Vec<(usize, String)> = (0..z.len())
         .filter_map(|i| {
             let name = z.by_index(i).ok()?.name().to_string();
@@ -331,11 +361,54 @@ fn pptx(path: &Path) -> Result<Pages, String> {
         })
         .collect();
     slides.sort();
+    slides
+}
+
+fn pptx_para_text(p: roxmltree::Node) -> String {
+    named(p, "t").filter_map(|t| t.text()).collect::<String>().trim().to_string()
+}
+
+fn pptx_table(tbl: roxmltree::Node) -> String {
+    let rows: Vec<Vec<String>> = tbl
+        .children()
+        .filter(|r| r.is_element() && r.tag_name().name() == "tr")
+        .map(|r| {
+            r.children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "tc")
+                .map(|c| named(c, "p").map(pptx_para_text).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "))
+                .collect()
+        })
+        .collect();
+    table_md(&rows)
+}
+
+fn pptx(path: &Path) -> Result<Pages, String> {
+    let mut z = archive(path)?;
+    let title = entry(&mut z, "docProps/core.xml").and_then(|c| dc_title(&c));
+    let slides = pptx_slide_order(&mut z);
     let mut pages = Vec::new();
     for (n, name) in slides {
         let Some(xml) = entry(&mut z, &name) else { continue };
         let Ok(doc) = roxmltree::Document::parse(&xml) else { continue };
-        let paras: Vec<String> = named(doc.root(), "p").map(|p| named(p, "t").filter_map(|t| t.text()).collect::<String>().trim().to_string()).filter(|t| !t.is_empty()).collect();
+        let mut paras: Vec<String> = Vec::new();
+        let mut tables: Vec<String> = Vec::new();
+        for node in doc.root().descendants().filter(|d| d.is_element()) {
+            match node.tag_name().name() {
+                "tbl" => {
+                    let md = pptx_table(node);
+                    if !md.is_empty() {
+                        tables.push(md);
+                    }
+                }
+                "p" if !node.ancestors().any(|a| a.is_element() && a.tag_name().name() == "tbl") => {
+                    let t = pptx_para_text(node);
+                    if !t.is_empty() {
+                        paras.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut md = match paras.first() {
             Some(t) => format!("## {n}. {t}"),
             None => format!("## Slide {n}"),
@@ -343,8 +416,26 @@ fn pptx(path: &Path) -> Result<Pages, String> {
         for p in paras.iter().skip(1) {
             md.push_str(&format!("\n- {p}"));
         }
-        for pic in blips(doc.root(), &rels(&mut z, &name)) {
+        for tbl in tables {
+            md.push_str(&format!("\n\n{tbl}"));
+        }
+        let slide_rels = rels(&mut z, &name);
+        for pic in blips(doc.root(), &slide_rels) {
             md.push_str(&format!("\n\n{pic}"));
+        }
+        let notes_target = slide_rels.values().find(|t| t.contains("notesSlides/notesSlide")).cloned();
+        if let Some(notes_path) = notes_target
+            && let Some(notes_xml) = entry(&mut z, &notes_path)
+            && let Ok(ndoc) = roxmltree::Document::parse(&notes_xml)
+        {
+            let notes: Vec<String> = named(ndoc.root(), "p")
+                .filter(|p| !named(*p, "fld").any(|f| attr(f, "type") == Some("slidenum")))
+                .map(pptx_para_text)
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !notes.is_empty() {
+                md.push_str(&format!("\n\n> Notes: {}", notes.join(" ")));
+            }
         }
         pages.push(md);
     }
@@ -364,6 +455,7 @@ fn sheets(path: &Path) -> Result<Pages, String> {
     for name in wb.sheet_names() {
         let Ok(range) = wb.worksheet_range(&name) else { continue };
         let total = range.height();
+        let wide = range.width() > MAX_COLS;
         let rows: Vec<Vec<String>> = range.rows().take(MAX_ROWS).map(|r| r.iter().take(MAX_COLS).map(|c| c.to_string()).collect()).collect();
         let mut md = format!("## {name}\n\n");
         if rows.iter().all(|r| r.iter().all(|c| c.trim().is_empty())) {
@@ -372,6 +464,9 @@ fn sheets(path: &Path) -> Result<Pages, String> {
             md.push_str(&table_md(&rows));
             if total > MAX_ROWS {
                 md.push_str(&format!("\n\n*{} more rows not shown*", total - MAX_ROWS));
+            }
+            if wide {
+                md.push_str(&format!("\n\n*only first {MAX_COLS} columns shown*"));
             }
         }
         pages.push(md);
@@ -452,6 +547,37 @@ mod tests {
         assert_eq!(figs.len(), 1);
         assert_eq!((figs[0].0.as_str(), figs[0].1.w, figs[0].1.h), ("word/media/logo.png", 8, 4));
         assert_eq!(join_in_zip("OEBPS/text", "../images/a.png"), "OEBPS/images/a.png");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn docx_sdt_italic_and_pptx_order_tables_notes_work() {
+        let d = std::env::temp_dir().join(format!("kiln-docfmt-rich-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let w = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:sdt><w:sdtContent><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Summary</w:t></w:r></w:p></w:sdtContent></w:sdt>
+            </w:body></w:document>"#;
+        zip_with(&d.join("sdt.docx"), &[("word/document.xml", w)]);
+        let docx_pages = open(&d.join("sdt.docx")).unwrap();
+        assert_eq!(docx_pages.pages[0], "*Summary*");
+
+        let pres = r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let pres_rels = r#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>"#;
+        let s1 = r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:sld>"#;
+        let s2 = r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>First</a:t></a:r></a:p><a:tbl><a:tr><a:tc><a:p><a:r><a:t>K</a:t></a:r></a:p></a:tc><a:tc><a:p><a:r><a:t>V</a:t></a:r></a:p></a:tc></a:tr><a:tr><a:tc><a:p><a:r><a:t>x</a:t></a:r></a:p></a:tc><a:tc><a:p><a:r><a:t>1</a:t></a:r></a:p></a:tc></a:tr></a:tbl></p:sld>"#;
+        let s2_rels = r#"<Relationships><Relationship Id="rId9" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#;
+        let notes1 = r#"<p:notes xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Mention Q4</a:t></a:r></a:p></p:notes>"#;
+        zip_with(&d.join("rich.pptx"), &[
+            ("ppt/presentation.xml", pres),
+            ("ppt/_rels/presentation.xml.rels", pres_rels),
+            ("ppt/slides/slide1.xml", s1),
+            ("ppt/slides/slide2.xml", s2),
+            ("ppt/slides/_rels/slide2.xml.rels", s2_rels),
+            ("ppt/notesSlides/notesSlide1.xml", notes1),
+        ]);
+        let pptx_pages = open(&d.join("rich.pptx")).unwrap();
+        assert_eq!(pptx_pages.pages[0], "## 1. First\n\n| K | V |\n| --- | --- |\n| x | 1 |\n\n> Notes: Mention Q4");
+        assert_eq!(pptx_pages.pages[1], "## 2. Second");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
