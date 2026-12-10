@@ -5112,7 +5112,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 
     if !sf.raw_mode && sf.csv.is_some() {
-        draw_side_csv(buf, view, sf, &mut app.hits, pal);
+        draw_side_csv(buf, view, sf, &mut app.sel_regions, &mut app.hits, pal);
         return;
     }
 
@@ -5187,7 +5187,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
-fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
+fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, sel_regions: &mut Vec<Rect>, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
     let wrap = sf.csv_wrap;
     let Some(csv) = &mut sf.csv else { return };
     if csv.sheet.rows.is_empty() {
@@ -5196,6 +5196,7 @@ fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, hi
     }
     let bar_h = if view.height >= 6 { 2 } else { 0 };
     let table_r = Rect::new(view.x, view.y, view.width, view.height.saturating_sub(bar_h));
+    sel_regions.push(table_r);
     let total_rows = csv.sheet.rows.len();
     let total_cols = csv.sheet.col_count().max(1);
     csv.sel_row = csv.sel_row.min(total_rows - 1);
@@ -10225,6 +10226,88 @@ index 111..222 100644
         click(&mut app, close_btn);
         assert!(app.side_file.is_none());
         assert!(matches!(app.view, View::Chat));
+    }
+
+    #[tokio::test]
+    async fn side_file_cmd_c_copies_csv_cell_and_drag_selected_text() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("data.csv");
+        std::fs::write(&csv_path, "Name,City\nAlice,\"New York, NY\"\n").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+
+        app.open_file_side(csv_path, None);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("csv load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let cell = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideCsvCell { row: 1, col: 1 }).then_some(*r)).expect("csv cell hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cell.x,
+            row: cell.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: cell.x,
+            row: cell.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
+        assert_eq!(app.flash.as_ref().map(|(s, _)| s.as_str()), Some("copied 12 chars"));
+
+        let txt_path = dir.path().join("note.txt");
+        std::fs::write(&txt_path, "Hello sidebar world\n").unwrap();
+        app.open_file_side(txt_path, None);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("txt load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let area = app.side_file.as_ref().and_then(|sf| sf.area).expect("side area");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 5,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: area.x + 15,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: area.x + 15,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.sel_anchor.is_some() && app.sel_at.is_some());
+        app.flash = None;
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s.starts_with("copied ")), "{:?}", app.flash);
     }
 }
 

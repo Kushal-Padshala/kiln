@@ -10687,7 +10687,21 @@ impl App {
                         if matches!(target, Some(Hit::TodoBox)) {
                             self.todo_box = true;
                         }
-                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_) | Hit::ChatLink { .. } | Hit::ChatFile { .. }));
+                        if matches!(target, Some(Hit::FileSideFocus | Hit::FileSideCsvCell { .. } | Hit::FileSideTextClick { .. })) {
+                            if let Some(sf) = &mut self.side_file {
+                                sf.focus = true;
+                            }
+                        }
+                        let defer_click = matches!(target, Some(
+                            Hit::Code { .. }
+                            | Hit::Fold { .. }
+                            | Hit::DiffSel(_)
+                            | Hit::ChatLink { .. }
+                            | Hit::ChatFile { .. }
+                            | Hit::FileSideFocus
+                            | Hit::FileSideCsvCell { .. }
+                            | Hit::FileSideTextClick { .. }
+                        ));
                         let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
                         if selecting {
                             let pos = ratatui::layout::Position::new(m.column, m.row);
@@ -13644,7 +13658,28 @@ impl App {
         if !(cmd || ctrl_shift) {
             return false;
         }
-        self.copy_selection()
+        if self.copy_selection() {
+            return true;
+        }
+        if matches!(self.view, View::File)
+            && let Some(sf) = &self.side_file
+            && !sf.raw_mode
+            && let Some(csv) = &sf.csv
+        {
+            let text = if let Some(ed) = &csv.editing {
+                ed.text.as_str()
+            } else {
+                csv.sheet.rows.get(csv.sel_row).and_then(|r| r.get(csv.sel_col)).map_or("", String::as_str)
+            };
+            copy_text(text);
+            if text.is_empty() {
+                self.say("copied empty cell");
+            } else {
+                self.say(format!("copied {} chars", text.chars().count()));
+            }
+            return true;
+        }
+        false
     }
 
     fn copy_selection(&mut self) -> bool {
