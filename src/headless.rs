@@ -1146,6 +1146,7 @@ fn build_spec(
         orchestrate,
         python,
         native,
+        research: false,
         discover: false,
     }
 }

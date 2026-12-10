@@ -851,6 +851,701 @@ pub fn prune_worktrees(repo: &Path) -> Result<String, String> {
     Ok("pruned stale worktree metadata".into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Head,
+    Branch,
+    Remote,
+    Tag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphRef {
+    pub kind: RefKind,
+    pub name: String,
+    pub is_head: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphCommit {
+    pub hash: String,
+    pub short: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<GraphRef>,
+    pub author: String,
+    pub email: String,
+    pub time: i64,
+    pub subject: String,
+    pub uncommitted: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphSpan {
+    pub ch: char,
+    pub color: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphRow {
+    pub color: usize,
+    pub node: Vec<GraphSpan>,
+    pub connector: Option<Vec<GraphSpan>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitFile {
+    pub status: char,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub adds: usize,
+    pub dels: usize,
+    pub diff_line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitDetail {
+    pub hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<GraphRef>,
+    pub author: String,
+    pub email: String,
+    pub time: i64,
+    pub subject: String,
+    pub body: String,
+    pub files: Vec<CommitFile>,
+    pub diff: String,
+}
+
+fn collect_refs(dir: &Path) -> Vec<(GraphRef, String)> {
+    let Ok(raw) = run(dir, "git", &["for-each-ref", "--format=%(refname:short)\t%(refname)\t%(symref)\t%(HEAD)"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split('\t');
+        let Some(short) = cols.next() else { continue };
+        let Some(full) = cols.next() else { continue };
+        let sym = cols.next().unwrap_or("");
+        let head = cols.next().unwrap_or("");
+        if !sym.is_empty() {
+            continue;
+        }
+        let is_head = head.trim() == "*";
+        let kind = if is_head {
+            RefKind::Head
+        } else if full.starts_with("refs/heads/") {
+            RefKind::Branch
+        } else if full.starts_with("refs/remotes/") {
+            RefKind::Remote
+        } else if full.starts_with("refs/tags/") {
+            RefKind::Tag
+        } else {
+            continue;
+        };
+        out.push((
+            GraphRef { kind, name: short.to_string(), is_head },
+            full.to_string(),
+        ));
+    }
+    out.sort_by(|a, b| {
+        let rank = |k: RefKind| match k {
+            RefKind::Head => 0u8,
+            RefKind::Branch => 1,
+            RefKind::Remote => 2,
+            RefKind::Tag => 3,
+        };
+        rank(a.0.kind).cmp(&rank(b.0.kind)).then_with(|| a.0.name.cmp(&b.0.name))
+    });
+    out
+}
+
+fn parse_refs(raw: &str, kinds: &std::collections::HashMap<String, RefKind>) -> Vec<GraphRef> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(name) = part.strip_prefix("HEAD -> ") {
+            out.push(GraphRef { kind: RefKind::Head, name: name.trim().to_string(), is_head: true });
+        } else if part == "HEAD" {
+            out.push(GraphRef { kind: RefKind::Head, name: "HEAD".to_string(), is_head: true });
+        } else if let Some(name) = part.strip_prefix("tag: ") {
+            out.push(GraphRef { kind: RefKind::Tag, name: name.trim().to_string(), is_head: false });
+        } else {
+            let kind = kinds.get(part).copied().unwrap_or_else(|| {
+                if part.starts_with("origin/") || part.starts_with("upstream/") {
+                    RefKind::Remote
+                } else {
+                    RefKind::Branch
+                }
+            });
+            out.push(GraphRef { kind, name: part.to_string(), is_head: false });
+        }
+    }
+    out
+}
+
+fn count_uncommitted(dir: &Path) -> usize {
+    let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z"])
+        .current_dir(dir)
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let bytes = &out.stdout;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(end) = bytes[i..].iter().position(|&b| b == 0) else { break };
+        let rec = &bytes[i..i + end];
+        i += end + 1;
+        if rec.len() >= 2 {
+            count += 1;
+            if matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C') {
+                if let Some(next_end) = bytes[i..].iter().position(|&b| b == 0) {
+                    i += next_end + 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+pub fn graph_log(dir: &Path, all_branches: bool, limit: usize) -> Result<(PathBuf, Vec<GraphCommit>), String> {
+    let hidden = std::collections::BTreeSet::new();
+    let (root, commits, _) = graph_log_filtered(dir, all_branches, &hidden, limit)?;
+    Ok((root, commits))
+}
+
+fn ref_kinds(dir: &Path) -> std::collections::HashMap<String, RefKind> {
+    collect_refs(dir).into_iter().map(|(r, _)| (r.name, r.kind)).collect()
+}
+
+pub fn graph_log_filtered(
+    dir: &Path,
+    all_branches: bool,
+    hidden: &std::collections::BTreeSet<String>,
+    limit: usize,
+) -> Result<(PathBuf, Vec<GraphCommit>, Vec<GraphRef>), String> {
+    let root = repo_root(dir)?;
+    let all_refs = collect_refs(&root);
+    let kinds: std::collections::HashMap<String, RefKind> = all_refs.iter().map(|(r, _)| (r.name.clone(), r.kind)).collect();
+    let available_refs: Vec<GraphRef> = all_refs.iter().map(|(r, _)| r.clone()).collect();
+    let uncommitted = count_uncommitted(&root);
+    let head_hash = run(&root, "git", &["rev-parse", "--verify", "-q", "HEAD"]).ok().filter(|s| !s.is_empty());
+    let mut commits = Vec::new();
+    if uncommitted > 0 {
+        commits.push(GraphCommit {
+            hash: String::new(),
+            short: "working".to_string(),
+            parents: head_hash.clone().into_iter().collect(),
+            refs: Vec::new(),
+            author: "Working Tree".to_string(),
+            email: String::new(),
+            time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+            subject: format!("Uncommitted changes ({uncommitted})"),
+            uncommitted,
+        });
+    }
+    let lim = limit.max(1).to_string();
+    let mut included: Vec<String> = Vec::new();
+    if all_branches && !hidden.is_empty() {
+        for (r, full) in &all_refs {
+            if !hidden.contains(&r.name) {
+                included.push(full.clone());
+            }
+        }
+        if head_hash.is_some()
+            && run(&root, "git", &["symbolic-ref", "-q", "HEAD"]).is_err()
+            && !hidden.contains("HEAD")
+        {
+            included.push("HEAD".to_string());
+        }
+        if included.is_empty() {
+            return Ok((root, commits, available_refs));
+        }
+    }
+    let mut args = vec!["log"];
+    if all_branches && hidden.is_empty() {
+        args.push("--all");
+    }
+    args.extend(["--topo-order", "--date-order", "-n", &lim, "--format=%x1e%H%x1f%P%x1f%D%x1f%an%x1f%ae%x1f%at%x1f%s"]);
+    for rev in &included {
+        args.push(rev.as_str());
+    }
+    let raw = match run(&root, "git", &args) {
+        Ok(s) => s,
+        Err(e) if e.contains("does not have any commits yet") || e.contains("your current branch") => String::new(),
+        Err(e) => return Err(e),
+    };
+    for rec in raw.split('\x1e').filter(|s| !s.trim().is_empty()) {
+        let fields: Vec<&str> = rec.trim_matches('\n').split('\x1f').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let hash = fields[0].trim().to_string();
+        let short = hash.chars().take(7).collect();
+        let parents = fields[1].split_whitespace().map(str::to_string).collect();
+        let refs = parse_refs(fields[2], &kinds);
+        let author = fields[3].to_string();
+        let email = fields[4].to_string();
+        let time = fields[5].trim().parse::<i64>().unwrap_or(0);
+        let subject = fields[6].to_string();
+        commits.push(GraphCommit {
+            hash,
+            short,
+            parents,
+            refs,
+            author,
+            email,
+            time,
+            subject,
+            uncommitted: 0,
+        });
+    }
+    Ok((root, commits, available_refs))
+}
+
+pub fn list_remotes_for_branch(dir: &Path, branch: &str) -> (Vec<String>, usize) {
+    let Ok(root) = repo_root(dir) else {
+        return (Vec::new(), 0);
+    };
+    let remotes: Vec<String> = run(&root, "git", &["remote"])
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    if remotes.is_empty() {
+        return (remotes, 0);
+    }
+    let cfg_key = format!("branch.{branch}.remote");
+    let upstream = run(&root, "git", &["config", "--get", &cfg_key]).ok();
+    let idx = upstream
+        .as_deref()
+        .and_then(|u| remotes.iter().position(|r| r == u))
+        .or_else(|| remotes.iter().position(|r| r == "origin"))
+        .unwrap_or(0);
+    (remotes, idx)
+}
+
+pub fn rename_branch(dir: &Path, old: &str, new: &str) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let old = old.trim();
+    let new = new.trim();
+    if old.is_empty() || new.is_empty() {
+        return Err("branch name cannot be empty".into());
+    }
+    if old == new {
+        return Err("branch name unchanged".into());
+    }
+    if old.contains('\0') || new.contains('\0') {
+        return Err("invalid branch name".into());
+    }
+    if run(&root, "git", &["check-ref-format", "--branch", new]).is_err() {
+        return Err(format!("invalid branch name: {new}"));
+    }
+    run(&root, "git", &["branch", "-m", "--", old, new])?;
+    Ok(format!("renamed {old} → {new}"))
+}
+
+pub fn push_branch(dir: &Path, remote: &str, branch: &str, force_with_lease: bool) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    let remote = remote.trim();
+    let branch = branch.trim();
+    if remote.is_empty() || branch.is_empty() || remote.starts_with('-') || branch.contains('\0') || remote.contains('\0') {
+        return Err("invalid remote or branch name".into());
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let mut args = vec!["push", "-u"];
+    if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    args.extend(["--", remote, refspec.as_str()]);
+    run(&root, "git", &args)?;
+    Ok(format!("pushed {branch} → {remote}"))
+}
+
+pub fn default_archive_path(repo: &Path, git_ref: &str, ext: &str) -> PathBuf {
+    let repo_name = repo
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo");
+    let safe_ref: String = git_ref
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | ' ' | '\t' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    let safe_ref = safe_ref.trim_matches('-');
+    let safe_ref = if safe_ref.is_empty() { "archive" } else { safe_ref };
+    let base = repo.parent().unwrap_or(repo);
+    let ext = ext.trim_start_matches('.');
+    let candidate = base.join(format!("{repo_name}-{safe_ref}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..1000 {
+        let numbered = base.join(format!("{repo_name}-{safe_ref}-{n}.{ext}"));
+        if !numbered.exists() {
+            return numbered;
+        }
+    }
+    candidate
+}
+
+pub fn create_archive(dir: &Path, gref: &GraphRef, out_path: &Path) -> Result<String, String> {
+    let root = repo_root(dir)?;
+    if gref.name.is_empty() || gref.name.contains('\0') || gref.name.starts_with('-') {
+        return Err("invalid git ref".into());
+    }
+    let full_ref = match gref.kind {
+        RefKind::Head if gref.name == "HEAD" => "HEAD".to_string(),
+        RefKind::Head | RefKind::Branch => format!("refs/heads/{}", gref.name),
+        RefKind::Remote => format!("refs/remotes/{}", gref.name),
+        RefKind::Tag => format!("refs/tags/{}", gref.name),
+    };
+    let resolved = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        root.join(out_path)
+    };
+    if let Some(parent) = resolved.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create archive folder: {e}"))?;
+    }
+    let name_lower = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let format = if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+        "tar.gz"
+    } else if name_lower.ends_with(".tar") {
+        "tar"
+    } else {
+        "zip"
+    };
+    let repo_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+    let safe_ref: String = gref
+        .name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | ' ') { '-' } else { c })
+        .collect();
+    let prefix = format!("{repo_name}-{}/", safe_ref.trim_matches('-'));
+    let out_str = resolved.to_str().ok_or_else(|| "archive path is not valid utf-8".to_string())?;
+    let format_arg = format!("--format={format}");
+    let prefix_arg = format!("--prefix={prefix}");
+    let output_arg = format!("--output={out_str}");
+    run(&root, "git", &["archive", &format_arg, &prefix_arg, &output_arg, &full_ref])?;
+    Ok(format!("created {}", resolved.display()))
+}
+
+fn pick_branch_slot(active: &[Option<(String, usize)>], col: usize) -> usize {
+    let mut best = (usize::MAX, usize::MAX, 1usize, active.len());
+    for s in 0..=active.len() {
+        if s < active.len() && active[s].is_some() {
+            continue;
+        }
+        let lo = col.min(s) + 1;
+        let hi = col.max(s);
+        let crossings = if lo < hi {
+            active[lo..hi].iter().filter(|x| x.is_some()).count()
+        } else {
+            0
+        };
+        let key = (crossings, col.abs_diff(s), usize::from(s == active.len()), s);
+        if key < best {
+            best = key;
+        }
+    }
+    best.3
+}
+
+pub fn build_graph_rows(commits: &[GraphCommit]) -> Vec<GraphRow> {
+    let mut active: Vec<Option<(String, usize)>> = Vec::new();
+    let mut next_color = 0usize;
+    let alloc = |nc: &mut usize| -> usize {
+        let c = *nc;
+        *nc = nc.wrapping_add(1);
+        c
+    };
+    let mut rows = Vec::with_capacity(commits.len());
+    for c in commits {
+        let key = if c.uncommitted > 0 { "__UNCOMMITTED__" } else { c.hash.as_str() };
+        let matching: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().is_some_and(|(h, _)| h == key).then_some(idx))
+            .collect();
+        let col = if let Some(&first) = matching.first() {
+            first
+        } else {
+            let color = alloc(&mut next_color);
+            let slot = active.iter().position(Option::is_none).unwrap_or_else(|| {
+                active.push(None);
+                active.len() - 1
+            });
+            active[slot] = Some((key.to_string(), color));
+            slot
+        };
+        let color = active[col].as_ref().map_or(0, |x| x.1);
+        let pre: Vec<Option<usize>> = active.iter().map(|s| s.as_ref().map(|x| x.1)).collect();
+        let mut node = Vec::with_capacity(pre.len().saturating_mul(2));
+        let glyph = if c.uncommitted > 0 {
+            '○'
+        } else if c.refs.iter().any(|r| r.is_head) {
+            '◉'
+        } else if c.parents.len() > 1 {
+            '◆'
+        } else {
+            '●'
+        };
+        let max_match = matching.iter().copied().max().unwrap_or(col);
+        let min_match = matching.iter().copied().min().unwrap_or(col);
+        for l in 0..pre.len() {
+            if l == col {
+                node.push(GraphSpan { ch: glyph, color });
+            } else if matching.contains(&l) {
+                node.push(GraphSpan { ch: if l > col { '╯' } else { '╰' }, color });
+            } else if let Some(lc) = pre[l] {
+                let ch = if l > min_match && l < max_match { '┼' } else { '│' };
+                node.push(GraphSpan { ch, color: lc });
+            } else if l > min_match && l < max_match {
+                node.push(GraphSpan { ch: '─', color });
+            } else {
+                node.push(GraphSpan { ch: ' ', color: 0 });
+            }
+            if l + 1 < pre.len() {
+                if l >= min_match && l < max_match {
+                    node.push(GraphSpan { ch: '─', color });
+                } else {
+                    node.push(GraphSpan { ch: ' ', color: 0 });
+                }
+            }
+        }
+        active[col] = None;
+        for &m in &matching {
+            active[m] = None;
+        }
+        let mut edges: Vec<(usize, usize, usize)> = Vec::new();
+        for (pi, p) in c.parents.iter().enumerate() {
+            if let Some(existing) = active.iter().position(|s| s.as_ref().is_some_and(|(h, _)| h == p)) {
+                let ec = active[existing].as_ref().unwrap().1;
+                let edge_color = if pi == 0 || existing < col { color } else { ec };
+                edges.push((col, existing, edge_color));
+            } else if pi == 0 {
+                active[col] = Some((p.clone(), color));
+                edges.push((col, col, color));
+            } else {
+                let mc = alloc(&mut next_color);
+                let slot = pick_branch_slot(&active, col);
+                if slot == active.len() {
+                    active.push(None);
+                }
+                active[slot] = Some((p.clone(), mc));
+                edges.push((col, slot, mc));
+            }
+        }
+        while active.last().is_some_and(Option::is_none) {
+            active.pop();
+        }
+        let has_connector = !edges.is_empty();
+        let connector = if has_connector {
+            let post_len = pre.len().max(active.len());
+            let mut row = Vec::with_capacity(post_len.saturating_mul(2));
+            for l in 0..post_len {
+                let has_up = (l == col) || (pre.get(l).is_some_and(Option::is_some) && !matching.contains(&l));
+                let has_down = active.get(l).is_some_and(Option::is_some);
+                let go_left = edges.iter().any(|&(f, t, _)| (f < l && t >= l) || (t < l && f >= l));
+                let go_right = edges.iter().any(|&(f, t, _)| (f <= l && t > l) || (t <= l && f > l));
+                let lane_color = active
+                    .get(l)
+                    .and_then(|s| s.as_ref().map(|x| x.1))
+                    .or_else(|| pre.get(l).and_then(|s| *s))
+                    .or_else(|| edges.iter().find(|&&(f, t, _)| f.min(t) <= l && f.max(t) >= l).map(|x| x.2))
+                    .unwrap_or(color);
+                let ch = match (has_up, has_down, go_left, go_right) {
+                    (true, true, false, false) => '│',
+                    (false, true, false, true) => '╭',
+                    (false, true, true, false) => '╮',
+                    (true, false, false, true) => '╰',
+                    (true, false, true, false) => '╯',
+                    (true, true, false, true) => '├',
+                    (true, true, true, false) => '┤',
+                    (true, true, true, true) => '┼',
+                    (false, false, true, true) => '─',
+                    (true, false, true, true) => '┴',
+                    (false, true, true, true) => '┬',
+                    _ => ' ',
+                };
+                row.push(GraphSpan { ch, color: lane_color });
+                if l + 1 < post_len {
+                    if let Some(&(_, _, ec)) = edges.iter().find(|&&(f, t, _)| f.min(t) <= l && f.max(t) > l) {
+                        row.push(GraphSpan { ch: '─', color: ec });
+                    } else {
+                        row.push(GraphSpan { ch: ' ', color: 0 });
+                    }
+                }
+            }
+            Some(row)
+        } else {
+            None
+        };
+        rows.push(GraphRow {
+            color,
+            node,
+            connector,
+        });
+    }
+    rows
+}
+
+fn parse_diff_header_paths(rest: &str) -> (Option<String>, String) {
+    if let Some(q) = rest.strip_prefix('"') {
+        let mut esc = false;
+        for (idx, ch) in q.char_indices() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if ch == '\\' {
+                esc = true;
+                continue;
+            }
+            if ch == '"' {
+                let a_tok = &rest[..idx + 2];
+                let after = rest[idx + 2..].trim_start();
+                let old_raw = unquote_git_path(a_tok);
+                let old_path = old_raw.strip_prefix("a/").unwrap_or(&old_raw).to_string();
+                let new_raw = unquote_git_path(after);
+                let new_path = new_raw.strip_prefix("b/").unwrap_or(&new_raw).to_string();
+                return (Some(old_path), new_path);
+            }
+        }
+    }
+    if let Some((left, right)) = rest.rsplit_once(" b/") {
+        let a_raw = unquote_git_path(left);
+        let a_path = a_raw.strip_prefix("a/").unwrap_or(&a_raw).to_string();
+        let b_raw = unquote_git_path(right);
+        return (Some(a_path), b_raw);
+    }
+    let clean = unquote_git_path(rest);
+    (None, clean)
+}
+
+fn parse_commit_files(diff: &str) -> Vec<CommitFile> {
+    let mut files = Vec::new();
+    let mut cur: Option<CommitFile> = None;
+    let mut in_hunk = false;
+    for (idx, line) in diff.lines().enumerate() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(f) = cur.take() {
+                files.push(f);
+            }
+            let (old_p, new_p) = parse_diff_header_paths(rest);
+            let old_path = old_p.filter(|p| p != &new_p);
+            cur = Some(CommitFile {
+                status: 'M',
+                path: new_p,
+                old_path,
+                adds: 0,
+                dels: 0,
+                diff_line: idx,
+            });
+            in_hunk = false;
+            continue;
+        }
+        let Some(f) = cur.as_mut() else { continue };
+        if !in_hunk {
+            if line.starts_with("new file mode ") || line == "--- /dev/null" {
+                f.status = 'A';
+            } else if line.starts_with("deleted file mode ") || line == "+++ /dev/null" {
+                f.status = 'D';
+            } else if let Some(from) = line.strip_prefix("rename from ") {
+                f.status = 'R';
+                f.old_path = Some(unquote_git_path(from.trim()));
+            } else if let Some(to) = line.strip_prefix("rename to ") {
+                f.status = 'R';
+                f.path = unquote_git_path(to.trim());
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            f.adds += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            f.dels += 1;
+        }
+    }
+    if let Some(f) = cur.take() {
+        files.push(f);
+    }
+    files
+}
+
+pub fn commit_detail(dir: &Path, hash: &str) -> Result<CommitDetail, String> {
+    let root = repo_root(dir)?;
+    if hash.is_empty() {
+        let diff = diff_from(&root, None);
+        let files = parse_commit_files(&diff);
+        let n = files.len();
+        return Ok(CommitDetail {
+            hash: String::new(),
+            parents: Vec::new(),
+            refs: Vec::new(),
+            author: "Working Tree".to_string(),
+            email: String::new(),
+            time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
+            subject: format!("Uncommitted changes ({n})"),
+            body: String::new(),
+            files,
+            diff,
+        });
+    }
+    if hash.len() > 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid commit hash".into());
+    }
+    let kinds = ref_kinds(&root);
+    let raw = run(
+        &root,
+        "git",
+        &[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "-M",
+            "-m",
+            "--first-parent",
+            "-p",
+            "--format=%H%x1f%P%x1f%D%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b%x1e",
+            hash,
+            "--",
+        ],
+    )?;
+    let (meta_part, diff_part) = raw.split_once('\x1e').ok_or_else(|| "unexpected git show output".to_string())?;
+    let fields: Vec<&str> = meta_part.split('\x1f').collect();
+    if fields.len() < 8 {
+        return Err("unexpected commit metadata".into());
+    }
+    let diff = format_diff_output(Ok(diff_part.trim_start_matches('\n').to_string()), "");
+    let files = parse_commit_files(&diff);
+    Ok(CommitDetail {
+        hash: fields[0].trim().to_string(),
+        parents: fields[1].split_whitespace().map(str::to_string).collect(),
+        refs: parse_refs(fields[2], &kinds),
+        author: fields[3].to_string(),
+        email: fields[4].to_string(),
+        time: fields[5].trim().parse::<i64>().unwrap_or(0),
+        subject: fields[6].to_string(),
+        body: fields[7].trim().to_string(),
+        files,
+        diff,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1357,5 +2052,216 @@ mod tests {
         assert_eq!(staged_hunks.len(), 1, "{staged_now}");
         unstage_hunk(p, &file_hunk_patch("multi.txt", &staged_hunks[0])).unwrap();
         assert_eq!(run(p, "git", &["diff", "--cached", "--name-only"]).unwrap(), "");
+    }
+
+    #[test]
+    fn graph_log_builds_branch_merge_lanes_uncommitted_node_and_commit_detail() {
+        let dir = init_repo();
+        let p = dir.path();
+        let g = |a: &[&str]| run(p, "git", a).unwrap();
+        g(&["config", "user.email", "dev@kiln.local"]);
+        g(&["config", "user.name", "Kiln Dev"]);
+        std::fs::write(p.join("a.rs"), "fn main() {}\n").unwrap();
+        g(&["add", "a.rs"]);
+        g(&["commit", "-q", "-m", "add main"]);
+
+        g(&["checkout", "-q", "-b", "feat/ui"]);
+        std::fs::write(p.join("b.rs"), "pub fn ui() {}\n").unwrap();
+        g(&["add", "b.rs"]);
+        g(&["commit", "-q", "-m", "add ui\n\ndetailed body"]);
+
+        let head_branch = branch(p).unwrap();
+        g(&["checkout", "-q", "-"]);
+        std::fs::write(p.join("c.rs"), "pub fn core() {}\n").unwrap();
+        g(&["add", "c.rs"]);
+        g(&["commit", "-q", "-m", "add core"]);
+
+        g(&["merge", "-q", "--no-ff", &head_branch, "-m", "merge feat/ui"]);
+        std::fs::write(p.join("dirty.txt"), "wip\n").unwrap();
+
+        let (root, commits) = graph_log(p, true, 50).unwrap();
+        assert_eq!(root, p.canonicalize().unwrap());
+        assert_eq!(commits[0].uncommitted, 1);
+        assert!(commits.iter().any(|c| c.subject == "merge feat/ui" && c.parents.len() == 2));
+        assert!(commits.iter().any(|c| c.refs.iter().any(|r| r.name == "feat/ui" && r.kind == RefKind::Branch)));
+
+        let rows = build_graph_rows(&commits);
+        assert_eq!(rows.len(), commits.len());
+        let merge_idx = commits.iter().position(|c| c.subject == "merge feat/ui").unwrap();
+        assert!(rows[merge_idx].connector.is_some());
+
+        let feat_hash = commits.iter().find(|c| c.subject == "add ui").unwrap().hash.clone();
+        let detail = commit_detail(p, &feat_hash).unwrap();
+        assert_eq!(detail.subject, "add ui");
+        assert_eq!(detail.body, "detailed body");
+        assert_eq!(detail.files.len(), 1);
+        assert_eq!(detail.files[0].status, 'A');
+        assert_eq!(detail.files[0].path, "b.rs");
+        assert_eq!(detail.files[0].adds, 1);
+
+        let wt_detail = commit_detail(p, "").unwrap();
+        assert_eq!(wt_detail.files.len(), 1);
+        assert_eq!(wt_detail.files[0].path, "dirty.txt");
+
+        assert!(commit_detail(p, "--exec=bad").is_err());
+    }
+
+    #[test]
+    fn build_graph_rows_keeps_branch_connector_colors_consistent_and_avoids_crossings() {
+        let mk = |hash: &str, parents: &[&str]| GraphCommit {
+            hash: hash.to_string(),
+            short: hash.to_string(),
+            parents: parents.iter().map(|s| (*s).to_string()).collect(),
+            refs: Vec::new(),
+            author: "Dev".to_string(),
+            email: String::new(),
+            time: 0,
+            subject: hash.to_string(),
+            uncommitted: 0,
+        };
+
+        let commits = vec![
+            mk("m1", &["b1", "f1"]),
+            mk("f1", &["b1"]),
+            mk("b1", &[]),
+        ];
+        let rows = build_graph_rows(&commits);
+        let fork_conn = rows[0].connector.as_deref().unwrap();
+        assert_eq!(fork_conn.iter().map(|s| s.ch).collect::<String>(), "├─╮");
+        assert_eq!(fork_conn[1].color, fork_conn[2].color);
+        assert_ne!(fork_conn[0].color, fork_conn[1].color);
+
+        let join_conn = rows[1].connector.as_deref().unwrap();
+        assert_eq!(join_conn.iter().map(|s| s.ch).collect::<String>(), "├─╯");
+        assert_eq!(join_conn[1].color, join_conn[2].color);
+        assert_ne!(join_conn[0].color, join_conn[1].color);
+
+        let side_merge = vec![
+            mk("m_top", &["t1", "s1"]),
+            mk("s1", &["s0", "t1"]),
+            mk("s0", &["base"]),
+            mk("t1", &["base"]),
+            mk("base", &[]),
+        ];
+        let side_rows = build_graph_rows(&side_merge);
+        let side_conn = side_rows[1].connector.as_deref().unwrap();
+        assert_eq!(side_conn.iter().map(|s| s.ch).collect::<String>(), "├─┤");
+        assert_eq!(side_conn[1].color, side_conn[2].color);
+        assert_ne!(side_conn[0].color, side_conn[1].color);
+
+        let wide_gap = vec![
+            mk("tip0", &["base", "mid"]),
+            mk("tip2", &["c1"]),
+            mk("mid", &["base"]),
+            mk("c1", &["base"]),
+            mk("base", &[]),
+        ];
+        let gap_rows = build_graph_rows(&wide_gap);
+        let c1_conn = gap_rows[3].connector.as_deref().unwrap();
+        assert_eq!(c1_conn.iter().map(|s| s.ch).collect::<String>(), "├───╯");
+        assert_eq!(c1_conn[1].color, c1_conn[4].color);
+        assert_eq!(c1_conn[2].color, c1_conn[4].color);
+        assert_eq!(c1_conn[3].color, c1_conn[4].color);
+        assert_ne!(c1_conn[0].color, c1_conn[2].color);
+
+        let left_to_right_gap = vec![
+            mk("r_0", &["a1", "b1"]),
+            mk("r_1", &["c1"]),
+            mk("b1", &["a1"]),
+            mk("a1", &["a2", "c1"]),
+            mk("a2", &[]),
+            mk("c1", &[]),
+        ];
+        let ltr_rows = build_graph_rows(&left_to_right_gap);
+        let a_conn = ltr_rows[3].connector.as_deref().unwrap();
+        assert_eq!(a_conn.iter().map(|s| s.ch).collect::<String>(), "├───┤");
+        assert_eq!(a_conn[1].color, a_conn[4].color);
+        assert_eq!(a_conn[2].color, a_conn[4].color);
+        assert_eq!(a_conn[3].color, a_conn[4].color);
+        assert_ne!(a_conn[0].color, a_conn[2].color);
+
+        let isolated_tip = vec![
+            mk("r_0", &["base"]),
+            mk("orphan", &[]),
+            mk("base", &[]),
+        ];
+        let iso_rows = build_graph_rows(&isolated_tip);
+        assert_eq!(iso_rows[2].node.len(), 1);
+        assert!(iso_rows[1].connector.is_none());
+        assert!(iso_rows[2].connector.is_none());
+        let linear_conn = iso_rows[0].connector.as_deref().unwrap();
+        assert_eq!(linear_conn.iter().map(|s| s.ch).collect::<String>(), "│");
+        assert_eq!(linear_conn[0].color, iso_rows[0].color);
+
+        let avoid_cross = vec![
+            mk("root_0", &["a1", "b1"]),
+            mk("root_2", &["c1"]),
+            mk("a1", &["b1"]),
+            mk("c1", &["c_p1", "c_p2"]),
+            mk("b1", &[]),
+            mk("c_p1", &[]),
+            mk("c_p2", &[]),
+        ];
+        let cross_rows = build_graph_rows(&avoid_cross);
+        let c_conn = cross_rows[3].connector.as_deref().unwrap();
+        let chars: String = c_conn.iter().map(|s| s.ch).collect();
+        assert!(!chars.contains('┼'), "expected crossing-free slot selection, got {chars:?}");
+    }
+
+    #[test]
+    fn branch_operations_filter_rename_push_and_archive() {
+        let bare = tempfile::tempdir().unwrap();
+        let bare_status = Command::new("git")
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .current_dir(bare.path())
+            .status()
+            .unwrap();
+        assert!(bare_status.success());
+
+        let dir = init_repo();
+        let p = dir.path();
+        let g = |a: &[&str]| run(p, "git", a).unwrap();
+        g(&["config", "user.email", "dev@kiln.local"]);
+        g(&["config", "user.name", "Kiln Dev"]);
+        g(&["remote", "add", "origin", bare.path().to_str().unwrap()]);
+        std::fs::write(p.join("a.rs"), "fn main() {}\n").unwrap();
+        g(&["add", "a.rs"]);
+        g(&["commit", "-q", "-m", "root"]);
+
+        let main_branch = branch(p).unwrap();
+        g(&["checkout", "-q", "-b", "feat/demo"]);
+        std::fs::write(p.join("b.rs"), "pub fn demo() {}\n").unwrap();
+        g(&["add", "b.rs"]);
+        g(&["commit", "-q", "-m", "demo commit"]);
+
+        let mut hidden = std::collections::BTreeSet::new();
+        hidden.insert("feat/demo".to_string());
+        let (_, commits, refs) = graph_log_filtered(p, true, &hidden, 50).unwrap();
+        assert!(refs.iter().any(|r| r.name == "feat/demo"));
+        assert!(refs.iter().any(|r| r.name == main_branch));
+        assert!(!commits.iter().any(|c| c.subject == "demo commit"));
+        assert!(commits.iter().any(|c| c.subject == "root"));
+
+        assert!(rename_branch(p, "feat/demo", "bad branch name").is_err());
+        let renamed = rename_branch(p, "feat/demo", "feat/renamed").unwrap();
+        assert!(renamed.contains("feat/renamed"));
+        assert_eq!(branch(p).as_deref(), Some("feat/renamed"));
+
+        let (remotes, idx) = list_remotes_for_branch(p, "feat/renamed");
+        assert_eq!(remotes, vec!["origin".to_string()]);
+        assert_eq!(idx, 0);
+        let pushed = push_branch(p, "origin", "feat/renamed", false).unwrap();
+        assert!(pushed.contains("feat/renamed"));
+        let remote_heads = run(bare.path(), "git", &["branch", "--list"]).unwrap();
+        assert!(remote_heads.contains("feat/renamed"));
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let zip_path = out_dir.path().join("demo.zip");
+        let gref = GraphRef { kind: RefKind::Head, name: "feat/renamed".to_string(), is_head: true };
+        create_archive(p, &gref, &zip_path).unwrap();
+        assert!(std::fs::metadata(&zip_path).unwrap().len() > 0);
+        let tgz_path = out_dir.path().join("demo.tar.gz");
+        create_archive(p, &gref, &tgz_path).unwrap();
+        assert!(std::fs::metadata(&tgz_path).unwrap().len() > 0);
     }
 }

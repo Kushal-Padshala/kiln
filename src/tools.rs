@@ -1209,6 +1209,12 @@ fn validate_url(raw: &str) -> Result<String, String> {
     parse_url(raw, false).map(|p| p.url)
 }
 
+pub(crate) fn resolve_public_url(raw: &str) -> Result<String, String> {
+    let parsed = parse_url(raw, false)?;
+    resolve_global_ips(&parsed, false)?;
+    Ok(parsed.url)
+}
+
 fn resolve_global_ips(parsed: &ParsedUrl, allow_local: bool) -> Result<Vec<std::net::IpAddr>, String> {
     use std::net::{IpAddr, ToSocketAddrs};
     if let Ok(ip) = parsed.host.parse::<IpAddr>() {
@@ -1333,8 +1339,12 @@ fn curl_get_inner(initial_url: &str, allow_local: bool) -> Result<(Vec<u8>, bool
 
         let mut cmd = Command::new("curl");
         cmd.args([
+            "-q",
             "-sS",
             "-i",
+            "--noproxy",
+            "*",
+            "--globoff",
             "--proto",
             "=http,https",
             "--connect-timeout",
@@ -1412,7 +1422,7 @@ fn curl_get_inner(initial_url: &str, allow_local: bool) -> Result<(Vec<u8>, bool
     Err(format!("too many redirects (max {WEB_MAX_REDIRECTS})"))
 }
 
-fn web_fetch(a: &Value) -> Result<String, String> {
+pub(crate) fn web_fetch(a: &Value) -> Result<String, String> {
     web_fetch_inner(a, false)
 }
 
@@ -1893,7 +1903,7 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<SearchResult> {
     results
 }
 
-fn web_search(a: &Value) -> Result<String, String> {
+pub(crate) fn web_search(a: &Value) -> Result<String, String> {
     let query = a["query"].as_str().unwrap_or("").trim();
     if query.is_empty() {
         return Err("query is required".into());

@@ -146,6 +146,22 @@ pub enum Msg {
     Doc(u64, crate::doc::Load),
     Worktrees(Result<Vec<crate::git::Worktree>, String>),
     WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
+    GitGraph {
+        repo: std::path::PathBuf,
+        all_branches: bool,
+        hidden: std::collections::BTreeSet<String>,
+        res: Result<(Vec<crate::git::GraphCommit>, Vec<crate::git::GraphRow>, Vec<crate::git::GraphRef>), String>,
+    },
+    GitGraphDetail {
+        repo: std::path::PathBuf,
+        hash: String,
+        res: Result<crate::git::CommitDetail, String>,
+    },
+    GitBranchDone {
+        repo: std::path::PathBuf,
+        renamed: Option<(String, String)>,
+        res: Result<String, String>,
+    },
     GitDone(ThreadId, Result<String, String>),
     /// A goal's check command finished: passed, last lines of output.
     Check(ThreadId, u64, bool, String),
@@ -165,5 +181,5 @@ pub enum Msg {
     UpdateAvailable(crate::update::ReleaseInfo),
     /// In-app upgrade progress stage update.
     UpdateStage(crate::update::Stage),
-    Weather(Result<crate::weather::LiveWeather, String>),
+    Weather { query: Option<String>, result: Result<crate::weather::LiveWeather, String> },
 }

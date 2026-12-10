@@ -65,7 +65,10 @@ impl LiveWeather {
 
         let wind_rad = self.wind_deg.to_radians();
         let wind_vx = -wind_rad.sin() * (self.wind_kmh / 35.0).clamp(0.0, 1.8);
-        let rain_intensity = rain_intensity(self.weather_code, self.rain_mm.max(self.precip_mm));
+        // Total precipitation also includes snow; do not turn it into rain
+        // when the provider reports a specific precipitation type.
+        let rain_mm = if self.snow_cm > 0.0 || self.rain_mm > 0.0 { self.rain_mm } else { self.precip_mm };
+        let rain_intensity = rain_intensity(self.weather_code, rain_mm);
         let snow_intensity = snow_intensity(self.weather_code, self.snow_cm, self.precip_mm);
         let fog = fog_amount(self.weather_code, self.visibility_m);
         let storm = matches!(self.weather_code, 95 | 96 | 99);
@@ -166,11 +169,11 @@ pub fn wmo_label(code: u16) -> &'static str {
 }
 
 fn parse_clock_secs(iso: &str) -> Option<i64> {
-    let time = iso.split('T').nth(1)?;
-    let mut parts = time.split(':');
-    let h: i64 = parts.next()?.parse().ok()?;
-    let m: i64 = parts.next()?.get(..2).unwrap_or(parts.next().unwrap_or("0")).parse().ok()?;
-    Some(h * 3600 + m * 60)
+    let (_, time) = iso.split_once('T')?;
+    let (h, m) = time.split_once(':')?;
+    let h: i64 = h.parse().ok()?;
+    let m: i64 = m.get(..2)?.parse().ok()?;
+    ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 3600 + m * 60)
 }
 
 #[derive(Deserialize)]
@@ -187,6 +190,30 @@ struct GeocodeHit {
     country: String,
     latitude: f64,
     longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct IpWhoResp {
+    #[serde(default)]
+    success: bool,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    #[serde(default)]
+    city: String,
+    #[serde(default)]
+    region: String,
+}
+
+#[derive(Deserialize)]
+struct IpApiResp {
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    #[serde(default)]
+    city: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    country_name: String,
 }
 
 #[derive(Deserialize)]
@@ -221,30 +248,28 @@ struct CurrentWeather {
     wind_speed_10m: f32,
     #[serde(default)]
     wind_direction_10m: f32,
-    #[serde(default = "default_vis")]
-    visibility: f32,
+    visibility: Option<f32>,
 }
 
 fn default_day() -> u8 {
     1
 }
 
-fn default_vis() -> f32 {
-    24_000.0
-}
-
 #[derive(Deserialize)]
 struct DailySun {
     #[serde(default)]
-    sunrise: Vec<String>,
+    sunrise: Vec<Option<String>>,
     #[serde(default)]
-    sunset: Vec<String>,
+    sunset: Vec<Option<String>>,
 }
 
 pub fn parse_forecast(json: &str, lat: f64, lon: f64, city: &str, region: &str, fetched_at: u64) -> Result<LiveWeather, String> {
     let resp: ForecastResp = serde_json::from_str(json).map_err(|e| format!("weather parse failed: {e}"))?;
-    let sunrise_secs = resp.daily.as_ref().and_then(|d| d.sunrise.first()).and_then(|s| parse_clock_secs(s)).unwrap_or(6 * 3600 + 30 * 60);
-    let sunset_secs = resp.daily.as_ref().and_then(|d| d.sunset.first()).and_then(|s| parse_clock_secs(s)).unwrap_or(18 * 3600 + 30 * 60);
+    let (sunrise_secs, sunset_secs) = resp.daily.and_then(|d| {
+        let rise = parse_clock_secs(d.sunrise.first()?.as_deref()?)?;
+        let set = parse_clock_secs(d.sunset.first()?.as_deref()?)?;
+        Some((rise, set))
+    }).unwrap_or_default();
     let c = resp.current;
     Ok(LiveWeather {
         city: city.to_string(),
@@ -261,7 +286,7 @@ pub fn parse_forecast(json: &str, lat: f64, lon: f64, city: &str, region: &str, 
         snow_cm: c.snowfall.max(0.0),
         wind_kmh: c.wind_speed_10m.max(0.0),
         wind_deg: c.wind_direction_10m.rem_euclid(360.0),
-        visibility_m: c.visibility.max(0.0),
+        visibility_m: c.visibility.unwrap_or(24_000.0).max(0.0),
         is_day: c.is_day != 0,
         utc_offset_secs: resp.utc_offset_seconds,
         sunrise_secs,
@@ -305,9 +330,27 @@ async fn curl_text(url: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("invalid utf-8: {e}"))
 }
 
+async fn auto_locate() -> Result<(f64, f64, String, String), String> {
+    if let Ok(raw) = curl_text("https://ipwho.is/").await
+        && let Ok(resp) = serde_json::from_str::<IpWhoResp>(&raw)
+        && resp.success
+        && let (Some(lat), Some(lon)) = (resp.latitude, resp.longitude)
+    {
+        return Ok((lat, lon, resp.city, resp.region));
+    }
+    if let Ok(raw) = curl_text("https://ipapi.co/json/").await
+        && let Ok(resp) = serde_json::from_str::<IpApiResp>(&raw)
+        && let (Some(lat), Some(lon)) = (resp.latitude, resp.longitude)
+    {
+        let region = if resp.region.is_empty() { resp.country_name } else { resp.region };
+        return Ok((lat, lon, resp.city, region));
+    }
+    Err("could not detect location; try /scene weather <city>".into())
+}
+
 async fn locate(query: Option<&str>) -> Result<(f64, f64, String, String), String> {
     let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("name a place: /scene weather <city>".into());
+        return auto_locate().await;
     };
     if let Some((lat, lon)) = parse_coords(q) {
         return Ok((lat, lon, format!("{lat:.2}, {lon:.2}"), String::new()));
@@ -321,10 +364,10 @@ async fn locate(query: Option<&str>) -> Result<(f64, f64, String, String), Strin
     Ok((hit.latitude, hit.longitude, hit.name, region))
 }
 
-pub async fn fetch(query: Option<String>, cached_loc: Option<(f64, f64, String, String)>) -> Result<LiveWeather, String> {
-    let (lat, lon, city, region) = match (query.as_deref(), cached_loc) {
-        (None, Some(loc)) => loc,
-        _ => locate(query.as_deref()).await?,
+pub async fn fetch(query: Option<&str>, cached_loc: Option<(f64, f64, String, String)>) -> Result<LiveWeather, String> {
+    let (lat, lon, city, region) = match cached_loc {
+        Some(loc) => loc,
+        None => locate(query).await?,
     };
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,is_day,precipitation,rain,showers,snowfall,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,visibility&daily=sunrise,sunset&timezone=auto&forecast_days=1"
@@ -386,6 +429,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_sunrise_and_sunset_use_provider_daylight() {
+        for is_day in [0, 1] {
+            let json = format!(r#"{{
+                "current": {{ "temperature_2m": -4, "is_day": {is_day}, "visibility": null }},
+                "daily": {{ "sunrise": [null], "sunset": [null] }}
+            }}"#);
+            let w = parse_forecast(&json, 78.2, 15.6, "Longyearbyen", "", 0).unwrap();
+            assert_eq!(w.to_scene_weather(0).day_frac > 0.0, is_day == 1);
+            assert_eq!(w.to_scene_weather(12 * 3600).day_frac > 0.0, is_day == 1);
+        }
+    }
+
+    #[test]
     fn maps_rain_snow_fog_and_storm_intensities() {
         let json = r#"{
             "utc_offset_seconds": 0,
@@ -411,5 +467,14 @@ mod tests {
         assert!(sw.fog > 0.6);
         assert!(sw.wind_vx < -0.4);
         assert!(!sw.storm);
+
+        let mut w = w;
+        w.weather_code = 95;
+        w.snow_cm = 0.0;
+        w.rain_mm = 2.4;
+        let storm = w.to_scene_weather(0);
+        assert!(storm.storm);
+        assert!(storm.rain_intensity > 0.8);
+        assert_eq!(storm.snow_intensity, 0.0);
     }
 }

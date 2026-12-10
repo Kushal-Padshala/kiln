@@ -26,11 +26,13 @@ pub const GLIDE_S: f32 = 0.62;
 pub const REKINDLE_S: f32 = 1.9;
 /// Seconds of a landscape toggle or switch crossfade.
 pub const SCENE_FADE_S: f32 = 0.45;
+const WEATHER_REFRESH: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
 struct SceneFade {
     at: Instant,
     from_scenery: bool,
+    from_pin: Option<u8>,
     from_look: crate::scene::Look,
 }
 
@@ -44,7 +46,6 @@ pub enum Hit {
     FileClosePreview,
     FilePdfPage(isize),
     FilePdfInstall,
-    OpenChanges,
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -67,14 +68,34 @@ pub enum Hit {
     RoomAct(usize),
     /// Toggle the rooms sidebar.
     Sidebar,
+    RunSheet,
     /// The side panel's + (its Open list) and × (close it).
     DockNew,
     DockClose,
     /// One of the open tabs in the side panel, by index into `dock_tabs`.
     DockTab(usize),
+    WorkspaceTab(WorkspaceTab),
+    GraphSelect(usize),
+    GraphRef(crate::git::GraphRef),
+    GraphToggleDetail,
+    GraphToggleBranches,
+    GraphBranchesMenu,
+    GraphBranchFilterAll,
+    GraphBranchFilterCurrent,
+    GraphBranchFilterToggle(String),
+    GraphBranchAct(usize),
+    GraphBranchModalOpt(usize),
+    GraphBranchModalConfirm,
+    GraphBranchModalCancel,
+    GraphBranchModalCard,
+    GraphRefresh,
+    GraphSearch,
+    GraphFile(usize),
+    GraphJumpHash(String),
+    GraphCopyHash,
     /// Fold or unfold a tool run or a thought in a room.
     Fold { room: usize, block: usize },
-    ResizePane { x: u16, width: u16, compact: bool },
+    ResizePane { x: u16, width: u16 },
     Compare,
     CancelCompare,
     /// Act as if this key was pressed.
@@ -85,6 +106,7 @@ pub enum Hit {
     Run(String),
     /// Focus this room.
     Focus(usize),
+    ChatFocus(usize),
     /// Copy the `nth` code block of block `block` in room `room`.
     /// A code line in a reply: its index among the rendered lines, at this width.
     Code { room: usize, block: usize, line: usize, width: u16 },
@@ -130,6 +152,8 @@ pub enum Hit {
     Range(usize),
     /// Remove the composer's nth attachment.
     Unattach(usize),
+    PreviewImage(String),
+    CloseImagePopup,
     /// Take room's last queued message back into the composer.
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
@@ -198,6 +222,8 @@ pub struct ThreadMeta {
     pub python: bool,
     /// Use the CLI's own built-in tools and prompt instead of kiln's (kiln is the harness by default).
     pub native: bool,
+    /// A public-web-only research room. The provider never gets normal kiln tools.
+    pub research: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
     /// A standing job: the room wakes on a schedule and brings cards.
@@ -325,6 +351,8 @@ pub struct Thread {
     sent_at: Option<Instant>,
     first_at: Option<Instant>,
     out_bytes: usize,
+    turn_tokens: u64,
+    turn_from: usize,
     /// Target scroll (lines up from the bottom) and the eased position drawn.
     pub scroll: usize,
     pub shown: f32,
@@ -454,6 +482,8 @@ impl Thread {
             sent_at: None,
             first_at: None,
             out_bytes: 0,
+            turn_tokens: 0,
+            turn_from: 0,
             scroll: 0,
             shown: 0.0,
             jump_block: None,
@@ -735,7 +765,7 @@ pub enum View {
         tid: ThreadId,
         text: String,
         scroll: usize,
-        cache: Option<(u16, Vec<Line<'static>>)>,
+        cache: Option<(u16, Vec<(usize, Line<'static>)>)>,
         mode: DiffMode,
         sel: usize,
         preview: bool,
@@ -760,6 +790,105 @@ pub enum View {
         busy: bool,
         error: Option<String>,
     },
+    GitGraph(Box<GitGraphState>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphFocus {
+    Commits,
+    Files,
+    Diff,
+}
+
+pub struct GitGraphState {
+    pub repo: Option<PathBuf>,
+    pub all_branches: bool,
+    pub hidden_branches: std::collections::BTreeSet<String>,
+    pub available_refs: Vec<crate::git::GraphRef>,
+    pub commits: Vec<crate::git::GraphCommit>,
+    pub rows: Vec<crate::git::GraphRow>,
+    pub sel: usize,
+    pub list_scroll: usize,
+    pub query: String,
+    pub searching: bool,
+    pub detail_open: bool,
+    pub detail: Option<crate::git::CommitDetail>,
+    pub detail_loading: Option<String>,
+    pub file_sel: usize,
+    pub file_scroll: usize,
+    pub diff_scroll: usize,
+    pub diff_cache: Option<(u16, String, usize, Vec<Line<'static>>)>,
+    pub focus: GraphFocus,
+    pub graph_area: Option<Rect>,
+    pub files_area: Option<Rect>,
+    pub diff_area: Option<Rect>,
+    pub snap_sel: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl GitGraphState {
+    pub fn new(repo: Option<PathBuf>) -> Self {
+        let has_repo = repo.is_some();
+        Self {
+            repo,
+            all_branches: true,
+            hidden_branches: std::collections::BTreeSet::new(),
+            available_refs: Vec::new(),
+            commits: Vec::new(),
+            rows: Vec::new(),
+            sel: 0,
+            list_scroll: 0,
+            query: String::new(),
+            searching: false,
+            detail_open: true,
+            detail: None,
+            detail_loading: None,
+            file_sel: 0,
+            file_scroll: 0,
+            diff_scroll: 0,
+            diff_cache: None,
+            focus: GraphFocus::Commits,
+            graph_area: None,
+            files_area: None,
+            diff_area: None,
+            snap_sel: true,
+            busy: has_repo,
+            error: (!has_repo).then(|| "Not in a git repository".to_string()),
+        }
+    }
+
+    pub fn filtered_commits(&self) -> Vec<usize> {
+        let q = self.query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.commits.len()).collect();
+        }
+        self.commits
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.subject.to_ascii_lowercase().contains(&q)
+                    || c.author.to_ascii_lowercase().contains(&q)
+                    || c.email.to_ascii_lowercase().contains(&q)
+                    || c.short.to_ascii_lowercase().contains(&q)
+                    || c.hash.to_ascii_lowercase().contains(&q)
+                    || c.refs.iter().any(|r| r.name.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Chat,
+    GitGraph,
+    Changes,
+    Files,
+}
+
+impl WorkspaceTab {
+    pub const ALL: [Self; 4] = [Self::Chat, Self::GitGraph, Self::Changes, Self::Files];
 }
 
 /// One tab in the right-hand pane. Several can stay open; the live one is what's on screen.
@@ -768,8 +897,6 @@ pub enum DockTab {
     Lane(ThreadId),
     Todo,
     Docs,
-    Files,
-    Diff,
     Usage,
     Worktrees,
 }
@@ -795,10 +922,84 @@ pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Delete", 'd', "delete"),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchAction {
+    Rename,
+    Push,
+    Archive,
+    ToggleFilter,
+    CopyName,
+}
+
+#[derive(Clone, Debug)]
+pub enum BranchMenuMode {
+    Menu,
+    Rename {
+        input: String,
+        cursor: usize,
+    },
+    Push {
+        remotes: Vec<String>,
+        remote_idx: usize,
+        force: bool,
+        sel: usize,
+    },
+    Archive {
+        input: String,
+        cursor: usize,
+        format_idx: usize,
+        sel: usize,
+    },
+}
+
+pub struct BranchMenu {
+    pub repo: PathBuf,
+    pub target: crate::git::GraphRef,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+    pub mode: BranchMenuMode,
+}
+
+pub struct ImagePopup {
+    pub name: String,
+    pub area: Option<Rect>,
+    pub res: Result<crate::explorer::Picture, String>,
+}
+
+pub struct BranchesDropdown {
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+    pub scroll: usize,
+    pub snap: bool,
+    pub area: Option<Rect>,
+}
+
+pub fn branch_menu_actions(target: &crate::git::GraphRef) -> &'static [BranchAction] {
+    use crate::git::RefKind;
+    match target.kind {
+        RefKind::Head if target.name == "HEAD" => &[BranchAction::Archive, BranchAction::CopyName],
+        RefKind::Head | RefKind::Branch => &[
+            BranchAction::Rename,
+            BranchAction::Push,
+            BranchAction::Archive,
+            BranchAction::ToggleFilter,
+            BranchAction::CopyName,
+        ],
+        RefKind::Remote | RefKind::Tag => &[
+            BranchAction::Archive,
+            BranchAction::ToggleFilter,
+            BranchAction::CopyName,
+        ],
+    }
+}
+
 /// Every item the side panel's Open list offers: icon, label, key, what it opens.
-pub const DOCK_ITEMS: [(&str, &str, char); 10] = [
+pub const DOCK_ITEMS: [(&str, &str, char); 11] = [
     ("▤", "Files", 'f'),
     ("Δ", "Changes", 'c'),
+    ("⎇", "Git Graph", 'g'),
     ("◇", "Side chat", 's'),
     ("⑂", "Fork chat", 'k'),
     ("▤", "Another room", 'r'),
@@ -889,6 +1090,11 @@ struct SearchCache {
     db_queries: usize,
 }
 
+pub enum LoginRequest {
+    Provider(String),
+    AgyAccount,
+}
+
 pub struct App {
     pub comparisons: HashMap<ThreadId, Comparison>,
     comparison_serial: u64,
@@ -940,8 +1146,12 @@ pub struct App {
     pub rekindle_at: Option<Instant>,
     /// The rooms sidebar, hidden with ⌘B / ctrl-b.
     pub side_hidden: bool,
+    pub sheet_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
+    pub branch_menu: Option<BranchMenu>,
+    pub branches_dropdown: Option<BranchesDropdown>,
+    pub image_popup: Option<ImagePopup>,
     /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
     pub dock_keys: bool,
     pub dock_sel: usize,
@@ -989,6 +1199,10 @@ pub struct App {
     pub quit: bool,
     quit_armed: Option<Instant>,
     pub view: View,
+    /// One parked Changes view per room.
+    parked_diff: Vec<View>,
+    /// One parked Git Graph per repository.
+    parked_graph: Vec<Box<GitGraphState>>,
     pub deferred: bool,
     pub flash: Option<(String, Instant)>,
     /// Todos and reminders for every project (small; reloaded after agents touch them).
@@ -1026,7 +1240,7 @@ pub struct App {
     pub connection_cursor: usize,
     pub connection_action: usize,
     pub auth: HashMap<String, crate::connect::Status>,
-    pub login_request: Option<String>,
+    pub login_request: Option<LoginRequest>,
     pending_connection: Option<String>,
     auth_serial: u64,
     pub welcome_at: Instant,
@@ -1064,7 +1278,6 @@ pub struct App {
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
     pub scene_pin: Option<u8>,
-    pub weather_sync: bool,
     pub weather: Option<crate::weather::LiveWeather>,
     pub weather_loc: Option<String>,
     weather_at: Option<Instant>,
@@ -1076,8 +1289,7 @@ pub struct App {
     /// A video playing over the room. Esc stops it.
     pub video: Option<crate::video::Play>,
     pub split_percent: u16,
-    pub workspace_list_width: Option<u16>,
-    resizing: Option<(u16, u16, bool)>,
+    resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
     drag: Option<(usize, u16, u16, usize)>,
     /// A document picked up from the Docs list (dropped on the composer, it attaches).
@@ -1181,6 +1393,8 @@ impl App {
             quit: false,
             quit_armed: None,
             view: View::Chat,
+            parked_diff: Vec::new(),
+            parked_graph: Vec::new(),
             deferred: false,
             flash: folders.as_ref().err().map(|e| (format!("couldn't load folders: {e}"), Instant::now())),
             next_id,
@@ -1211,10 +1425,6 @@ impl App {
             pointer: None,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
-            weather_sync: std::env::var("KILN_WEATHER_LOC").ok().is_some_and(|s| !s.trim().is_empty())
-                && std::env::var("KILN_SCENE").map_or(true, |v| {
-                    v != "off" && v != "0" && v != "mix" && v != "auto" && crate::scene::by_name(&v).is_none()
-                }),
             weather: None,
             weather_loc: std::env::var("KILN_WEATHER_LOC").ok().filter(|s| !s.trim().is_empty()),
             weather_at: None,
@@ -1224,7 +1434,7 @@ impl App {
             look_at: Instant::now(),
             scene_fade: None,
             video: None,
-            split_percent: 50, workspace_list_width: None, resizing: None,
+            split_percent: 50, resizing: None,
             drag: None,
             doc_drag: None,
             doc_bar: None,
@@ -1251,7 +1461,11 @@ impl App {
             entrance_at: None,
             rekindle_at: None,
             side_hidden: false,
+            sheet_hidden: true,
             room_menu: None,
+            branch_menu: None,
+            branches_dropdown: None,
+            image_popup: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -1357,7 +1571,7 @@ impl App {
                 if !crate::provider::which("gh") {
                     return Err("GitHub connects through the GitHub CLI, which isn't installed: brew install gh".into());
                 }
-                self.login_request = Some("github".into());
+                self.login_request = Some(LoginRequest::Provider("github".into()));
                 Ok("GitHub sign-in opened in the terminal; the person finishes it in their browser".into())
             }
             "linear" | "slack" => {
@@ -1406,9 +1620,45 @@ impl App {
         self.auth.get(name).cloned().unwrap_or(crate::connect::Status::Checking)
     }
 
-    /// Resolve the binary and args for a `login_request`, honoring custom agent binaries in `agents.json`.
+    /// Resolve the binary and args for a provider login, honoring custom agent binaries in `agents.json`.
     pub fn login_cmd(&self, name: &str) -> Option<(String, &'static [&'static str])> {
         resolve_login_cmd(&self.agents, name)
+    }
+
+    fn agy_account_busy(&self) -> bool {
+        self.threads.iter().any(|t| {
+            t.meta.kind == Kind::Agy
+                && (t.busy || t.starting || !t.approvals.is_empty() || !t.queue.is_empty() || !t.procs.is_empty())
+        })
+    }
+
+    fn account_cmd(&mut self, args: &[&str]) {
+        match args {
+            [] | ["agy"] => {
+                if !provider::which("agy") {
+                    return self.say("Antigravity CLI (agy) is not on PATH");
+                }
+                if self.agy_account_busy() {
+                    return self.say("Finish or stop running Antigravity work before switching accounts");
+                }
+                self.login_request = Some(LoginRequest::AgyAccount);
+            }
+            ["agy", "reload"] => self.reload_agy_account(),
+            _ => self.say("use /account agy to switch accounts, or /account agy reload after signing in elsewhere"),
+        }
+    }
+
+    pub fn reload_agy_account(&mut self) {
+        if self.agy_account_busy() {
+            return self.say("Antigravity is still working · run /account agy reload once it is idle");
+        }
+        for t in &mut self.threads {
+            if t.meta.kind == Kind::Agy && t.tx.take().is_some() {
+                t.generation += 1; // Ignore events from the process using the old login.
+                t.asleep = t.resumable;
+            }
+        }
+        self.say("Antigravity connection reloaded · send your next message in the same room");
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1438,21 +1688,17 @@ impl App {
         let dt = now.duration_since(self.look_at).as_secs_f32().min(0.25);
         self.look_at = now;
         let working = self.threads.iter().any(|t| t.busy);
-        let live_scene = self.scenery && self.motion_ok && (self.welcome || working || self.last_input.elapsed() < Duration::from_secs(45));
-        let weather_active = self.weather_sync && self.scene_pin.is_none();
-        let wind_step = if weather_active {
-            self.weather.as_ref().map_or(1.0, |w| {
-                let sw = w.to_scene_weather(unix_now());
-                let dir = if sw.wind_vx < -0.05 { -1.0 } else { 1.0 };
+        let live_scene = self.scenery && self.motion_ok && (working || self.last_input.elapsed() < Duration::from_secs(45));
+        self.look.weather = self.weather.as_ref()
+            .filter(|_| self.weather_sync())
+            .map(|w| w.to_scene_weather(unix_now()));
+        if live_scene {
+            let wind_step = self.look.weather.map_or(1.0, |w| {
+                let dir = if w.wind_vx < -0.05 { -1.0 } else { 1.0 };
                 dir * (0.4 + w.wind_kmh / 18.0).clamp(0.35, 2.6)
-            })
-        } else {
-            1.0
-        };
-        if working {
-            self.look.drift += dt * wind_step;
-        } else if live_scene {
-            self.look.drift += dt * 0.35 * wind_step;
+            });
+            self.look.drift += dt * wind_step * if working { 1.0 } else { 0.35 };
+            self.look.twinkle += dt;
         }
         let target = if self.focused().is_some_and(|t| t.busy) { 1.0 } else { 0.0 };
         // Warmth eases in on the frames that are drawn anyway.
@@ -1460,78 +1706,79 @@ impl App {
         if !working && (self.look.warm - target).abs() < 0.02 {
             self.look.warm = target;
         }
-        self.look.pan = self.focused().map_or(0.0, |t| t.shown);
-        // Every room gets its own landscape, picked from its id; the welcome
-        // screen previews the one the next room will get.
-        let id = if self.welcome || self.threads.is_empty() {
-            self.next_id
-        } else {
-            self.threads.get(self.root_of(self.focus)).map_or(self.next_id, |t| t.meta.id)
-        };
-        self.look.twinkle = if self.welcome || live_scene { self.kiln_clock() } else { 0.0 };
-        let (v, seed) = crate::scene::for_room(id);
-        self.look.variant = self.scene_pin.unwrap_or(v);
-        self.look.seed = seed;
-        self.look.weather = if weather_active {
-            self.weather.as_ref().map(|w| w.to_scene_weather(unix_now()))
-        } else {
-            None
-        };
-        if !cfg!(test)
-            && self.scenery
-            && self.weather_sync
-            && self.scene_pin.is_none()
-            && !self.weather_in_flight
-            && self.weather_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
-        {
-            self.refresh_weather(false);
-        }
+        self.look = self.look_for(self.look, self.scene_pin, (!self.welcome).then_some(self.focus));
         if self.scene_fade.is_some_and(|f| f.at.elapsed().as_secs_f32() >= SCENE_FADE_S) {
             self.scene_fade = None;
         }
     }
 
-    /// Active landscape look and reveal strength (0..1), including any live toggle/switch fade.
-    pub fn scene_paint(&self) -> Option<(crate::scene::Look, f32)> {
+    fn look_for(&self, mut look: crate::scene::Look, pin: Option<u8>, room: Option<usize>) -> crate::scene::Look {
+        let thread = room.and_then(|i| self.threads.get(i));
+        // The welcome previews the landscape that the next room will get.
+        let (variant, seed) = crate::scene::for_room(thread.map_or(self.next_id, |t| t.meta.id));
+        look.variant = pin.unwrap_or(variant);
+        look.seed = seed;
+        look.pan = thread.map_or(0.0, |t| t.shown);
+        look
+    }
+
+    /// This pane's landscape and reveal strength (0..1), including any toggle/switch fade.
+    pub fn scene_paint(&self, room: Option<usize>) -> Option<(crate::scene::Look, f32)> {
+        let look = self.look_for(self.look, self.scene_pin, room);
         if let Some(f) = self.scene_fade {
             let p = (f.at.elapsed().as_secs_f32() / SCENE_FADE_S).clamp(0.0, 1.0);
             if p < 1.0 {
+                let from = self.look_for(f.from_look, f.from_pin, room);
                 return match (f.from_scenery, self.scenery) {
-                    (false, true) => Some((self.look, crate::pix::ease(p))),
-                    (true, false) => Some((f.from_look, 1.0 - crate::pix::ease(p))),
+                    (false, true) => Some((look, crate::pix::ease(p))),
+                    (true, false) => Some((from, 1.0 - crate::pix::ease(p))),
                     (true, true) => {
                         if p < 0.5 {
-                            Some((f.from_look, 1.0 - crate::pix::ease(p * 2.0)))
+                            Some((from, 1.0 - crate::pix::ease(p * 2.0)))
                         } else {
-                            Some((self.look, crate::pix::ease((p - 0.5) * 2.0)))
+                            Some((look, crate::pix::ease((p - 0.5) * 2.0)))
                         }
                     }
                     (false, false) => None,
                 };
             }
         }
-        self.scenery.then_some((self.look, 1.0))
+        self.scenery.then_some((look, 1.0))
     }
 
     fn set_scene(&mut self, scenery: bool, pin: Option<u8>) {
         self.tick_look();
-        let (prev_scenery, prev_look) = (self.scenery, self.look);
+        let (prev_scenery, prev_pin, prev_look) = (self.scenery, self.scene_pin, self.look);
         self.scenery = scenery;
         self.scene_pin = pin;
         self.tick_look();
         if self.motion_ok
             && (prev_scenery != self.scenery
+                || prev_pin != self.scene_pin
                 || prev_look.variant != self.look.variant
                 || prev_look.seed != self.look.seed
                 || prev_look.weather != self.look.weather)
         {
-            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_look: prev_look });
+            self.scene_fade = Some(SceneFade { at: Instant::now(), from_scenery: prev_scenery, from_pin: prev_pin, from_look: prev_look });
         }
     }
 
+    fn weather_sync(&self) -> bool {
+        self.scene_pin.is_none_or(crate::scene::is_landscape)
+    }
+
+    pub fn weather_refresh_in(&self) -> Option<Duration> {
+        (self.scenery && self.weather_sync() && !self.weather_in_flight).then(|| {
+            self.weather_at.map_or(Duration::ZERO, |t| WEATHER_REFRESH.saturating_sub(t.elapsed()))
+        })
+    }
+
     pub fn refresh_weather(&mut self, announce: bool) {
+        if cfg!(test) || !self.scenery || !self.weather_sync() {
+            return;
+        }
         self.weather_announce |= announce;
-        if cfg!(test) || !self.scenery || !self.weather_sync || self.weather_in_flight {
+        if self.weather_in_flight {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -1541,10 +1788,10 @@ impl App {
         self.weather_at = Some(Instant::now());
         let out = self.out.clone();
         let query = self.weather_loc.clone();
-        let cached = self.weather.as_ref().filter(|_| query.is_none()).map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
+        let cached = self.weather.as_ref().map(|w| (w.lat, w.lon, w.city.clone(), w.region.clone()));
         handle.spawn(async move {
-            let res = crate::weather::fetch(query, cached).await;
-            let _ = out.send(Msg::Weather(res));
+            let result = crate::weather::fetch(query.as_deref(), cached).await;
+            let _ = out.send(Msg::Weather { query, result });
         });
     }
 
@@ -1824,6 +2071,7 @@ impl App {
     fn compare_with_args(&mut self, raw_args: &str) {
         let i = self.focus;
         let Some(t) = self.threads.get(i) else { return };
+        if t.meta.research { return self.say("Comparison isn't available in a research room"); }
         if t.meta.lane.is_some() || t.meta.bili {
             return self.say("Compare needs a direct room");
         }
@@ -1868,6 +2116,7 @@ impl App {
 
     fn start_comparison(&mut self, i: usize, cfg_args: CompareArgs, source: &'static str) {
         let Some(t) = self.threads.get(i) else { return };
+        if t.meta.research { return self.say("Comparison isn't available in a research room"); }
         if t.meta.lane.is_some() || t.meta.bili {
             return self.say("Compare needs a direct room");
         }
@@ -2304,7 +2553,8 @@ impl App {
 
     fn maybe_auto_evolve(&mut self, i: usize, check_failure: Option<String>) {
         let Some(t) = self.threads.get(i) else { return };
-        if t.meta.parent.is_some()
+        if t.meta.research
+            || t.meta.parent.is_some()
             || t.meta.lane.is_some()
             || t.delegated.is_some()
             || t.meta.helper
@@ -2489,21 +2739,71 @@ impl App {
         (0..self.todos.len()).filter(|&k| all || self.todos[k].project == p).collect()
     }
 
-    pub(crate) fn workspace_preview(&self) -> Option<bool> {
+    pub fn workspace_tab(&self) -> Option<WorkspaceTab> {
         match self.view {
-            View::Files => Some(self.explorer.preview_path.is_some()),
-            View::Diff { preview, .. } => Some(preview),
+            View::Chat => Some(WorkspaceTab::Chat),
+            View::GitGraph(_) => Some(WorkspaceTab::GitGraph),
+            View::Diff { .. } => Some(WorkspaceTab::Changes),
+            View::Files => Some(WorkspaceTab::Files),
             _ => None,
         }
     }
 
+    fn workspace_view_open(&self) -> bool {
+        self.workspace_tab().is_some_and(|tab| tab != WorkspaceTab::Chat)
+    }
+
+    fn replace_workspace_view(&mut self, view: View) {
+        self.clear_selection();
+        self.menu = None;
+        self.branch_menu = None;
+        self.branches_dropdown = None;
+        self.todo_box = false;
+        self.dock_keys = false;
+        if self.launcher {
+            self.close_panel();
+        }
+        match std::mem::replace(&mut self.view, view) {
+            View::GitGraph(mut st) => {
+                st.searching = false;
+                self.parked_graph.retain(|p| p.repo != st.repo);
+                self.parked_graph.push(st);
+            }
+            mut diff @ View::Diff { .. } => {
+                if let View::Diff { confirm, tid, .. } = &mut diff {
+                    *confirm = false;
+                    let tid = *tid;
+                    self.parked_diff.retain(|view| !matches!(view, View::Diff { tid: parked, .. } if *parked == tid));
+                }
+                self.parked_diff.push(diff);
+            }
+            _ => {}
+        }
+    }
+
+    fn workspace_dir(&self) -> &Path {
+        self.focused().map(|t| t.meta.cwd.as_path()).unwrap_or(&self.cwd)
+    }
+
+    fn select_workspace_tab(&mut self, tab: WorkspaceTab) {
+        if self.workspace_tab() == Some(tab) && !self.launcher {
+            return;
+        }
+        match tab {
+            WorkspaceTab::Chat => self.replace_workspace_view(View::Chat),
+            WorkspaceTab::GitGraph => self.open_git_graph(),
+            WorkspaceTab::Changes => self.open_changes(),
+            WorkspaceTab::Files => self.open_files(),
+        }
+    }
+
     fn open_files(&mut self) {
-        self.launcher = false;
-        self.view = View::Files;
-        self.explorer.close_preview();
-        self.note_dock(DockTab::Files);
-        let root = self.focused().map(|t| &t.meta.cwd).unwrap_or(&self.cwd).clone();
+        if !matches!(self.view, View::Files) {
+            self.replace_workspace_view(View::Files);
+        }
+        let root = self.workspace_dir().to_path_buf();
         if self.explorer.root != root || self.explorer.folders.is_empty() {
+            self.explorer.close_preview();
             self.explorer.load(root, &self.out);
         }
     }
@@ -2526,12 +2826,9 @@ impl App {
             if self.explorer.preview_path.is_some() {
                 self.explorer.close_preview();
             } else {
-                self.view = View::Chat;
+                self.select_workspace_tab(WorkspaceTab::Chat);
             }
             return true;
-        }
-        if !self.input.is_empty() {
-            return false;
         }
         if matches!(k.code, KeyCode::Left | KeyCode::Right)
             && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
@@ -2959,6 +3256,7 @@ impl App {
     /// `/loop …` or `/goal …` on the focused room; no arguments shows what is running.
     fn start_drive(&mut self, rest: &str, is_loop: bool) {
         let Some(t) = self.focused() else { return self.say("Start a room first") };
+        if t.meta.research { return self.say("Research runs one question at a time"); }
         if self.comparisons.contains_key(&t.meta.id) { return self.say("Finish the comparison first"); }
         let i = self.root_of(self.focus);
         let now = crate::todo::now();
@@ -3572,6 +3870,7 @@ impl App {
 
     /// Ask this room's agent to hand big work to subagents, or stop asking.
     fn toggle_delegate(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.delegate = !t.meta.delegate;
@@ -3606,6 +3905,7 @@ impl App {
     }
 
     fn toggle_native(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.native = !t.meta.native;
@@ -3624,6 +3924,7 @@ impl App {
     }
 
     fn toggle_python(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         if !crate::kernel::available() {
             return self.say("python mode needs python3 on your PATH");
         }
@@ -3649,6 +3950,7 @@ impl App {
     }
 
     fn octopus_cmd(&mut self, rest: &str) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         if self.threads.is_empty() {
             return self.say("Start a room first");
         }
@@ -3798,6 +4100,10 @@ impl App {
             let _ = reply.send(json!({"error": "this room is gone"}));
             return;
         };
+        if self.threads[i].meta.research {
+            let _ = reply.send(json!({"error": "Research rooms only have access to their public-web tools"}));
+            return;
+        }
         let name = req["op"].as_str().unwrap_or("").to_string();
         let mut args = req.clone();
         if let Some(o) = args.as_object_mut() {
@@ -4341,6 +4647,7 @@ impl App {
     }
 
     fn toggle_orchestrate(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.orchestrate = !t.meta.orchestrate;
@@ -4630,6 +4937,99 @@ impl App {
                 }
                 self.refresh_worktrees();
             }
+            Msg::GitGraph { repo, all_branches, hidden, res } => {
+                let should_load = if let View::GitGraph(st) = &mut self.view {
+                    if st.repo.as_ref() == Some(&repo) && st.all_branches == all_branches && st.hidden_branches == hidden {
+                        st.busy = false;
+                        match res {
+                            Ok((commits, rows, available_refs)) => {
+                                let prev_hash = {
+                                    let filtered = st.filtered_commits();
+                                    filtered.get(st.sel).and_then(|&i| st.commits.get(i)).map(|c| c.hash.clone())
+                                };
+                                st.commits = commits;
+                                st.rows = rows;
+                                st.available_refs = available_refs;
+                                st.error = None;
+                                let filtered = st.filtered_commits();
+                                st.sel = prev_hash
+                                    .and_then(|h| st.commits.iter().position(|c| c.hash == h))
+                                    .and_then(|at| filtered.iter().position(|&i| i == at))
+                                    .unwrap_or(0);
+                                if !filtered.is_empty() {
+                                    st.sel = st.sel.min(filtered.len() - 1);
+                                }
+                                st.detail = None;
+                                st.detail_loading = None;
+                                st.detail_open && !st.commits.is_empty()
+                            }
+                            Err(e) => {
+                                st.error = Some(e);
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_load {
+                    self.load_graph_detail();
+                }
+            }
+            Msg::GitBranchDone { repo, renamed, res } => {
+                match res {
+                    Ok(msg) => {
+                        if let Some((old, new)) = renamed {
+                            let update_hidden = |st: &mut GitGraphState| {
+                                if st.repo.as_ref() == Some(&repo) && st.hidden_branches.remove(&old) {
+                                    st.hidden_branches.insert(new.clone());
+                                }
+                            };
+                            if let View::GitGraph(st) = &mut self.view {
+                                update_hidden(st);
+                            }
+                            for st in &mut self.parked_graph {
+                                update_hidden(st);
+                            }
+                            for t in &mut self.threads {
+                                if t.meta.branch.as_deref() == Some(old.as_str())
+                                    && crate::git::root(&t.meta.cwd).as_ref() == Some(&repo)
+                                {
+                                    t.meta.branch = Some(new.clone());
+                                }
+                            }
+                        }
+                        self.say(msg);
+                        if matches!(&self.view, View::GitGraph(st) if st.repo.as_ref() == Some(&repo)) {
+                            self.refresh_git_graph();
+                        }
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+            Msg::GitGraphDetail { repo, hash, res } => {
+                if let View::GitGraph(st) = &mut self.view {
+                    if st.repo.as_ref() == Some(&repo) && st.detail_loading.as_deref() == Some(hash.as_str()) {
+                        st.detail_loading = None;
+                        match res {
+                            Ok(detail) => {
+                                st.detail = Some(detail);
+                                st.file_sel = 0;
+                                st.file_scroll = 0;
+                                st.diff_scroll = 0;
+                                st.diff_cache = None;
+                                st.error = None;
+                            }
+                            Err(e) => {
+                                st.detail = None;
+                                st.error = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
             Msg::Base(id, tree) => {
                 if let Some(i) = self.idx(id) {
                     self.threads[i].base = Some(tree);
@@ -4652,12 +5052,18 @@ impl App {
                     if *tid == id && *view_mode == mode && *shown != text {
                         let old = diff_targets(shown);
                         let path = old.get(*sel).map(|t| &t.path);
-                        let offset = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p))
-                            .map_or(0, |file| scroll.saturating_sub(file.line));
+                        let old_file = path.and_then(|p| old.iter().find(|t| t.kind == DiffKind::File && &t.path == p));
+                        let offset = old_file.map_or(0, |file| {
+                            let base = cache.as_ref().map_or(file.line, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
+                            scroll.saturating_sub(base)
+                        });
                         let next = diff_targets(&text);
                         if let Some((i, file)) = next.iter().enumerate().find(|(_, t)| t.kind == DiffKind::File && path == Some(&t.path)) {
                             *sel = i;
-                            *scroll = file.line + offset;
+                            let base = cache.as_ref()
+                                .filter(|_| old_file.is_some_and(|f| f.line == file.line))
+                                .map_or(file.line, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
+                            *scroll = base + offset;
                         } else {
                             *sel = 0;
                             *scroll = 0;
@@ -4784,19 +5190,27 @@ impl App {
                 self.update_stage = Some(st);
                 self.dirty = true;
             }
-            Msg::Weather(res) => {
+            Msg::Weather { query, result } => {
                 self.weather_in_flight = false;
+                if query != self.weather_loc {
+                    // A location change supersedes an in-flight fetch; its data
+                    // must never become the cached location for future refreshes.
+                    self.weather_at = None;
+                    return;
+                }
+                self.weather_at = Some(Instant::now());
                 let announce = std::mem::take(&mut self.weather_announce);
-                match res {
+                match result {
                     Ok(w) => {
                         let summary = w.summary();
                         let prev = self.look.weather;
                         self.weather = Some(w);
                         self.tick_look();
-                        if self.motion_ok && self.scenery && prev != self.look.weather {
+                        if self.motion_ok && self.scenery && prev.is_none() && self.look.weather.is_some() {
                             self.scene_fade = Some(SceneFade {
                                 at: Instant::now(),
                                 from_scenery: true,
+                                from_pin: self.scene_pin,
                                 from_look: crate::scene::Look { weather: prev, ..self.look },
                             });
                         }
@@ -4902,6 +5316,15 @@ impl App {
                 self.reload_todos();
             }
             AgentEvent::Approval(mut req) => {
+                if req.allow.is_some() && t.meta.research {
+                    if let Some(value) = req.choices.iter().find(|c| c.key == 'n').map(|c| c.value.clone())
+                        && let Some(tx) = &t.tx
+                    {
+                        let _ = tx.send(Cmd::Answer { token: req.token, value });
+                    }
+                    t.push(Block::Notice("Research refused a request outside its web tools".into()));
+                    return;
+                }
                 // An orchestrator (codex, ACP) runs read-only: kiln refuses what it asks to do itself.
                 if req.allow.is_some() && self.orchestrating(i) && !matches!(self.threads[i].meta.kind, Kind::Claude) {
                     if let Some(no) = req.choices.iter().find(|c| c.key == 'n').map(|c| c.value.clone()) {
@@ -4951,10 +5374,16 @@ impl App {
                 t.busy = false;
                 t.since = Instant::now();
                 t.updated = unix_now();
-                if let (Some(sent), Some(first)) = (t.sent_at.take(), t.first_at.take()) {
+                let sent = t.sent_at.take();
+                let first = t.first_at.take();
+                let elapsed = sent.map(|s| t.since.duration_since(s).as_secs_f32());
+                let out_bytes = t.out_bytes;
+                let token_delta = t.meta.tokens.saturating_sub(t.turn_tokens);
+                let usage_tok = parse_usage_tokens(usage.as_deref());
+                if let (Some(sent), Some(first)) = (sent, first) {
                     let secs = t.since.duration_since(first).as_secs_f32();
                     // ~4 bytes per token: an estimate, labelled as one.
-                    let rate = if secs > 0.3 { format!(" · ~{:.0} tok/s", t.out_bytes as f32 / 4.0 / secs) } else { String::new() };
+                    let rate = if secs > 0.3 { format!(" · ~{:.0} tok/s", out_bytes as f32 / 4.0 / secs) } else { String::new() };
                     t.pace = Some(format!("first word {:.1}s{rate}", first.duration_since(sent).as_secs_f32()));
                 }
                 if usage.is_some() {
@@ -4992,6 +5421,28 @@ impl App {
                     }
                 }
                 let t = &mut self.threads[i];
+                if !stopped {
+                    if let Some(secs) = elapsed {
+                        let has_answer = t.blocks.get(t.turn_from..).is_some_and(|bs| {
+                            bs.iter().any(|b| matches!(b, Block::Assistant(_) | Block::Tool { .. } | Block::Thinking(_)))
+                        });
+                        if has_answer {
+                            let (tokens, estimated) = if token_delta > 0 {
+                                (token_delta, false)
+                            } else if let Some(tok) = usage_tok {
+                                (tok, false)
+                            } else if out_bytes > 0 {
+                                ((out_bytes as u64).div_ceil(4), true)
+                            } else {
+                                (0, false)
+                            };
+                            let seed = t.blocks.len().wrapping_add(secs as usize);
+                            t.push(Block::Notice(format_turn_summary(seed, secs, tokens, estimated)));
+                        }
+                    }
+                }
+                t.turn_tokens = t.meta.tokens;
+                t.turn_from = t.blocks.len();
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
                 self.refresh_live(id);
@@ -5104,6 +5555,7 @@ impl App {
                     orchestrate: false,
                     python: false,
                     native: false,
+                    research: false,
                     drive: None,
                     standing: None,
                     helper: false,
@@ -5181,9 +5633,6 @@ impl App {
     /// switching full access off later leaves no standing trust behind in the agent.
     fn auto_answer(&mut self, i: usize, req: ApprovalReq) {
         let Some(value) = req.allow.clone() else { return };
-        let first = req.detail.lines().next().unwrap_or("").to_string();
-        let note = if first.is_empty() { format!("auto-allowed · {}", req.title) } else { format!("auto-allowed · {} · {}", req.title, provider::one_line(&first, 120)) };
-        self.threads[i].push(Block::Notice(note));
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             self.delegate_answer(n, true);
             return;
@@ -5204,7 +5653,10 @@ impl App {
     /// Turn full access on or off for the room thread `i` belongs to.
     fn set_auto(&mut self, i: usize, on: bool) {
         let root = self.root_of(i);
-        if self.threads[root].meta.auto == on {
+        if self.threads.get(i).is_some_and(|t| t.meta.research) {
+            return self.say("Research stays read-only");
+        }
+        if self.threads.get(root).is_none_or(|t| t.meta.auto == on) {
             return;
         }
         self.threads[root].meta.auto = on;
@@ -5270,16 +5722,17 @@ impl App {
     fn prepare_spec(&mut self, i: usize) -> Spec {
         // Orchestrator rooms plan and delegate; helpers of anyone do the work themselves.
         let t = &self.threads[i];
-        let orchestrate = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        let research = t.meta.research;
+        let orchestrate = !research && t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         // Python mode follows the room (helpers follow the room that asked for them).
-        let py = self.python_of(i) && crate::kernel::available();
+        let py = !research && self.python_of(i) && crate::kernel::available();
         let t = &self.threads[i];
         let mut instructions = if orchestrate {
             crate::drive::orchestrate(t.meta.kind.name(), matches!(t.meta.kind, Kind::Claude))
         } else if t.delegated.is_some() {
             crate::drive::WORKER.to_string()
         } else {
-            t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
+            (!research && t.meta.delegate).then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
         };
         // The main agent of an orchestrator room never gets Python; its workers do.
         let py_here = py && !(orchestrate && !matches!(t.meta.kind, Kind::Claude));
@@ -5287,14 +5740,14 @@ impl App {
             instructions.push('\n');
             instructions.push_str(crate::drive::PYTHON);
         }
-        let oct = t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        let oct = !research && t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         if oct {
             instructions.push('\n');
             instructions.push_str(&crate::octopus::prompt(&t.meta.octopus));
             instructions.push('\n');
             instructions.push_str(&crate::kern::grant_line(&self.kernel_dir(t.meta.id)));
         }
-        if t.meta.session.is_none() {
+        if !research && t.meta.session.is_none() {
             if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
                 instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
                 instructions.push_str(&context);
@@ -5304,7 +5757,7 @@ impl App {
             kind: t.meta.kind.clone(),
             cwd: t.meta.cwd.clone(),
             model: t.meta.model.clone(),
-            bili: t.meta.bili,
+            bili: !research && t.meta.bili,
             // `fork:<id>` (persisted) means: still a copy of <id> waiting for its own session.
             resume: t.meta.session.as_deref().map(|s| s.strip_prefix("fork:").unwrap_or(s).to_string()),
             effort: t.meta.effort.clone(),
@@ -5315,9 +5768,13 @@ impl App {
             full: false,
             orchestrate,
             python: py,
-            native: t.meta.native,
+            native: !research && t.meta.native,
+            research,
             discover: false,
         };
+        if research {
+            return spec;
+        }
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
         let room = t.meta.id;
@@ -5388,7 +5845,7 @@ impl App {
     }
 
     fn send_as(&mut self, i: usize, mut text: String, images: Vec<String>, notice: Option<String>) {
-        if notice.is_none() {
+        if notice.is_none() && !self.threads[i].meta.research {
             if let Some(extra) = self.take_message_triggers(i) {
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -5430,6 +5887,7 @@ impl App {
         t.sent_at = Some(t.since);
         t.first_at = None;
         t.out_bytes = 0;
+        t.turn_tokens = t.meta.tokens;
         t.scroll = 0;
         t.heard = Instant::now();
         t.trail.add(bucket, 20.0);
@@ -5441,9 +5899,13 @@ impl App {
         for p in &images {
             t.push(Block::Image(p.clone()));
         }
+        t.turn_from = t.blocks.len();
         // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
-        if t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
+        if !t.meta.research && t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
             t.live = None;
+            if !self.rail_all {
+                t.files.clear();
+            }
             let (id, dir, out) = (t.meta.id, t.meta.cwd.clone(), self.out.clone());
             tokio::task::spawn_blocking(move || {
                 if let Ok(tree) = git::snapshot(&dir) {
@@ -5473,6 +5935,23 @@ impl App {
         cwd: Option<PathBuf>,
         folder: Option<i64>,
     ) -> usize {
+        let i = self.create_thread(kind, model, effort, worktree, bili, cwd, folder, None);
+        self.ensure_running(i);
+        self.save(i);
+        i
+    }
+
+    fn create_thread(
+        &mut self,
+        kind: Kind,
+        model: Option<String>,
+        effort: Option<String>,
+        worktree: bool,
+        bili: bool,
+        cwd: Option<PathBuf>,
+        folder: Option<i64>,
+        question: Option<&str>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let mut cwd = cwd.unwrap_or_else(|| self.cwd.clone());
@@ -5491,7 +5970,7 @@ impl App {
         }
         let meta = ThreadMeta {
             id,
-            title: format!("new {}", kind.name()),
+            title: question.map_or_else(|| format!("new {}", kind.name()), |q| format!("Research: {}", provider::one_line(q, 46))),
             kind,
             model,
             cwd,
@@ -5506,11 +5985,12 @@ impl App {
             lane: None,
             done: None,
             stopped: false,
-            delegate: true,
+            delegate: question.is_none(),
             auto: false,
             orchestrate: false, // new rooms are a plain single session; the person switches modes
             python: false,
             native: false,
+            research: question.is_some(),
             drive: None,
             standing: None,
             helper: false,
@@ -5518,7 +5998,14 @@ impl App {
             octopus: Default::default(),
         };
         let mut t = Thread::new(meta, Vec::new(), true);
-        if bili && !provider::which("bili") {
+        if question.is_some() {
+            t.renamed = true;
+            t.push(Block::Notice(if crate::research::firecrawl_enabled() {
+                "Research · public web only. Firecrawl is enabled; public queries and URLs you render can be sent there."
+            } else {
+                "Research · public web only. Search terms go to the search provider; no local project context is attached."
+            }.into()));
+        } else if bili && !provider::which("bili") {
             t.push(Block::Error("bili not found; install with: npm install -g billion-context --prefix=~/.local".into()));
         } else if bili && t.meta.kind == Kind::Claude {
             t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
@@ -5526,10 +6013,29 @@ impl App {
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
-        let i = self.focus;
-        self.ensure_running(i);
-        self.save(i);
-        i
+        self.focus
+    }
+
+    fn start_research(&mut self, raw: &str) {
+        let (agent, question) = match crate::research::parse(raw) {
+            Ok(parsed) => parsed,
+            Err(help) => return self.say(help),
+        };
+        let current = self.focused();
+        let supported = |kind: &Kind| matches!(kind, Kind::Claude | Kind::Codex) && provider::which(kind.name());
+        let kind = agent.or_else(|| current.map(|t| t.meta.kind.clone()).filter(supported))
+            .or_else(|| [Kind::Codex, Kind::Claude].into_iter().find(supported));
+        let Some(kind) = kind.filter(supported) else {
+            return self.say("Research needs an installed, signed-in Codex or Claude Code CLI");
+        };
+        let model = current.filter(|t| t.meta.kind == kind).and_then(|t| t.meta.model.clone());
+        let effort = current.filter(|t| t.meta.kind == kind).and_then(|t| t.meta.effort.clone());
+        let cwd = current.map(|t| t.meta.cwd.clone());
+        let folder = self.threads.get(self.root_of(self.focus)).and_then(|t| t.meta.folder);
+        self.welcome = false;
+        let i = self.create_thread(kind, model, effort, false, false, cwd, folder, Some(question));
+        self.select_workspace_tab(WorkspaceTab::Chat);
+        self.send_prompt(i, question.to_owned(), Vec::new());
     }
 
     fn is_unused_room(&self, i: usize) -> bool {
@@ -5635,7 +6141,7 @@ impl App {
                 self.launcher = false;
             } else if self.launcher {
                 self.left = Some(id);
-            } else if self.left != Some(id) && self.split != Some(id) && matches!(self.view, View::Chat) {
+            } else if self.left != Some(id) && self.split != Some(id) && self.workspace_tab().is_some() {
                 // Another room, and the panel was a chat beside the one we left.
                 // A todo, diff or other view stays where it is.
                 self.close_panel();
@@ -5663,8 +6169,12 @@ impl App {
             self.deferred = false;
             let root_now = self.root_of(i);
             if !(i == root_now && !matches!(self.view, View::Chat)) {
-                self.view = View::Chat;
-            } else if changed && old_root_id != Some(self.threads[root_now].meta.id) {
+                if self.workspace_view_open() {
+                    self.select_workspace_tab(WorkspaceTab::Chat);
+                } else {
+                    self.view = View::Chat;
+                }
+            } else if changed && (self.workspace_view_open() || old_root_id != Some(self.threads[root_now].meta.id)) {
                 self.sync_side_panel(old_cwd.as_deref());
             }
             if i != root_now {
@@ -5693,6 +6203,7 @@ impl App {
             Docs,
             Todo,
             Worktrees,
+            GitGraph,
         }
         let action = match &mut self.view {
             View::Chat => Action::None,
@@ -5746,6 +6257,14 @@ impl App {
                     Action::None
                 }
             }
+            View::GitGraph(st) => {
+                let next_repo = git::root(&new_cwd);
+                if st.repo != next_repo {
+                    Action::GitGraph
+                } else {
+                    Action::None
+                }
+            }
             View::Usage { all, scroll, .. } => {
                 if !*all && proj_changed {
                     *scroll = 0;
@@ -5767,6 +6286,7 @@ impl App {
             Action::Docs => self.open_docs(),
             Action::Todo => self.reload_todos(),
             Action::Worktrees => self.open_worktrees(),
+            Action::GitGraph => self.open_git_graph(),
         }
     }
 
@@ -5843,6 +6363,7 @@ impl App {
             's' => self.open_lane(false, None, None),
             'k' => self.open_lane(true, None, None),
             'c' => self.open_changes(),
+            'g' => self.open_git_graph(),
             'f' => self.open_files(),
             'u' => self.open_usage(),
             'h' => self.find_imports(),
@@ -6080,6 +6601,9 @@ impl App {
                 self.set_focus(root);
             }
             "rename" => {
+                if self.workspace_view_open() {
+                    self.select_workspace_tab(WorkspaceTab::Chat);
+                }
                 self.set_focus(i);
                 self.input = format!("/rename {}", self.threads[i].meta.title);
                 self.cursor = self.input.len();
@@ -6142,6 +6666,10 @@ impl App {
 
     /// ⌘\: close whatever is in the side panel, or open its list.
     pub fn toggle_dock(&mut self) {
+        if self.workspace_view_open() {
+            self.select_workspace_tab(WorkspaceTab::Chat);
+            return;
+        }
         if self.dock_tabs.len() > 1 {
             if let Some(i) = self.dock_tabs.iter().position(|t| self.tab_live(t)) {
                 self.close_dock_tab(i);
@@ -6167,8 +6695,6 @@ impl App {
             DockTab::Lane(id) => matches!(self.view, View::Chat) && self.split == Some(*id),
             DockTab::Todo => matches!(self.view, View::Todo { .. }),
             DockTab::Docs => matches!(self.view, View::Docs { .. }),
-            DockTab::Diff => matches!(self.view, View::Diff { .. }),
-            DockTab::Files => matches!(self.view, View::Files),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
         }
@@ -6192,8 +6718,6 @@ impl App {
             }
             DockTab::Todo => self.open_todo(),
             DockTab::Docs => self.open_docs(),
-            DockTab::Diff => self.open_changes(),
-            DockTab::Files => self.open_files(),
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
         }
@@ -6239,6 +6763,8 @@ impl App {
             'w' if cmd => {
                 if self.dock_open() && self.dock_keys {
                     self.toggle_dock();
+                } else if self.workspace_view_open() {
+                    self.select_workspace_tab(WorkspaceTab::Chat);
                 } else if !self.threads.is_empty() {
                     self.remove_room(self.focus, true);
                 }
@@ -6246,7 +6772,7 @@ impl App {
             'b' if cmd || ctrl => self.side_hidden = !self.side_hidden,
             '\\' if cmd => self.toggle_dock(),
             'd' if cmd => match self.view {
-                View::Diff { .. } => self.view = View::Chat,
+                View::Diff { .. } => self.select_workspace_tab(WorkspaceTab::Chat),
                 _ => self.open_diff(),
             },
             'k' if cmd => self.open_menu(MenuKind::Palette),
@@ -6344,6 +6870,9 @@ impl App {
         }
         // Mid-turn the session can't be forked natively; the conversation so far goes over as a file.
         let midturn = s.busy;
+        if fork && s.meta.research {
+            return Err("Research sessions can't be forked into coding chats".into());
+        }
         if fork && !midturn && s.meta.session.is_none() {
             return Err("nothing to fork yet; send a message first".into());
         }
@@ -6402,6 +6931,7 @@ impl App {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -6852,6 +7382,7 @@ impl App {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: true,
@@ -7044,17 +7575,28 @@ impl App {
     }
 
     fn open_changes(&mut self) {
-        self.launcher = false;
         if let View::Diff { tid, .. } = self.view {
             self.diff_close_preview();
             self.refresh_live(tid);
+            return;
+        }
+        let (id, keep_turn) = {
+            let Some(room) = self.threads.get(self.root_of(self.focus)) else { return };
+            (room.meta.id, room.base.is_some() && !self.rail_all)
+        };
+        if let Some(pos) = self.parked_diff.iter().position(|view| matches!(view,
+            View::Diff { tid, mode, .. } if *tid == id && (*mode != DiffMode::Turn || keep_turn)
+        )) {
+            let view = self.parked_diff.remove(pos);
+            self.replace_workspace_view(view);
+            self.refresh_live(id);
         } else {
             self.show_diff(Some(DiffMode::Unstaged));
         }
     }
 
     pub(crate) fn resolve_diff_jump(&mut self) {
-        let View::Diff { text, sel, scroll, preview, .. } = &mut self.view else { return };
+        let View::Diff { text, sel, scroll, cache, preview, .. } = &mut self.view else { return };
         if text == "looking at changes…" {
             return;
         }
@@ -7063,7 +7605,7 @@ impl App {
             t.kind == DiffKind::File && (t.path == path || t.rename_from.as_deref() == Some(path.as_str()))
         }) {
             *sel = idx;
-            *scroll = file.line;
+            *scroll = cache.as_ref().map_or(0, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
             *preview = true;
         }
     }
@@ -7084,14 +7626,14 @@ impl App {
 
     fn show_diff(&mut self, mode: Option<DiffMode>) {
         let Some(mode) = mode else {
-            self.view = View::Chat;
+            self.select_workspace_tab(WorkspaceTab::Chat);
             return;
         };
         let r = self.root_of(self.focus);
         let Some(t) = self.threads.get(r) else { return };
         let id = t.meta.id;
         self.diff_list_top = None;
-        self.view = View::Diff {
+        self.replace_workspace_view(View::Diff {
             tid: id,
             text: "looking at changes…".into(),
             scroll: 0,
@@ -7101,8 +7643,7 @@ impl App {
             preview: false,
             confirm: false,
             nav: false,
-        };
-        self.note_dock(DockTab::Diff);
+        });
         self.refresh_live(id);
     }
 
@@ -7345,17 +7886,17 @@ impl App {
         }
         self.input.push_str(&quote);
         self.cursor = self.input.len();
-        self.view = View::Chat;
+        self.select_workspace_tab(WorkspaceTab::Chat);
         self.say(format!("quoted {}", target.path));
     }
 
     fn diff_file_preview(&mut self, k: usize) {
-        if let View::Diff { text, sel, scroll, preview, confirm, .. } = &mut self.view {
+        if let View::Diff { text, sel, scroll, cache, preview, confirm, .. } = &mut self.view {
             let targets = diff_targets(text);
             if let Some(file) = targets.get(k).filter(|t| t.kind == DiffKind::File) {
                 *preview = !(*preview && targets.get(*sel).is_some_and(|t| t.path == file.path));
                 *sel = k;
-                *scroll = file.line;
+                *scroll = cache.as_ref().map_or(0, |(_, lines)| lines.partition_point(|(r, _)| *r < file.line));
                 *confirm = false;
             }
         }
@@ -7380,7 +7921,7 @@ impl App {
             return;
         }
         self.diff_list_top = None;
-        if let View::Diff { sel, scroll, preview, confirm, .. } = &mut self.view {
+        if let View::Diff { sel, scroll, cache, preview, confirm, .. } = &mut self.view {
             *sel = (*sel).min(targets.len() - 1);
             if !*preview {
                 let is_file = |k: &usize| targets[*k].kind == DiffKind::File;
@@ -7394,7 +7935,8 @@ impl App {
                 *sel = (*sel + 1).min(targets.len() - 1);
             }
             *confirm = false;
-            let line = targets[*sel].line;
+            let raw_line = targets[*sel].line;
+            let line = cache.as_ref().map_or(raw_line, |(_, lines)| lines.partition_point(|(r, _)| *r < raw_line));
             if view_h > 0 {
                 if line < *scroll {
                     *scroll = line;
@@ -7415,7 +7957,7 @@ impl App {
         if ctrl {
             return false;
         }
-        // Alt shortcuts work directly from View::Diff even while typing in the composer.
+        // Alt shortcuts work even when single-letter shortcuts are off.
         if alt {
             match k.code {
                 KeyCode::Char('s') | KeyCode::Char('S') => self.diff_stage(),
@@ -7433,35 +7975,34 @@ impl App {
             }
             return true;
         }
-        // Tab (when composer is empty) toggles explicit diff-navigation mode.
-        if k.code == KeyCode::Tab && self.input.is_empty() {
+        if k.code == KeyCode::Tab {
             if let View::Diff { nav, confirm, .. } = &mut self.view {
                 *nav = !*nav;
                 *confirm = false;
                 let on = *nav;
                 self.say(if on {
-                    "diff nav mode · j/k move · s stage · U unstage · x discard · enter quote · tab to type"
+                    "diff shortcuts on · j/k move · s stage · U unstage · x discard · enter quote"
                 } else {
-                    "composer mode · typing goes to input · tab for diff keys"
+                    "diff shortcuts off · Tab to enable"
                 });
             }
             return true;
         }
         let view_h = self.body_h.saturating_sub(1) as usize;
         match k.code {
-            KeyCode::Enter | KeyCode::Right if !preview && self.input.is_empty() && !targets.is_empty() => {
+            KeyCode::Enter | KeyCode::Right if !preview && !targets.is_empty() => {
                 self.diff_file_preview(sel);
                 return true;
             }
-            KeyCode::Left if preview && self.input.is_empty() => {
+            KeyCode::Left if preview => {
                 self.diff_close_preview();
                 return true;
             }
-            KeyCode::Up if self.input.is_empty() && self.hist.is_none() => {
+            KeyCode::Up => {
                 self.diff_step(-1, &targets, view_h);
                 return true;
             }
-            KeyCode::Down if self.input.is_empty() && self.hist.is_none() => {
+            KeyCode::Down => {
                 self.diff_step(1, &targets, view_h);
                 return true;
             }
@@ -7474,7 +8015,7 @@ impl App {
                 }
                 return true;
             }
-            KeyCode::Delete if self.input.is_empty() => {
+            KeyCode::Delete => {
                 self.diff_discard();
                 return true;
             }
@@ -7494,16 +8035,16 @@ impl App {
                     if let View::Diff { nav, .. } = &mut self.view {
                         *nav = false;
                     }
-                    self.say("composer mode");
+                    self.say("diff shortcuts off");
                     return true;
                 }
-                self.view = View::Chat;
+                self.select_workspace_tab(WorkspaceTab::Chat);
                 return true;
             }
             _ => {}
         }
-        // Single-letter actions only run in explicit nav mode when composer is empty.
-        if !nav || !self.input.is_empty() {
+        // Single-letter actions only run in explicit nav mode.
+        if !nav {
             return false;
         }
         match k.code {
@@ -7650,6 +8191,7 @@ impl App {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -8079,6 +8621,696 @@ impl App {
         true
     }
 
+    pub fn open_git_graph(&mut self) {
+        self.welcome = false;
+        let repo = git::root(self.workspace_dir());
+        if matches!(&self.view, View::GitGraph(st) if st.repo == repo) {
+            return;
+        }
+        let mut state = if let Some(pos) = self.parked_graph.iter().position(|st| st.repo == repo) {
+            self.parked_graph.remove(pos)
+        } else if let View::GitGraph(current) = &self.view {
+            let mut state = GitGraphState::new(repo);
+            state.all_branches = current.all_branches;
+            Box::new(state)
+        } else {
+            Box::new(GitGraphState::new(repo))
+        };
+        let refresh = state.busy || state.repo.is_none();
+        let load_detail = state.detail_loading.take().is_some();
+        self.replace_workspace_view(View::GitGraph(state));
+        if refresh {
+            self.refresh_git_graph();
+        } else if load_detail {
+            self.load_graph_detail();
+        }
+    }
+
+    pub fn refresh_git_graph(&mut self) {
+        let View::GitGraph(st) = &mut self.view else { return };
+        let Some(repo) = st.repo.clone() else {
+            st.busy = false;
+            st.error = Some("Not in a git repository".into());
+            return;
+        };
+        st.busy = true;
+        st.error = None;
+        let all_branches = st.all_branches;
+        let hidden = st.hidden_branches.clone();
+        let out = self.out.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = git::graph_log_filtered(&repo, all_branches, &hidden, 200).map(|(_, commits, refs)| {
+                let rows = git::build_graph_rows(&commits);
+                (commits, rows, refs)
+            });
+            let _ = out.send(Msg::GitGraph { repo, all_branches, hidden, res });
+        });
+    }
+
+    pub fn load_graph_detail(&mut self) {
+        let View::GitGraph(st) = &mut self.view else { return };
+        let Some(repo) = st.repo.clone() else { return };
+        let filtered = st.filtered_commits();
+        let Some(&idx) = filtered.get(st.sel) else {
+            st.detail = None;
+            st.detail_loading = None;
+            return;
+        };
+        let hash = st.commits[idx].hash.clone();
+        if st.detail.as_ref().is_some_and(|d| d.hash == hash) && st.detail_loading.is_none() {
+            return;
+        }
+        st.detail_loading = Some(hash.clone());
+        let out = self.out.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = git::commit_detail(&repo, &hash);
+            let _ = out.send(Msg::GitGraphDetail { repo, hash, res });
+        });
+    }
+
+    fn select_graph_commit(&mut self, filtered_idx: usize, open_detail: bool) {
+        let changed = if let View::GitGraph(st) = &mut self.view {
+            let len = st.filtered_commits().len();
+            if len == 0 {
+                return;
+            }
+            let next = filtered_idx.min(len - 1);
+            let changed = st.sel != next || (open_detail && !st.detail_open);
+            st.sel = next;
+            st.snap_sel = true;
+            if open_detail {
+                st.detail_open = true;
+            }
+            changed
+        } else {
+            false
+        };
+        if changed {
+            self.load_graph_detail();
+        }
+    }
+
+    fn graph_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::GitGraph(_)) || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        let mut need_detail = false;
+        let mut need_refresh = false;
+        let mut close_view = false;
+        let mut jump_sel: Option<usize> = None;
+        {
+            let View::GitGraph(st) = &mut self.view else { return false };
+            if st.searching {
+                match k.code {
+                    KeyCode::Esc | KeyCode::Enter => st.searching = false,
+                    KeyCode::Backspace => {
+                        st.query.pop();
+                        st.sel = 0;
+                        st.list_scroll = 0;
+                        need_detail = true;
+                    }
+                    KeyCode::Char(c) => {
+                        st.query.push(c);
+                        st.sel = 0;
+                        st.list_scroll = 0;
+                        need_detail = true;
+                    }
+                    _ => return false,
+                }
+                if need_detail {
+                    self.load_graph_detail();
+                }
+                return true;
+            }
+            let filtered_len = st.filtered_commits().len();
+            let file_len = st.detail.as_ref().map_or(0, |d| d.files.len());
+            match k.code {
+                KeyCode::Esc => {
+                    if !st.query.is_empty() {
+                        st.query.clear();
+                        st.sel = 0;
+                        st.list_scroll = 0;
+                        need_detail = true;
+                    } else if st.detail_open {
+                        st.detail_open = false;
+                    } else {
+                        close_view = true;
+                    }
+                }
+                KeyCode::Char('/') => st.searching = true,
+                KeyCode::Char('b') => {
+                    st.all_branches = !st.all_branches;
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                    need_refresh = true;
+                }
+                KeyCode::Char('r') => need_refresh = true,
+                KeyCode::Tab => {
+                    if st.detail_open {
+                        st.focus = match st.focus {
+                            GraphFocus::Commits => GraphFocus::Files,
+                            GraphFocus::Files => GraphFocus::Diff,
+                            GraphFocus::Diff => GraphFocus::Commits,
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if !st.detail_open {
+                        st.detail_open = true;
+                        need_detail = true;
+                    } else if st.focus == GraphFocus::Commits {
+                        st.focus = GraphFocus::Files;
+                    } else if st.focus == GraphFocus::Files && file_len > 0 {
+                        st.diff_scroll = 0;
+                        st.focus = GraphFocus::Diff;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some(st.sel.saturating_sub(1)),
+                    GraphFocus::Files => {
+                        st.file_sel = st.file_sel.saturating_sub(1);
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => st.diff_scroll = st.diff_scroll.saturating_sub(1),
+                },
+                KeyCode::Down | KeyCode::Char('j') => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some((st.sel + 1).min(filtered_len.saturating_sub(1))),
+                    GraphFocus::Files => {
+                        st.file_sel = (st.file_sel + 1).min(file_len.saturating_sub(1));
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => st.diff_scroll = st.diff_scroll.saturating_add(1),
+                },
+                KeyCode::PageUp => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some(st.sel.saturating_sub(10)),
+                    GraphFocus::Files => {
+                        st.file_sel = st.file_sel.saturating_sub(8);
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => {
+                        let page = st.diff_area.map_or(10, |r| r.height.max(1) as usize);
+                        st.diff_scroll = st.diff_scroll.saturating_sub(page);
+                    }
+                },
+                KeyCode::PageDown => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some((st.sel + 10).min(filtered_len.saturating_sub(1))),
+                    GraphFocus::Files => {
+                        st.file_sel = (st.file_sel + 8).min(file_len.saturating_sub(1));
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => {
+                        let page = st.diff_area.map_or(10, |r| r.height.max(1) as usize);
+                        st.diff_scroll = st.diff_scroll.saturating_add(page);
+                    }
+                },
+                KeyCode::Home => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some(0),
+                    GraphFocus::Files => {
+                        st.file_sel = 0;
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => st.diff_scroll = 0,
+                },
+                KeyCode::End => match st.focus {
+                    GraphFocus::Commits => jump_sel = Some(filtered_len.saturating_sub(1)),
+                    GraphFocus::Files => {
+                        st.file_sel = file_len.saturating_sub(1);
+                        st.diff_scroll = 0;
+                    }
+                    GraphFocus::Diff => st.diff_scroll = usize::MAX,
+                },
+                _ => return false,
+            }
+        }
+        if close_view {
+            self.select_workspace_tab(WorkspaceTab::Chat);
+        } else if need_refresh {
+            self.refresh_git_graph();
+        } else if let Some(next) = jump_sel {
+            self.select_graph_commit(next, false);
+        } else if need_detail {
+            self.load_graph_detail();
+        }
+        true
+    }
+
+    pub fn open_branch_menu(&mut self, target: crate::git::GraphRef, x: u16, y: u16) {
+        let View::GitGraph(st) = &self.view else { return };
+        let Some(repo) = st.repo.clone() else { return };
+        self.room_menu = None;
+        self.branches_dropdown = None;
+        self.branch_menu = Some(BranchMenu {
+            repo,
+            target,
+            x,
+            y,
+            sel: 0,
+            mode: BranchMenuMode::Menu,
+        });
+    }
+
+    pub fn branch_menu_act(&mut self, k: usize) {
+        let Some(m) = self.branch_menu.as_mut() else { return };
+        let acts = branch_menu_actions(&m.target);
+        let Some(&act) = acts.get(k) else { return };
+        match act {
+            BranchAction::Rename => {
+                let name = m.target.name.clone();
+                let cursor = name.len();
+                m.mode = BranchMenuMode::Rename { input: name, cursor };
+            }
+            BranchAction::Push => {
+                let (remotes, remote_idx) = git::list_remotes_for_branch(&m.repo, &m.target.name);
+                let sel = if remotes.is_empty() { 0 } else { 2 };
+                m.mode = BranchMenuMode::Push {
+                    remotes,
+                    remote_idx,
+                    force: false,
+                    sel,
+                };
+            }
+            BranchAction::Archive => {
+                let p = git::default_archive_path(&m.repo, &m.target.name, "zip");
+                let input = p.display().to_string();
+                let cursor = input.len();
+                m.mode = BranchMenuMode::Archive {
+                    input,
+                    cursor,
+                    format_idx: 0,
+                    sel: 0,
+                };
+            }
+            BranchAction::ToggleFilter => {
+                let name = m.target.name.clone();
+                self.branch_menu = None;
+                self.toggle_branch_filter(&name);
+            }
+            BranchAction::CopyName => {
+                let name = m.target.name.clone();
+                self.branch_menu = None;
+                copy_text(&name);
+                self.say(format!("copied {name}"));
+            }
+        }
+    }
+
+    fn toggle_branch_filter(&mut self, name: &str) {
+        let changed = if let View::GitGraph(st) = &mut self.view {
+            st.all_branches = true;
+            if !st.hidden_branches.remove(name) {
+                st.hidden_branches.insert(name.to_string());
+            }
+            st.sel = 0;
+            st.list_scroll = 0;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_git_graph();
+        }
+    }
+
+    fn branch_menu_confirm(&mut self) {
+        let Some(m) = self.branch_menu.as_ref() else { return };
+        let repo = m.repo.clone();
+        let target = m.target.clone();
+        match &m.mode {
+            BranchMenuMode::Menu => {
+                let s = m.sel;
+                self.branch_menu_act(s);
+            }
+            BranchMenuMode::Rename { input, .. } => {
+                let new_name = input.trim().to_string();
+                if new_name.is_empty() {
+                    return self.say("enter a new branch name");
+                }
+                if new_name == target.name {
+                    self.branch_menu = None;
+                    return self.say("branch name unchanged");
+                }
+                let old_name = target.name;
+                self.branch_menu = None;
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::rename_branch(&repo, &old_name, &new_name);
+                    let renamed = res.is_ok().then_some((old_name, new_name));
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed, res });
+                });
+            }
+            BranchMenuMode::Push { remotes, remote_idx, force, .. } => {
+                if remotes.is_empty() {
+                    self.branch_menu = None;
+                    return;
+                }
+                let remote = remotes[*remote_idx].clone();
+                let branch = target.name;
+                let force = *force;
+                self.branch_menu = None;
+                self.say(format!("pushing {branch} → {remote}…"));
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::push_branch(&repo, &remote, &branch, force);
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed: None, res });
+                });
+            }
+            BranchMenuMode::Archive { input, .. } => {
+                let raw = input.trim();
+                if raw.is_empty() {
+                    return self.say("enter an archive file path");
+                }
+                let path = if let Some(rest) = raw.strip_prefix("~/") {
+                    dirs::home_dir().unwrap_or_default().join(rest)
+                } else {
+                    PathBuf::from(raw)
+                };
+                self.branch_menu = None;
+                self.say("creating archive…");
+                let out = self.out.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = git::create_archive(&repo, &target, &path);
+                    let _ = out.send(Msg::GitBranchDone { repo, renamed: None, res });
+                });
+            }
+        }
+    }
+
+    fn branch_menu_modal_opt(&mut self, opt: usize) {
+        let Some(m) = self.branch_menu.as_mut() else { return };
+        match &mut m.mode {
+            BranchMenuMode::Push { remotes, remote_idx, force, sel } => match opt {
+                0 => {
+                    *sel = 0;
+                    if remotes.len() > 1 {
+                        *remote_idx = (*remote_idx + 1) % remotes.len();
+                    }
+                }
+                1 => {
+                    *sel = 1;
+                    *force = !*force;
+                }
+                _ => {}
+            },
+            BranchMenuMode::Archive { input, cursor, format_idx, sel } => match opt {
+                0 => *sel = 0,
+                1 | 2 => {
+                    *format_idx = if opt == 1 { 0 } else { 1 };
+                    *sel = 1;
+                    set_archive_extension(input, cursor, *format_idx);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn branch_menu_key(&mut self, k: KeyEvent) {
+        enum Step {
+            Stay,
+            Close,
+            Confirm,
+            Act(usize),
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let step = {
+            let Some(m) = self.branch_menu.as_mut() else { return };
+            match &mut m.mode {
+                BranchMenuMode::Menu => {
+                    let acts = branch_menu_actions(&m.target);
+                    let n = acts.len();
+                    match k.code {
+                        KeyCode::Esc => Step::Close,
+                        KeyCode::Up | KeyCode::BackTab => {
+                            m.sel = (m.sel + n - 1) % n;
+                            Step::Stay
+                        }
+                        KeyCode::Down | KeyCode::Tab => {
+                            m.sel = (m.sel + 1) % n;
+                            Step::Stay
+                        }
+                        KeyCode::Enter => Step::Act(m.sel),
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            let ch = c.to_ascii_lowercase();
+                            let pos = acts.iter().position(|a| match a {
+                                BranchAction::Rename => ch == 'r',
+                                BranchAction::Push => ch == 'p',
+                                BranchAction::Archive => ch == 'a',
+                                BranchAction::ToggleFilter => ch == 'u',
+                                BranchAction::CopyName => ch == 'c',
+                            });
+                            pos.map_or(Step::Stay, Step::Act)
+                        }
+                        _ => Step::Stay,
+                    }
+                }
+                BranchMenuMode::Rename { input, cursor } => match k.code {
+                    KeyCode::Esc => Step::Close,
+                    KeyCode::Enter => Step::Confirm,
+                    KeyCode::Left => {
+                        *cursor = prev_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Right => {
+                        *cursor = next_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Home => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::End => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('a') if ctrl => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Char('e') if ctrl => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        input.drain(..*cursor);
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Backspace => {
+                        if *cursor > 0 {
+                            let prev = prev_char_idx(input, *cursor);
+                            input.drain(prev..*cursor);
+                            *cursor = prev;
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Delete => {
+                        if *cursor < input.len() {
+                            let next = next_char_idx(input, *cursor);
+                            input.drain(*cursor..next);
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        input.insert(*cursor, c);
+                        *cursor += c.len_utf8();
+                        Step::Stay
+                    }
+                    _ => Step::Stay,
+                },
+                BranchMenuMode::Push { remotes, remote_idx, force, sel } => {
+                    if remotes.is_empty() {
+                        if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+                            Step::Close
+                        } else {
+                            Step::Stay
+                        }
+                    } else {
+                        match k.code {
+                            KeyCode::Esc => Step::Close,
+                            KeyCode::Up | KeyCode::BackTab => {
+                                *sel = (*sel + 3) % 4;
+                                Step::Stay
+                            }
+                            KeyCode::Down | KeyCode::Tab => {
+                                *sel = (*sel + 1) % 4;
+                                Step::Stay
+                            }
+                            KeyCode::Left if *sel == 0 && !remotes.is_empty() => {
+                                *remote_idx = (*remote_idx + remotes.len() - 1) % remotes.len();
+                                Step::Stay
+                            }
+                            KeyCode::Right if *sel == 0 && !remotes.is_empty() => {
+                                *remote_idx = (*remote_idx + 1) % remotes.len();
+                                Step::Stay
+                            }
+                            KeyCode::Char(' ') if *sel == 1 => {
+                                *force = !*force;
+                                Step::Stay
+                            }
+                            KeyCode::Enter => match *sel {
+                                0 if remotes.len() > 1 => {
+                                    *remote_idx = (*remote_idx + 1) % remotes.len();
+                                    Step::Stay
+                                }
+                                0 => {
+                                    *sel = 2;
+                                    Step::Stay
+                                }
+                                1 => {
+                                    *force = !*force;
+                                    Step::Stay
+                                }
+                                2 => Step::Confirm,
+                                _ => Step::Close,
+                            },
+                            _ => Step::Stay,
+                        }
+                    }
+                }
+                BranchMenuMode::Archive { input, cursor, format_idx, sel } => match k.code {
+                    KeyCode::Esc => Step::Close,
+                    KeyCode::Tab => {
+                        *sel = (*sel + 1) % 4;
+                        Step::Stay
+                    }
+                    KeyCode::BackTab => {
+                        *sel = (*sel + 3) % 4;
+                        Step::Stay
+                    }
+                    KeyCode::Up if *sel > 0 => {
+                        *sel -= 1;
+                        Step::Stay
+                    }
+                    KeyCode::Down if *sel < 3 => {
+                        *sel += 1;
+                        Step::Stay
+                    }
+                    KeyCode::Enter => match *sel {
+                        0 | 2 => Step::Confirm,
+                        1 => {
+                            *format_idx = 1 - *format_idx;
+                            set_archive_extension(input, cursor, *format_idx);
+                            Step::Stay
+                        }
+                        _ => Step::Close,
+                    },
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *sel == 1 => {
+                        *format_idx = 1 - *format_idx;
+                        set_archive_extension(input, cursor, *format_idx);
+                        Step::Stay
+                    }
+                    KeyCode::Left if *sel == 0 => {
+                        *cursor = prev_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Right if *sel == 0 => {
+                        *cursor = next_char_idx(input, *cursor);
+                        Step::Stay
+                    }
+                    KeyCode::Home if *sel == 0 => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::End if *sel == 0 => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('a') if ctrl && *sel == 0 => {
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Char('e') if ctrl && *sel == 0 => {
+                        *cursor = input.len();
+                        Step::Stay
+                    }
+                    KeyCode::Char('u') if ctrl && *sel == 0 => {
+                        input.drain(..*cursor);
+                        *cursor = 0;
+                        Step::Stay
+                    }
+                    KeyCode::Backspace if *sel == 0 => {
+                        if *cursor > 0 {
+                            let prev = prev_char_idx(input, *cursor);
+                            input.drain(prev..*cursor);
+                            *cursor = prev;
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Delete if *sel == 0 => {
+                        if *cursor < input.len() {
+                            let next = next_char_idx(input, *cursor);
+                            input.drain(*cursor..next);
+                        }
+                        Step::Stay
+                    }
+                    KeyCode::Char(c) if *sel == 0 && !ctrl && !alt => {
+                        input.insert(*cursor, c);
+                        *cursor += c.len_utf8();
+                        Step::Stay
+                    }
+                    _ => Step::Stay,
+                },
+            }
+        };
+        match step {
+            Step::Stay => {}
+            Step::Close => self.branch_menu = None,
+            Step::Confirm => self.branch_menu_confirm(),
+            Step::Act(idx) => self.branch_menu_act(idx),
+        }
+    }
+
+    fn branches_dropdown_key(&mut self, k: KeyEvent) {
+        enum DropAct {
+            None,
+            Close,
+            All,
+            Current,
+            Toggle(String),
+        }
+        let act = {
+            let Some(dd) = self.branches_dropdown.as_mut() else { return };
+            let View::GitGraph(st) = &self.view else {
+                self.branches_dropdown = None;
+                return;
+            };
+            let total = 2 + st.available_refs.len();
+            match k.code {
+                KeyCode::Esc => DropAct::Close,
+                KeyCode::Up | KeyCode::BackTab => {
+                    dd.sel = (dd.sel + total - 1) % total;
+                    dd.snap = true;
+                    DropAct::None
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    dd.sel = (dd.sel + 1) % total;
+                    dd.snap = true;
+                    DropAct::None
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if dd.sel == 0 {
+                        DropAct::All
+                    } else if dd.sel == 1 {
+                        DropAct::Current
+                    } else if let Some(r) = st.available_refs.get(dd.sel - 2) {
+                        DropAct::Toggle(r.name.clone())
+                    } else {
+                        DropAct::None
+                    }
+                }
+                _ => DropAct::None,
+            }
+        };
+        match act {
+            DropAct::None => {}
+            DropAct::Close => self.branches_dropdown = None,
+            DropAct::All => self.click(Hit::GraphBranchFilterAll, 0, 0),
+            DropAct::Current => self.click(Hit::GraphBranchFilterCurrent, 0, 0),
+            DropAct::Toggle(name) => self.toggle_branch_filter(&name),
+        }
+    }
+
     /// Project the usage view scopes to: the focused room's repo, else cwd's.
     pub fn usage_project(&self) -> String {
         let dir = self.focused().map(|t| t.meta.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
@@ -8103,9 +9335,12 @@ impl App {
         if let Some((r, _)) = self.menu_rows.iter().find(|(r, _)| inside(r)) {
             return Some(*r);
         }
+        if self.image_popup.is_some() {
+            return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseImagePopup)).map(|(r, _)| *r);
+        }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_))).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard)).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -8134,6 +9369,31 @@ impl App {
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
             }
+            Event::Paste(s) if self.branch_menu.as_ref().is_some_and(|m| matches!(m.mode, BranchMenuMode::Rename { .. } | BranchMenuMode::Archive { .. })) => {
+                let clean = s.trim().replace(['\r', '\n'], "");
+                if let Some(m) = self.branch_menu.as_mut() {
+                    match &mut m.mode {
+                        BranchMenuMode::Rename { input, cursor } => {
+                            input.insert_str(*cursor, &clean);
+                            *cursor += clean.len();
+                        }
+                        BranchMenuMode::Archive { input, cursor, sel, .. } => {
+                            *sel = 0;
+                            input.insert_str(*cursor, &clean);
+                            *cursor += clean.len();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Paste(s) if self.workspace_view_open() => {
+                if let View::GitGraph(st) = &mut self.view && st.searching {
+                    st.query.push_str(&s.replace(['\r', '\n'], " "));
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                    self.load_graph_detail();
+                }
+            }
             Event::Paste(s) if s.is_empty() && crate::attachment::NATIVE => self.request_attachment(true),
             Event::Paste(s) => self.paste_text(&s),
             Event::Mouse(m) => {
@@ -8158,6 +9418,25 @@ impl App {
                     return;
                 }
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+                if self.image_popup.is_some() {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let on_close = self.hits.iter().rev().any(|(r, h)| matches!(h, Hit::CloseImagePopup) && hit(r));
+                            let outside = self.image_popup.as_ref().and_then(|p| p.area).is_some_and(|r| !hit(&r));
+                            if on_close || outside {
+                                self.image_popup = None;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            if self.image_popup.as_ref().and_then(|p| p.area).is_some_and(|r| !hit(&r)) {
+                                self.image_popup = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
                 match (m.kind, on_menu) {
                     (MouseEventKind::Drag(MouseButton::Left), Some(k)) if k >= menu::EFFORT => {
@@ -8192,6 +9471,12 @@ impl App {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         self.clear_selection();
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                        if let Some(dd) = self.branches_dropdown.as_mut()
+                            && dd.area.as_ref().is_some_and(hit)
+                        {
+                            dd.scroll = dd.scroll.saturating_add_signed(-d);
+                            return;
+                        }
                         if self.menu.is_none() && self.side_list.as_ref().is_some_and(hit) {
                             self.scroll_sidebar(-d);
                             return;
@@ -8237,13 +9522,9 @@ impl App {
                             self.dirty = true;
                             return;
                         }
-                        if let Some((x, width, compact)) = self.resizing {
+                        if let Some((x, width)) = self.resizing {
                             let left = m.column.saturating_sub(x);
-                            if compact {
-                                self.workspace_list_width = Some(width.saturating_sub(left.saturating_add(1)).clamp(26, (width / 2).max(26)));
-                            } else {
-                                self.split_percent = ((left as u32 * 100 / width.max(1) as u32) as u16).clamp(30, 70);
-                            }
+                            self.split_percent = ((left as u32 * 100 / width.max(1) as u32) as u16).clamp(30, 70);
                             self.dirty = true;
                             return;
                         }
@@ -8295,10 +9576,20 @@ impl App {
                         return;
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
-                        // Right-click a room: its menu, where you clicked.
                         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
                             return;
                         }
+                        if matches!(self.view, View::GitGraph(_))
+                            && let Some(gref) = self.hits.iter().rev().find_map(|(r, h)| match h {
+                                Hit::GraphRef(gref) if hit(r) => Some(gref.clone()),
+                                _ => None,
+                            })
+                        {
+                            self.open_branch_menu(gref, m.column, m.row);
+                            return;
+                        }
+                        self.branch_menu = None;
+                        self.branches_dropdown = None;
                         let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
                             .or_else(|| self.hits.iter().rev().find_map(|(r, h)| match h {
                                 Hit::Focus(i) if hit(r) => Some(*i),
@@ -8311,6 +9602,29 @@ impl App {
                             }
                             _ => None,
                         };
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.branch_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(h @ (Hit::GraphBranchAct(_)
+                                | Hit::GraphBranchModalOpt(_)
+                                | Hit::GraphBranchModalConfirm
+                                | Hit::GraphBranchModalCancel
+                                | Hit::GraphBranchModalCard)) => {
+                                self.click(h, m.column, m.row);
+                            }
+                            _ => self.branch_menu = None,
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.branches_dropdown.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(h @ (Hit::GraphBranchFilterAll
+                                | Hit::GraphBranchFilterCurrent
+                                | Hit::GraphBranchFilterToggle(_))) => {
+                                self.click(h, m.column, m.row);
+                            }
+                            Some(Hit::GraphBranchesMenu) => self.branches_dropdown = None,
+                            _ => self.branches_dropdown = None,
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Left) if self.room_menu.is_some() => {
                         match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
@@ -8383,6 +9697,9 @@ impl App {
     }
 
     fn request_attachment(&mut self, paste: bool) {
+        if self.focused().is_some_and(|t| t.meta.research) {
+            return self.say("Research uses public sources; paste a public URL instead");
+        }
         if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
             || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
             || self.focused().is_some_and(|t| t.meta.lane.is_some())
@@ -8477,7 +9794,30 @@ impl App {
 
     /// Attach files to the next message. The first document among them opens in the
     /// Docs reader too, so you can look at what you are asking about.
+    pub fn open_image_popup(&mut self, path: &str) {
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.focused().map(|t| t.meta.cwd.join(p)).unwrap_or_else(|| self.cwd.join(p))
+        };
+        let name = full.file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string();
+        let under = match self.pal.wall {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [23, 24, 27],
+        };
+        let res = crate::explorer::load_picture(&full, under);
+        self.image_popup = Some(ImagePopup {
+            name,
+            area: None,
+            res,
+        });
+    }
+
     pub fn attach_files(&mut self, files: Vec<String>) {
+        if self.focused().is_some_and(|t| t.meta.research) {
+            return self.say("Research uses public sources; paste a public URL instead");
+        }
         let files: Vec<String> = files.into_iter().filter(|f| !self.attach.contains(f)).collect();
         if files.is_empty() {
             return;
@@ -8506,8 +9846,19 @@ impl App {
 
     fn scroll(&mut self, d: isize) {
         self.clear_selection();
+        let ptr = self.pointer;
         match &mut self.view {
             View::Diff { scroll, .. } | View::Usage { scroll, .. } | View::Todo { scroll, .. } | View::Worktrees { scroll, .. } => *scroll = (*scroll as isize - d).max(0) as usize,
+            View::GitGraph(st) => {
+                let in_rect = |r: Option<Rect>| r.is_some_and(|r| ptr.is_some_and(|p| r.contains(p.into())));
+                if in_rect(st.diff_area) {
+                    st.diff_scroll = (st.diff_scroll as isize - d).max(0) as usize;
+                } else if in_rect(st.files_area) {
+                    st.file_scroll = (st.file_scroll as isize - d).max(0) as usize;
+                } else {
+                    st.list_scroll = (st.list_scroll as isize - d).max(0) as usize;
+                }
+            }
             View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
@@ -8542,11 +9893,29 @@ impl App {
         if self.secret_for.is_some() {
             return self.secret_key(k);
         }
+        if self.image_popup.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.image_popup = None;
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit = true;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.copy_key(k) {
             return;
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.branch_menu.is_some() {
+            return self.branch_menu_key(k);
+        }
+        if self.branches_dropdown.is_some() {
+            return self.branches_dropdown_key(k);
         }
         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
             return self.menu_key(k);
@@ -8592,6 +9961,36 @@ impl App {
             self.quit_armed = None;
         }
 
+        if self.menu.is_none() && ctrl && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
+            && !self.threads.is_empty()
+        {
+            let tabs = WorkspaceTab::ALL;
+            let current = self.workspace_tab().and_then(|tab| tabs.iter().position(|&t| t == tab));
+            let back = k.code == KeyCode::BackTab || k.modifiers.contains(KeyModifiers::SHIFT);
+            let next = current.map_or(0, |i| (i + if back { tabs.len() - 1 } else { 1 }) % tabs.len());
+            self.select_workspace_tab(tabs[next]);
+            return;
+        }
+        if self.workspace_view_open() {
+            if self.menu.is_some() {
+                self.menu_key(k);
+            } else if !(self.files_key(k) || self.diff_key(k) || self.graph_key(k)) && ctrl {
+                match k.code {
+                    KeyCode::Char('k') => self.open_menu(MenuKind::Palette),
+                    KeyCode::Char('f') => self.open_search(None),
+                    KeyCode::Char('d') if matches!(self.view, View::Diff { .. }) => self.select_workspace_tab(WorkspaceTab::Chat),
+                    KeyCode::Char('d') => self.open_diff(),
+                    KeyCode::Char('4' | '\\') => {
+                        self.select_workspace_tab(WorkspaceTab::Chat);
+                        self.open_dock();
+                    }
+                    KeyCode::Char('c') => self.select_workspace_tab(WorkspaceTab::Chat),
+                    _ => {}
+                }
+            }
+            return;
+        }
+
         // Approval capture: plain keys answer the signal.
         let pending = self.focused().is_some_and(|t| t.needs_you());
         if !(pending && !self.deferred) {
@@ -8611,10 +10010,7 @@ impl App {
             if self.todo_key(k) {
                 return;
             }
-            if self.files_key(k) || self.docs_key(k) {
-                return;
-            }
-            if self.diff_key(k) {
+            if self.docs_key(k) {
                 return;
             }
             if self.worktrees_key(k) {
@@ -8625,9 +10021,6 @@ impl App {
                 self.plain_key(k);
             }
             if self.input != before {
-                if let View::Diff { confirm, .. } = &mut self.view {
-                    *confirm = false;
-                }
                 self.slash.sel = 0;
                 self.slash.top = 0;
                 if !self.input.starts_with('/') {
@@ -8672,7 +10065,7 @@ impl App {
             KeyCode::Char('v' | 'V') if ctrl || k.modifiers.contains(KeyModifiers::SUPER) => self.request_attachment(true),
             KeyCode::Char('c') if ctrl => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => match self.view {
-                View::Diff { .. } => self.view = View::Chat,
+                View::Diff { .. } => self.select_workspace_tab(WorkspaceTab::Chat),
                 _ => self.open_diff(),
             },
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab
@@ -8819,7 +10212,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, discover: true };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -8845,9 +10238,16 @@ impl App {
     }
 
     fn open_folders(&mut self, page: Folders) {
+        self.open_folders_at(page, None);
+    }
+
+    fn open_folders_at(&mut self, page: Folders, anchor: Option<Rect>) {
         self.welcome = false;
         self.view = View::Chat;
         self.open_menu(MenuKind::Folders(page));
+        if let Some(m) = self.menu.as_mut() {
+            m.anchor = anchor;
+        }
     }
 
     fn folder_data(&self, page: Folders, query: &str) -> MenuData {
@@ -9326,7 +10726,7 @@ impl App {
             };
             items.push(Item::new(label, "compare execution instructions on one task", Act::Run(command.into())));
         }
-        let acts: [(&str, &str, &str, Act); 27] = [
+        let acts: [(&str, &str, &str, Act); 28] = [
             ("Chat folders…", "organize chats or open a chat in a project", "/folder", Act::Folders(Folders::List)),
             ("Change model…", "pick a model and reasoning level", "^p", Act::OpenModels),
             ("Reasoning effort…", "set or clear this room's reasoning level", "/effort", Act::Complete("/effort ".into())),
@@ -9336,6 +10736,7 @@ impl App {
             ("Evolved skills", "list skills available in this project", "/skills", Act::Run("skills list".into())),
             ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
             ("Worktrees…", "inspect, merge, or prune room worktrees", "/wt", Act::Run("worktrees".into())),
+            ("Git Graph…", "visual commit graph, branches, and commit diffs", "/graph", Act::Run("graph".into())),
             ("Open beside…", "side chat, fork, changes, another room", "^\\", Act::Run("open".into())),
             ("Todo & reminders", "your list; agents can add to it too", "/todo", Act::Run("todo".into())),
             ("Review changes", "diff of this room's work", "^d", Act::Run("diff".into())),
@@ -9376,16 +10777,19 @@ impl App {
                     .dot(crate::scene::preview_color(i as u8))
             })
             .collect();
-        let (weather_desc, weather_dot) = match &self.weather {
-            Some(w) => (format!("live · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now()))),
+        let (weather_desc, weather_dot) = match self.weather.as_ref().filter(|_| self.weather_sync()) {
+            Some(w) => {
+                let status = if unix_now().saturating_sub(w.fetched_at) > WEATHER_REFRESH.as_secs() * 2 { "last known" } else { "live" };
+                (format!("{status} · {}", w.summary()), crate::scene::weather_preview_color(w.to_scene_weather(unix_now())))
+            }
             None => (
-                self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to a city".into()),
+                self.weather_loc.as_ref().map(|p| format!("sync the sky to {p}")).unwrap_or_else(|| "sync the sky to local weather".into()),
                 ratatui::style::Color::Rgb(106, 170, 224),
             ),
         };
         v.push(Item::new("weather", weather_desc, Act::Run("scene weather".into())).dot(weather_dot));
         v.push(Item::new("next", "cycle to the next landscape", Act::Run("scene next".into())));
-        v.push(Item::new("mix", "one landscape per room", Act::Run("scene mix".into())));
+        v.push(Item::new("mix", "one landscape per room · live local sky", Act::Run("scene mix".into())));
         v.push(Item::new("on", "show the backdrop landscape", Act::Run("scene on".into())));
         v.push(Item::new("off", "hide the backdrop landscape", Act::Run("scene off".into())));
         v
@@ -9626,9 +11030,16 @@ impl App {
             KeyCode::Enter => {
                 if let Some(it) = data.items.get(m.sel) {
                     let effort = m.effort.clone();
+                    let anchor = m.anchor;
                     let act = it.act.clone();
                     self.menu = None;
                     self.act(act, effort);
+                    if let Some(next) = self.menu.as_mut()
+                        && matches!(next.kind, MenuKind::Folders(_))
+                        && next.anchor.is_none()
+                    {
+                        next.anchor = anchor;
+                    }
                 }
                 return;
             }
@@ -9946,6 +11357,9 @@ impl App {
         }
         if !same {
             let Some(kind) = self.parse_kind(agent) else { return };
+            if self.focused().is_some_and(|t| t.meta.research) {
+                return self.say("Use /research --agent claude|codex to start research on another agent");
+            }
             if self.threads.is_empty() {
                 self.new_thread_with(kind, model, effort, false, false, None, None);
                 return;
@@ -10246,6 +11660,11 @@ impl App {
         if !crate::integrations::secretish(&text) {
             self.history.push(text.clone());
         }
+        if !text.starts_with('/') && !self.attach.is_empty() && self.focused().is_some_and(|t| t.meta.research) {
+            self.input = text;
+            self.cursor = self.input.len();
+            return self.say("Research is public-web-only; remove local attachments before sending");
+        }
         if let Some(id) = self.replying.take() {
             if !text.starts_with('/') {
                 self.answer_card(id, &text);
@@ -10360,7 +11779,7 @@ impl App {
             Hit::ConnectRefresh => self.refresh_connections(),
             Hit::ConnectLogin => {
                 if let Some((name,true)) = self.connection.and_then(|i| self.installed.get(i)) {
-                    if self.login_cmd(name).is_some() { self.login_request = Some(name.clone()); }
+                    if self.login_cmd(name).is_some() { self.login_request = Some(LoginRequest::Provider(name.clone())); }
                 }
             }
             Hit::ConnectCard(i) => {
@@ -10410,7 +11829,7 @@ impl App {
                     tokio::spawn(async move { let _ = tokio::process::Command::new(opener).arg(url).status().await; });
                 }
             }
-            Hit::ResizePane { x, width, compact } => self.resizing = Some((x, width, compact)),
+            Hit::ResizePane { x, width } => self.resizing = Some((x, width)),
             Hit::Key(k) => self.on_key(k),
             Hit::Stop(i) => {
                 // Only a running turn can be stopped; never fall through to ctrl-c's
@@ -10432,6 +11851,12 @@ impl App {
                 }
             }
             Hit::Type(s) => {
+                if self.workspace_view_open() {
+                    self.select_workspace_tab(WorkspaceTab::Chat);
+                    if !self.input.is_empty() {
+                        return self.say(format!("Draft kept · use {} after finishing it", s.trim()));
+                    }
+                }
                 self.new_open = false;
                 self.welcome = false;
                 self.input = s;
@@ -10444,11 +11869,19 @@ impl App {
                 self.slash(&c)
             }
             Hit::RoomAct(k) => self.room_act(k),
-            Hit::Folders(page) => self.open_folders(page),
+            Hit::Folders(page) => {
+                let pos = ratatui::layout::Position::new(col, row);
+                let anchor = self.hits.iter().rev()
+                    .find_map(|(r, h)| matches!(h, Hit::Folders(p) if *p == page && r.contains(pos)).then_some(*r))
+                    .or_else(|| self.hits.iter().rev().find_map(|(r, h)| matches!(h, Hit::Folders(p) if *p == page).then_some(*r)));
+                self.open_folders_at(page, anchor);
+            }
             Hit::FolderToggle(id) => self.toggle_folder(id),
             Hit::SidebarScroll(d) => self.scroll_sidebar(d),
             Hit::Sidebar => self.side_hidden = !self.side_hidden,
+            Hit::RunSheet => self.sheet_hidden = !self.sheet_hidden,
             Hit::DockNew => self.open_dock(),
+            Hit::WorkspaceTab(tab) => self.select_workspace_tab(tab),
             Hit::DockTab(i) => {
                 if let Some(tab) = self.dock_tabs.get(i).copied() {
                     self.apply_dock(tab);
@@ -10526,6 +11959,10 @@ impl App {
                 self.submit();
             }
             Hit::Focus(i) => self.set_focus(i),
+            Hit::ChatFocus(i) => {
+                self.select_workspace_tab(WorkspaceTab::Chat);
+                self.set_focus(i);
+            }
             Hit::Code { room, block, line, width } => {
                 // Which code block: count runs of code lines up to the click.
                 // Done here, not per frame, so drawing stays O(visible lines).
@@ -10596,6 +12033,8 @@ impl App {
                     self.attach.remove(k);
                 }
             }
+            Hit::PreviewImage(path) => self.open_image_popup(&path),
+            Hit::CloseImagePopup => self.image_popup = None,
             Hit::Unqueue(i) => {
                 if let Some((text, images)) = self.threads.get_mut(i).and_then(|t| t.queue.pop()) {
                     self.set_focus(i);
@@ -10625,7 +12064,6 @@ impl App {
                     self.begin_todo_edit(id);
                 }
             }
-            Hit::OpenChanges => self.open_changes(),
             Hit::RefreshChanges => {
                 if let View::Diff { tid, .. } = self.view {
                     self.refresh_live(tid);
@@ -10706,6 +12144,106 @@ impl App {
             }
             Hit::WorktreePruneOrphaned => self.worktree_prune_orphaned(),
             Hit::WorktreeRefresh => self.refresh_worktrees(),
+            Hit::GraphSelect(idx) => self.select_graph_commit(idx, true),
+            Hit::GraphRef(_) => {}
+            Hit::GraphToggleDetail => {
+                let open = if let View::GitGraph(st) = &mut self.view {
+                    st.detail_open = !st.detail_open;
+                    st.detail_open
+                } else {
+                    false
+                };
+                if open {
+                    self.load_graph_detail();
+                }
+            }
+            Hit::GraphToggleBranches => {
+                self.branches_dropdown = None;
+                self.branch_menu = None;
+                if let View::GitGraph(st) = &mut self.view {
+                    st.all_branches = !st.all_branches;
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                }
+                self.refresh_git_graph();
+            }
+            Hit::GraphBranchesMenu => {
+                self.branch_menu = None;
+                if self.branches_dropdown.is_some() {
+                    self.branches_dropdown = None;
+                } else if matches!(self.view, View::GitGraph(_)) {
+                    let anchor = self.hits.iter().rev().find_map(|(r, h)| {
+                        matches!(h, Hit::GraphBranchesMenu).then_some((r.x, r.bottom()))
+                    }).unwrap_or((col, row + 1));
+                    self.branches_dropdown = Some(BranchesDropdown {
+                        x: anchor.0,
+                        y: anchor.1,
+                        sel: 0,
+                        scroll: 0,
+                        snap: false,
+                        area: None,
+                    });
+                }
+            }
+            Hit::GraphBranchFilterAll => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.all_branches = true;
+                    st.hidden_branches.clear();
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                }
+                self.refresh_git_graph();
+            }
+            Hit::GraphBranchFilterCurrent => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.all_branches = false;
+                    st.sel = 0;
+                    st.list_scroll = 0;
+                }
+                self.refresh_git_graph();
+            }
+            Hit::GraphBranchFilterToggle(name) => self.toggle_branch_filter(&name),
+            Hit::GraphBranchAct(k) => self.branch_menu_act(k),
+            Hit::GraphBranchModalOpt(opt) => self.branch_menu_modal_opt(opt),
+            Hit::GraphBranchModalConfirm => self.branch_menu_confirm(),
+            Hit::GraphBranchModalCancel => self.branch_menu = None,
+            Hit::GraphBranchModalCard => {}
+            Hit::GraphRefresh => self.refresh_git_graph(),
+            Hit::GraphSearch => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.searching = !st.searching;
+                }
+            }
+            Hit::GraphFile(idx) => {
+                if let View::GitGraph(st) = &mut self.view {
+                    st.file_sel = idx;
+                    st.focus = GraphFocus::Files;
+                    st.diff_scroll = 0;
+                }
+            }
+            Hit::GraphJumpHash(hash) => {
+                let found = if let View::GitGraph(st) = &mut self.view {
+                    st.query.clear();
+                    st.commits.iter().position(|c| c.hash == hash)
+                } else {
+                    None
+                };
+                if let Some(idx) = found {
+                    self.select_graph_commit(idx, true);
+                }
+            }
+            Hit::GraphCopyHash => {
+                let copied = if let View::GitGraph(st) = &self.view {
+                    st.detail.as_ref().filter(|d| !d.hash.is_empty()).map(|d| d.hash.clone())
+                } else {
+                    None
+                };
+                if let Some(hash) = copied {
+                    copy_text(&hash);
+                    let short: String = hash.chars().take(7).collect();
+                    self.say(format!("copied {short}"));
+                }
+            }
             Hit::Update => self.start_update(false),
             Hit::Bottom(room) => {
                 if let Some(t) = self.threads.get_mut(room) {
@@ -10959,6 +12497,8 @@ impl App {
         match menu::command(cmd).unwrap_or(cmd) {
             "agent" => self.standing_cmd(&args),
             "connect" => self.connect_cmd(&args),
+            "research" => self.start_research(&rest),
+            "account" => self.account_cmd(&args),
             "folder" => match rest.as_str() {
                 "" => self.open_folders(Folders::List),
                 "new" => self.open_folders(Folders::New),
@@ -11133,6 +12673,7 @@ impl App {
             "archived" => self.open_archived(),
             "search" => self.open_search((!rest.is_empty()).then_some(rest.as_str())),
             "worktrees" => self.open_worktrees(),
+            "graph" | "gitgraph" => self.open_git_graph(),
             "night" => self.pal = Pal::night(),
             "day" => self.pal = Pal::day(),
             "scene" => {
@@ -11140,13 +12681,13 @@ impl App {
                 let list = crate::scene::names().collect::<Vec<_>>().join(", ");
                 if arg.is_empty() {
                     self.set_scene(!self.scenery, self.scene_pin);
-                    if self.scenery && self.weather_sync && self.weather.is_none() {
+                    if self.scenery && self.weather_sync() && self.weather.is_none() {
                         self.refresh_weather(false);
                     }
                     self.say(if self.scenery { "landscape on" } else { "landscape off" });
                 } else if arg == "on" {
                     self.set_scene(true, self.scene_pin);
-                    if self.weather_sync && self.weather.is_none() {
+                    if self.weather_sync() && self.weather.is_none() {
                         self.refresh_weather(false);
                     }
                     self.say("landscape on");
@@ -11155,36 +12696,28 @@ impl App {
                     self.say("landscape off");
                 } else if arg == "weather" || arg.starts_with("weather ") {
                     let loc = arg.strip_prefix("weather").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                    if loc.is_none() && self.weather.is_none() && self.weather_loc.is_none() {
-                        self.say("name a place: /scene weather <city>");
-                    } else {
-                        if loc.is_some() && loc != self.weather_loc {
-                            self.weather_loc = loc;
-                            self.weather = None;
-                            self.weather_at = None;
-                        }
-                        self.weather_sync = true;
-                        self.set_scene(true, None);
+                    if loc.is_some() && loc != self.weather_loc {
+                        self.weather_loc = loc;
+                        self.weather = None;
                         self.weather_at = None;
-                        self.refresh_weather(true);
-                        if let Some(w) = &self.weather {
-                            self.say(format!("weather: {}", w.summary()));
-                        } else if let Some(place) = &self.weather_loc {
-                            self.say(format!("syncing weather for {place}…"));
-                        }
+                    }
+                    let pin = self.scene_pin.filter(|&v| crate::scene::is_landscape(v));
+                    self.set_scene(true, pin);
+                    self.refresh_weather(true);
+                    if let Some(place) = &self.weather_loc {
+                        self.say(format!("syncing weather for {place}…"));
+                    } else {
+                        self.say("syncing local weather…");
                     }
                 } else if arg == "next" {
                     self.tick_look();
                     let next = crate::scene::next_variant(self.look.variant);
-                    self.weather_sync = false;
                     self.set_scene(true, Some(next));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(next)));
                 } else if arg == "mix" || arg == "auto" {
-                    self.weather_sync = false;
                     self.set_scene(true, None);
-                    self.say("each room gets its own landscape");
+                    self.say("each room gets its own landscape with live local weather");
                 } else if let Some(v) = crate::scene::by_name(arg) {
-                    self.weather_sync = false;
                     self.set_scene(true, Some(v));
                     self.say(format!("landscape: {} in every room (/scene mix to vary again)", crate::scene::name(v)));
                 } else {
@@ -11889,6 +13422,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -12035,6 +13569,8 @@ mod tests {
             quit: false,
             quit_armed: None,
             view: View::Chat,
+            parked_diff: Vec::new(),
+            parked_graph: Vec::new(),
             deferred: false,
             flash: None,
             next_id: 1,
@@ -12078,7 +13614,6 @@ mod tests {
             pointer: None,
             scene_pin: None,
             scenery: false,
-            weather_sync: false,
             weather: None,
             weather_loc: None,
             weather_at: None,
@@ -12089,7 +13624,6 @@ mod tests {
             scene_fade: None,
             video: None,
             split_percent: 50,
-            workspace_list_width: None,
             resizing: None,
             drag: None,
             doc_drag: None,
@@ -12117,7 +13651,11 @@ mod tests {
             entrance_at: None,
             rekindle_at: None,
             side_hidden: false,
+            sheet_hidden: true,
             room_menu: None,
+            branch_menu: None,
+            branches_dropdown: None,
+            image_popup: None,
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -12229,6 +13767,42 @@ mod tests {
     }
 
     #[test]
+    fn agy_account_reload_preserves_the_room_and_leaves_other_agents_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.sock = Some(tmp.path().join("test.sock"));
+        let (agy_tx, agy_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (other_tx, other_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut meta = test_meta(1, "Antigravity room", None, None);
+        meta.cwd = tmp.path().to_path_buf();
+        meta.kind = Kind::Agy;
+        meta.session = Some("saved-session".into());
+        let mut agy = Thread::new(meta, vec![Block::User("Keep my task".into())], true);
+        agy.tx = Some(agy_tx);
+        agy.resumable = true;
+        agy.busy = true;
+        let generation = agy.generation;
+        let mut other = Thread::new(test_meta(2, "Other agent", None, None), Vec::new(), true);
+        other.tx = Some(other_tx);
+        other.busy = true;
+        app.threads = vec![agy, other];
+
+        app.slash("account agy reload");
+        assert!(app.threads[0].tx.is_some());
+        assert!(app.flash.as_ref().unwrap().0.contains("still working"));
+
+        app.threads[0].busy = false;
+        app.slash("account agy reload");
+        assert!(agy_rx.is_closed());
+        assert!(!other_rx.is_closed());
+        assert!(app.threads[1].busy);
+        assert!(app.threads[0].asleep);
+        app.on_msg(Msg::Routed(1, generation, AgentEvent::Notice("stale process".into())));
+        assert!(matches!(app.threads[0].blocks.as_slice(), [Block::User(s)] if s == "Keep my task"));
+        assert_eq!(app.prepare_spec(0).resume.as_deref(), Some("saved-session"));
+    }
+
+    #[test]
     fn resolves_preset_and_custom_login_commands() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -12299,6 +13873,7 @@ mod tests {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -12381,6 +13956,7 @@ mod tests {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -12795,28 +14371,26 @@ index 111..222 100644
             nav: false,
         };
 
-        // Typing normal text ("so", "x", "yes") goes straight to the composer, never staging/discarding.
+        app.input = "unsent draft".into();
+        app.cursor = app.input.len();
         for ch in ['s', 'o', ' ', 'x', 'y', 'e', 's'] {
             app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        assert_eq!(app.input, "so xyes");
+        assert_eq!(app.input, "unsent draft");
         assert!(matches!(app.view, View::Diff { sel: 0, confirm: false, nav: false, .. }));
-
-        app.input.clear();
-        app.cursor = 0;
 
         // Down selects the hunk (index 1) even before entering nav mode.
         app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: false, .. }));
 
-        // Alt-x arms discard from composer mode, and typing 'y' writes to composer & clears confirm.
+        // Alt-x arms discard even with shortcuts off, but plain 'y' cannot confirm it.
         app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
         assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, nav: false, .. }));
         app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert_eq!(app.input, "y");
+        assert_eq!(app.input, "unsent draft");
+        assert!(matches!(app.view, View::Diff { sel: 1, confirm: true, nav: false, .. }));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.view, View::Diff { sel: 1, confirm: false, nav: false, .. }));
-        app.input.clear();
-        app.cursor = 0;
 
         // Tab toggles explicit diff-navigation mode.
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -12844,6 +14418,7 @@ index 111..222 100644
         app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.view, View::Chat));
+        assert!(app.input.starts_with("unsent draft\n"));
         assert!(app.input.contains("In `foo.rs`:"));
         assert!(app.input.contains("```diff\n@@ -1,2 +1,3 @@\n a\n+b\n c\n```"));
         assert_eq!(app.cursor, app.input.len());
@@ -12901,6 +14476,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -13039,6 +14615,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -13096,6 +14673,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -13217,6 +14795,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -13283,6 +14862,55 @@ index 111..222 100644
             std::fs::canonicalize(&repo).unwrap()
         );
         assert_eq!(app.threads[0].meta.branch.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn research_room_persists_and_refuses_coding_tools_and_approvals() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.input = "/resea".into();
+        let menu = app.slash_data();
+        assert!(menu.items.iter().any(|it| it.label == "/research" && matches!(&it.act, Act::Complete(s) if s == "/research ")));
+        app.slash("research");
+        assert!(app.flash.as_ref().unwrap().0.starts_with("Use /research"));
+        assert!(app.threads.is_empty());
+
+        app.input.clear();
+        let i = app.create_thread(Kind::Codex, None, None, false, false, None, None, Some("Compare the releases"));
+        let id = app.threads[i].meta.id;
+        assert_eq!(app.threads[i].meta.title, "Research: Compare the releases");
+        assert!(!app.threads[i].meta.delegate);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[i].tx = Some(cmd_tx);
+        app.send_prompt(i, "Compare the releases".into(), Vec::new());
+        assert!(matches!(cmd_rx.try_recv().unwrap(), Cmd::Prompt { text, images } if text == "Compare the releases" && images.is_empty()));
+
+        let spec = app.prepare_spec(i);
+        assert!(spec.research && spec.link.is_empty() && spec.harness.is_none());
+        assert!(!spec.full && !spec.orchestrate && !spec.python && !spec.native);
+
+        app.set_auto(i, true);
+        app.toggle_python();
+        app.toggle_native();
+        app.start_drive("evaluate check: touch forbidden", false);
+        assert!(!app.threads[i].meta.auto && !app.threads[i].meta.python && !app.threads[i].meta.native);
+        assert!(app.threads[i].meta.drive.is_none());
+        let (reply, denied) = tokio::sync::oneshot::channel();
+        app.tool_call(&json!({"op":"write","room":id,"path":"forbidden","text":"no"}), reply);
+        assert!(denied.await.unwrap()["error"].as_str().unwrap().contains("public-web"));
+        app.on_agent(id, AgentEvent::Approval(ApprovalReq {
+            token: json!("test"), title: "write a file".into(), detail: String::new(),
+            choices: vec![Choice {key: 'n', label: "deny".into(), value: json!(false)}],
+            allow: Some(json!(true)),
+        }));
+        assert!(matches!(cmd_rx.try_recv().unwrap(), Cmd::Answer { value, .. } if value == json!(false)));
+        assert!(app.threads[i].approvals.is_empty());
+
+        let mut store = Store::at(tmp.path().join("research-test.db")).unwrap();
+        let room = &app.threads[i];
+        store.save_at(&room.meta, &room.blocks, Some(0), 100).unwrap();
+        assert!(store.load_room(id).unwrap()[0].0.research);
     }
 
     #[test]
@@ -13363,6 +14991,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -13403,6 +15032,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -14369,7 +15999,7 @@ index 111..222 100644
 
         app.input = "/scene".into();
         let bare = app.slash_data();
-        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea"] {
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "beach", "jungle", "city"] {
             let it = bare.items.iter().find(|it| it.label == name).unwrap_or_else(|| panic!("missing /scene swatch {name}"));
             assert!(it.dot.is_some(), "{name} has no colour");
         }
@@ -14378,7 +16008,7 @@ index 111..222 100644
 
         app.input = "/scene ".into();
         let data = app.slash_data();
-        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "next", "mix", "on", "off"] {
+        for name in ["dusk", "dawn", "ember", "storm", "night", "aurora", "peaks", "dunes", "sea", "beach", "jungle", "city", "next", "mix", "on", "off"] {
             assert!(data.items.iter().any(|it| it.label == name), "missing /scene completion {name}");
         }
 
@@ -14386,7 +16016,7 @@ index 111..222 100644
         assert!(app.scenery);
         assert_eq!(app.scene_pin, crate::scene::by_name("aurora"));
         assert!(app.art_moving());
-        assert!(app.scene_paint().is_some());
+        assert!(app.scene_paint(None).is_some());
 
         app.slash("scene next");
         assert_eq!(app.scene_pin, crate::scene::by_name("peaks"));
@@ -14400,7 +16030,7 @@ index 111..222 100644
         app.slash("scene off");
         assert!(!app.scenery);
         assert!(app.art_moving());
-        assert!(app.scene_paint().is_some());
+        assert!(app.scene_paint(None).is_some());
 
         app.slash("scene on");
         assert!(app.scenery);
@@ -14412,12 +16042,11 @@ index 111..222 100644
         assert!(app.animating());
     }
 
-    #[test]
-    fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
+    #[tokio::test]
+    async fn weather_sync_drives_look_and_scene_menu_and_overrides_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
         app.scenery = true;
-        app.weather_sync = true;
         app.motion_ok = true;
 
         let live = crate::weather::LiveWeather {
@@ -14442,7 +16071,12 @@ index 111..222 100644
             sunset_secs: 17 * 3600,
             fetched_at: unix_now(),
         };
-        app.on_msg(Msg::Weather(Ok(live)));
+        app.weather_loc = Some("Binghamton".into());
+        app.weather_in_flight = true;
+        app.on_msg(Msg::Weather { query: None, result: Ok(live.clone()) });
+        assert!(app.weather.is_none(), "an obsolete request cannot populate the location cache");
+        assert_eq!(app.weather_refresh_in(), Some(Duration::ZERO));
+        app.on_msg(Msg::Weather { query: app.weather_loc.clone(), result: Ok(live) });
         assert!(app.look.weather.is_some());
         assert!(app.look.weather.unwrap().rain_intensity > 0.5);
 
@@ -14454,13 +16088,47 @@ index 111..222 100644
         assert!(weather_item.dot.is_some());
 
         app.slash("scene aurora");
-        assert!(!app.weather_sync);
+        assert!(!app.weather_sync());
         assert!(app.look.weather.is_none());
 
         app.slash("scene weather");
-        assert!(app.weather_sync);
+        assert!(app.weather_sync());
         assert!(app.scene_pin.is_none());
         assert!(app.look.weather.is_some());
+
+        app.motion_ok = false;
+        app.scene_fade = None;
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "Left", None, None), Vec::new(), true));
+        app.threads.push(Thread::new(test_meta(2, "Right", None, None), Vec::new(), true));
+        app.threads[1].shown = 12.0;
+        app.tick_look();
+        let (left, _) = app.scene_paint(Some(0)).unwrap();
+        let (right, _) = app.scene_paint(Some(1)).unwrap();
+        assert_ne!(left.variant, right.variant);
+        assert_eq!(left.weather, right.weather);
+        assert_eq!(right.pan, 12.0);
+        app.slash("scene city");
+        let (pinned, _) = app.scene_paint(Some(0)).unwrap();
+        assert_eq!(crate::scene::name(pinned.variant), "city");
+        assert!(pinned.weather.is_some());
+        app.slash("scene mix");
+        assert_eq!(app.scene_paint(Some(0)).unwrap().0.variant, left.variant);
+        assert!(app.look.weather.is_some());
+        app.weather_at = Some(Instant::now() - WEATHER_REFRESH);
+        assert_eq!(app.weather_refresh_in(), Some(Duration::ZERO));
+        app.slash("scene off");
+        assert_eq!(app.weather_refresh_in(), None);
+        assert!(app.scene_paint(Some(0)).is_none());
+
+        let default_app = App::new(Pal::night(), tmp.path().to_path_buf(), tx_unused(), None);
+        if std::env::var_os("KILN_SCENE").is_none() {
+            assert!(default_app.weather_sync());
+        }
+    }
+
+    fn tx_unused() -> tokio::sync::mpsc::UnboundedSender<Msg> {
+        tokio::sync::mpsc::unbounded_channel().0
     }
 
     #[test]
@@ -14618,15 +16286,136 @@ index 111..222 100644
     }
 
     #[tokio::test]
-    async fn opening_todo_then_diff_keeps_both_tabs() {
+    async fn workspace_diff_does_not_replace_dock_tabs() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, _rx) = test_app(tmp.path().to_path_buf());
         app.new_thread(Kind::Claude, None, false, false, None);
         app.open_todo();
         app.open_diff();
-        assert!(app.dock_tabs.contains(&DockTab::Todo));
-        assert!(app.dock_tabs.contains(&DockTab::Diff));
-        assert!(matches!(app.view, View::Diff { .. }));
+        assert_eq!(app.dock_tabs, [DockTab::Todo]);
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::Changes));
+    }
+
+    #[tokio::test]
+    async fn workspace_tabs_follow_the_focused_room_and_keep_its_draft() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"])
+            .current_dir(project.path()).status().unwrap().success());
+        let (mut app, _rx) = test_app(project.path().to_path_buf());
+        let mut first = test_meta(1, "First room", None, None);
+        first.cwd = project.path().to_path_buf();
+        let mut second = test_meta(2, "Other room", None, None);
+        second.cwd = other.path().to_path_buf();
+        app.threads.push(Thread::new(first, vec![Block::User("first".into())], true));
+        app.threads.push(Thread::new(second, vec![Block::User("second".into())], true));
+        app.welcome = false;
+        app.input = "draft for the first room".into();
+        app.cursor = app.input.len();
+
+        let forward = KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL);
+        let back = KeyEvent::new(KeyCode::BackTab, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        app.on_key(forward);
+        let View::GitGraph(st) = &mut app.view else { panic!("expected Git Graph") };
+        assert!(st.repo.is_some());
+        st.query = "keep this filter".into();
+        app.on_key(forward);
+        assert!(matches!(app.view, View::Diff { tid: 1, .. }));
+        app.on_key(back);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.query == "keep this filter"));
+        app.on_key(back);
+        assert!(matches!(app.view, View::Chat));
+        assert_eq!(app.input, "draft for the first room");
+
+        app.set_focus(1);
+        app.on_key(forward);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.repo.is_none() && st.query.is_empty()));
+        app.on_key(forward);
+        assert!(matches!(app.view, View::Diff { tid: 2, .. }));
+        app.on_key(forward);
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::Files));
+        assert_eq!(app.explorer.root, other.path());
+        app.on_key(forward);
+        assert!(matches!(app.view, View::Chat));
+        assert!(app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn git_graph_keeps_each_room_and_a_filtered_refresh_keeps_the_row() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"])
+            .current_dir(project.path()).status().unwrap().success());
+        let (mut app, _rx) = test_app(project.path().to_path_buf());
+        let mut first = test_meta(1, "First room", None, None);
+        first.cwd = project.path().to_path_buf();
+        let mut second = test_meta(2, "Other room", None, None);
+        second.cwd = other.path().to_path_buf();
+        app.threads.push(Thread::new(first, vec![Block::User("first".into())], true));
+        app.threads.push(Thread::new(second, vec![Block::User("second".into())], true));
+        app.welcome = false;
+
+        app.open_git_graph();
+        let repo = match &app.view {
+            View::GitGraph(st) => st.repo.clone().unwrap(),
+            _ => panic!("expected Git Graph"),
+        };
+        if let View::GitGraph(st) = &mut app.view {
+            st.query = "keep this filter".into();
+            st.detail_open = false;
+        }
+        app.set_focus(1);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.repo.is_none() && st.query.is_empty()));
+        app.set_focus(0);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.query == "keep this filter" && st.repo.as_ref() == Some(&repo)));
+
+        app.select_workspace_tab(WorkspaceTab::Chat);
+        app.set_focus(1);
+        app.open_git_graph();
+        assert!(matches!(&app.view, View::GitGraph(st) if st.repo.is_none() && st.query.is_empty()));
+        app.set_focus(0);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.query == "keep this filter"));
+
+        let commit = |hash: &str, subject: &str| crate::git::GraphCommit {
+            hash: hash.into(),
+            short: hash.chars().take(7).collect(),
+            parents: Vec::new(),
+            refs: Vec::new(),
+            author: "Ada".into(),
+            email: String::new(),
+            time: 1,
+            subject: subject.into(),
+            uncommitted: 0,
+        };
+        if let View::GitGraph(st) = &mut app.view {
+            st.query = "keep".into();
+            st.detail_open = false;
+            st.commits = vec![
+                commit("aaa1111", "other"),
+                commit("bbb2222", "keep first"),
+                commit("ccc3333", "else"),
+                commit("ddd4444", "keep second"),
+            ];
+            st.sel = 1;
+            assert_eq!(st.filtered_commits(), vec![1, 3]);
+        }
+        let mut refreshed = vec![commit("www0000", "working tree")];
+        refreshed.extend([
+            commit("aaa1111", "other"),
+            commit("bbb2222", "keep first"),
+            commit("ccc3333", "else"),
+            commit("ddd4444", "keep second"),
+        ]);
+        app.on_msg(Msg::GitGraph {
+            repo,
+            all_branches: true,
+            hidden: std::collections::BTreeSet::new(),
+            res: Ok((refreshed, Vec::new(), Vec::new())),
+        });
+        let View::GitGraph(st) = &app.view else { panic!("graph") };
+        assert_eq!(st.filtered_commits(), vec![2, 4]);
+        assert_eq!(st.sel, 1);
+        assert_eq!(st.commits[st.filtered_commits()[st.sel]].hash, "ddd4444");
     }
 
     #[test]
@@ -14719,6 +16508,172 @@ index 111..222 100644
         };
         app.set_focus(2);
         assert!(matches!(app.view, View::Worktrees { repo: None, sel: 0, scroll: 0, .. }));
+
+        app.open_git_graph();
+        assert!(matches!(app.view, View::GitGraph(_)));
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::GitGraph));
+        if let View::GitGraph(st) = &mut app.view {
+            st.commits = vec![
+                crate::git::GraphCommit {
+                    hash: "aaaaaaa1111111".into(),
+                    short: "aaaaaaa".into(),
+                    parents: vec!["bbbbbbb2222222".into()],
+                    refs: Vec::new(),
+                    author: "Alice".into(),
+                    email: "alice@example.com".into(),
+                    time: 100,
+                    subject: "first change".into(),
+                    uncommitted: 0,
+                },
+                crate::git::GraphCommit {
+                    hash: "bbbbbbb2222222".into(),
+                    short: "bbbbbbb".into(),
+                    parents: Vec::new(),
+                    refs: Vec::new(),
+                    author: "Bob".into(),
+                    email: "bob@example.com".into(),
+                    time: 50,
+                    subject: "second change".into(),
+                    uncommitted: 0,
+                },
+            ];
+            st.query = "alice".into();
+            assert_eq!(st.filtered_commits(), vec![0]);
+            st.query.clear();
+        }
+        app.click(Hit::GraphJumpHash("bbbbbbb2222222".into()), 0, 0);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.sel == 1));
+    }
+
+    #[tokio::test]
+    async fn auto_answer_approves_silently_without_notice_spam() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), PathBuf::from("/tmp"), tx, None);
+        let mut meta = test_meta(1, "Auto", None, None);
+        meta.kind = Kind::Agy;
+        meta.auto = true;
+        let mut t = Thread::new(meta, Vec::new(), true);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        app.threads.push(t);
+        let req = ApprovalReq {
+            token: serde_json::json!(42),
+            title: "antigravity wants to mcp tool edit · kiln".into(),
+            detail: "src/app.rs".into(),
+            choices: vec![Choice { key: 'y', label: "allow".into(), value: serde_json::json!(true) }],
+            allow: Some(serde_json::json!("allow_once")),
+        };
+        app.on_agent(1, AgentEvent::Approval(req));
+        assert!(app.threads[0].blocks.is_empty());
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Answer { token, value }) if token == serde_json::json!(42) && value == serde_json::json!("allow_once")
+        ));
+    }
+
+    #[test]
+    fn turn_summary_formats_creative_duration_and_tokens() {
+        assert_eq!(format_turn_summary(0, 0.4, 1200, false), "cooked for 0.4s · 1.2k tok");
+        assert_eq!(format_turn_summary(1, 18.0, 640, true), "brewed for 18s · ~640 tok");
+        assert_eq!(format_turn_summary(2, 600.0, 12500, false), "forged for 10m · 12.5k tok");
+        assert_eq!(format_turn_summary(3, 194.0, 0, false), "baked for 3m 14s");
+        assert_eq!(format_turn_summary(4, 3900.0, 50, true), "crafted for 1h 5m · ~50 tok");
+    }
+
+    #[tokio::test]
+    async fn turn_done_appends_summary_notice_across_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let meta = test_meta(1, "Test", None, None);
+        let mut t = Thread::new(meta, Vec::new(), true);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        t.resumable = true;
+        app.threads.push(t);
+
+        app.send_as(0, "explain this".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("All set, here is the summary.".into()));
+        app.on_agent(1, AgentEvent::Spend { cost: 0.0, tokens: Some(1500) });
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected summary notice, got {other:?}"),
+        };
+        assert!(last.contains(" for ") && last.ends_with(" · 1.5k tok"), "{last}");
+
+        app.send_as(0, "second question".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("Done.".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: Some("420 tok out · 1.0s".into()) });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected summary notice, got {other:?}"),
+        };
+        assert!(last.ends_with(" · 420 tok"), "{last}");
+
+        app.send_as(0, "acp turn".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::TextDelta("abcdefgh".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        let last = match app.threads[0].blocks.last() {
+            Some(Block::Notice(s)) => s.clone(),
+            other => panic!("expected estimated notice, got {other:?}"),
+        };
+        assert!(last.ends_with(" · ~2 tok"), "{last}");
+
+        let before = app.threads[0].blocks.len();
+        app.send_as(0, "stop me".into(), Vec::new(), None);
+        app.threads[0].interrupting = true;
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        assert_eq!(app.threads[0].blocks.len(), before + 2);
+        assert!(matches!(app.threads[0].blocks.last(), Some(Block::Notice(s)) if s == "interrupted"));
+    }
+}
+
+const TURN_VERBS: &[&str] = &[
+    "cooked",
+    "brewed",
+    "forged",
+    "baked",
+    "crafted",
+    "simmered",
+    "stewed",
+    "whisked",
+];
+
+fn format_turn_duration(secs: f32) -> String {
+    let secs = secs.max(0.0);
+    if secs < 1.0 {
+        return format!("{:.1}s", secs.max(0.1));
+    }
+    let total = secs.round() as u64;
+    if total < 60 {
+        return format!("{total}s");
+    }
+    if total < 3600 {
+        let (m, s) = (total / 60, total % 60);
+        return if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") };
+    }
+    let (h, m) = (total / 3600, (total % 3600) / 60);
+    if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+}
+
+fn parse_usage_tokens(usage: Option<&str>) -> Option<u64> {
+    let u = usage?.trim();
+    let (num, rest) = u.split_once(' ')?;
+    if !rest.starts_with("tok") {
+        return None;
+    }
+    num.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn format_turn_summary(seed: usize, secs: f32, tokens: u64, estimated: bool) -> String {
+    let verb = TURN_VERBS[seed % TURN_VERBS.len()];
+    let time = format_turn_duration(secs);
+    if tokens > 0 {
+        let prefix = if estimated { "~" } else { "" };
+        format!("{verb} for {time} · {prefix}{} tok", crate::usage::tokens(tokens))
+    } else {
+        format!("{verb} for {time}")
     }
 }
 
@@ -14783,6 +16738,35 @@ fn write_json<T: serde::Serialize>(name: &str, v: &T) {
             let _ = std::fs::rename(tmp, dir.join(name));
         }
     }
+}
+
+fn prev_char_idx(s: &str, at: usize) -> usize {
+    let at = floor_char(s, at);
+    s[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+}
+
+fn next_char_idx(s: &str, at: usize) -> usize {
+    let at = floor_char(s, at);
+    s[at..].chars().next().map_or(s.len(), |c| at + c.len_utf8())
+}
+
+fn set_archive_extension(input: &mut String, cursor: &mut usize, format_idx: usize) {
+    let trimmed = input.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = if lower.ends_with(".tar.gz") {
+        &trimmed[..trimmed.len() - 7]
+    } else if lower.ends_with(".tgz") {
+        &trimmed[..trimmed.len() - 4]
+    } else if lower.ends_with(".zip") {
+        &trimmed[..trimmed.len() - 4]
+    } else if lower.ends_with(".tar") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let ext = if format_idx == 1 { ".tar.gz" } else { ".zip" };
+    *input = format!("{stem}{ext}");
+    *cursor = (*cursor).min(input.len());
 }
 
 /// Byte index at or before `at` that starts a character.
