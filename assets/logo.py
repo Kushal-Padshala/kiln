@@ -1,42 +1,94 @@
-"""Turns the kiln from kiln's entrance animation into the README logo.
+"""Render the README logo from the kiln entrance animation (requires Pillow with WebP).
 
-    KILN_LOGO=/tmp/kl cargo test --release logo -- --ignored
-    python3 assets/logo.py /tmp/kl          # needs Pillow
+    mkdir -p target/kiln-logo
+    KILN_LOGO=target/kiln-logo KILN_LOGO_ANIMATED=1 cargo test --locked entrance::tests::logo -- --ignored
+    python3 assets/logo.py target/kiln-logo --animate
 
-Writes assets/kiln-dark.png (the night kiln) and assets/kiln-light.png (by day).
+Omit KILN_LOGO_ANIMATED and --animate to render the static PNGs instead.
 """
-import struct, sys
+import argparse
+import struct
 from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageFilter
 
-src = Path(sys.argv[1])
-out = Path(__file__).resolve().parent
-WIDTH = 420  # final width in pixels; rendered larger and scaled down
+WIDTH = 420
+FRAMES = 120
+OVERLAP = 18
 
-for name, file in [("night", "kiln-dark.png"), ("day", "kiln-light.png")]:
-    raw = (src / f"{name}.rgba").read_bytes()
+
+def render(src, frame, day, animated=False):
+    raw = (src / f"{frame}.rgba").read_bytes()
     w, h = struct.unpack("<II", raw[:8])
     img = Image.frombytes("RGBA", (w, h), raw[8:])
-    # Embers off the chimney: soft glowing dots.
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    dots = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    glow = Image.new("RGBA", (w, h))
+    dots = Image.new("RGBA", (w, h))
     gd, dd = ImageDraw.Draw(glow), ImageDraw.Draw(dots)
-    for line in (src / f"{name}.sparks").read_text().split("\n"):
-        if not line.strip():
-            continue
+    scale = w / 1200
+    for line in (src / f"{frame}.sparks").read_text().splitlines():
         x, y, r, g, b, a = map(float, line.split())
-        if name == "day":  # pale embers vanish on white: warm them
+        if day:  # pale embers vanish on white: warm them
             r, g, b = r * 0.5 + 0.47, g * 0.5 + 0.22, b * 0.5 + 0.05
-        c = (int(min(r, 1) * 255), int(min(g, 1) * 255), int(min(b, 1) * 255))
-        k = int(255 * min(a, 1.0))
-        gd.ellipse([x - 9, y - 9, x + 9, y + 9], fill=c + (k // 3,))
-        dd.ellipse([x - 3, y - 3, x + 3, y + 3], fill=c + (k,))
-    img = Image.alpha_composite(img, glow.filter(ImageFilter.GaussianBlur(6)))
-    img = Image.alpha_composite(img, dots)
-    # Trim to what was drawn, with a little air.
-    box = img.getchannel("A").point(lambda v: 255 if v > 6 else 0).getbbox()
-    pad = 24
-    img = img.crop((max(box[0] - pad, 0), max(box[1] - pad, 0), min(box[2] + pad, w), min(box[3] + pad, h)))
-    img = img.resize((WIDTH, round(img.height * WIDTH / img.width)), Image.LANCZOS)
-    img.save(out / file, optimize=True)
-    print(file, img.size)
+        if animated:
+            a *= min(1, max(0, y / (36 * scale)))
+        c = tuple(int(min(v, 1) * 255) for v in (r, g, b))
+        k = int(255 * min(a, 1))
+        for draw, radius, alpha in ((gd, 9 * scale, k // 3), (dd, 3 * scale, k)):
+            if alpha:
+                draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=c + (alpha,))
+    img = Image.alpha_composite(img, glow.filter(ImageFilter.GaussianBlur(6 * scale)))
+    return Image.alpha_composite(img, dots)
+
+
+def framing(frames):
+    # Use one crop for the entire loop, so the masonry never shifts as sparks rise.
+    boxes = [img.getchannel("A").point(lambda v: 255 if v > 6 else 0).getbbox() for img in frames]
+    w, h = frames[0].size
+    pad = w // 50
+    return (
+        max(min(b[0] for b in boxes) - pad, 0),
+        max(min(b[1] for b in boxes) - pad, 0),
+        min(max(b[2] for b in boxes) + pad, w),
+        min(max(b[3] for b in boxes) + pad, h),
+    )
+
+
+def scaled(img, box, width=WIDTH):
+    img = img.crop(box)
+    return img.resize((width, round(img.height * width / img.width)), Image.Resampling.LANCZOS)
+
+
+def animate(src, theme, file):
+    frames = [render(src, f"{theme}-{i:03}", theme == "day", animated=True) for i in range(FRAMES + OVERLAP)]
+    box = framing(frames)
+    frames = [scaled(img, box, width=360) for img in frames]
+    # Ease from the tail into the start so the fire keeps moving across the seam.
+    for i in range(OVERLAP):
+        t = i / OVERLAP
+        frames[i] = Image.blend(frames[FRAMES + i], frames[i], t * t * (3 - 2 * t))
+    frames[0].save(
+        file, save_all=True, append_images=frames[1:FRAMES], loop=0,
+        duration=[33, 34, 33] * (FRAMES // 3), quality=80, method=5,
+        allow_mixed=True, minimize_size=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src", type=Path)
+    parser.add_argument("--animate", action="store_true")
+    args = parser.parse_args()
+    out = Path(__file__).resolve().parent
+    for theme, name in (("night", "kiln-dark"), ("day", "kiln-light")):
+        if args.animate:
+            file = out / f"{name}.webp"
+            animate(args.src, theme, file)
+        else:
+            file = out / f"{name}.png"
+            img = render(args.src, theme, theme == "day")
+            scaled(img, framing([img])).save(file, optimize=True)
+        print(file.name)
+
+
+if __name__ == "__main__":
+    main()

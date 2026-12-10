@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Block, Hit, Thread, ToolState, View};
+use crate::app::{App, Block, Hit, Thread, ToolState, View, WorkspaceTab};
 use crate::menu::Folders;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::md;
@@ -58,7 +58,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         if settle < 1.0 {
             fade_cells(f.buffer_mut(), area, pal.ground, settle);
         }
-        if let Some(scene) = app.scene_paint() {
+        if let Some(scene) = app.scene_paint(None) {
             if app.connection.is_none() {
                 // Composer first: the sky fills the screen, the card is glass.
                 let blend = scene.from.map(|from| (from, scene.mix));
@@ -90,19 +90,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
     app.resolve_diff_jump();
-    let workspace = app.workspace_preview();
+    let workspace = match app.workspace_tab() {
+        Some(WorkspaceTab::GitGraph) => Some(Body::GitGraph),
+        Some(WorkspaceTab::Changes) => Some(Body::Diff),
+        Some(WorkspaceTab::Files) => Some(Body::Files),
+        _ => None,
+    };
     let wide = area.width >= WIDE;
     // Two columns need room for two readable transcripts.
-    let two = area.width >= PANEL_MIN && !app.threads.is_empty();
+    let two = area.width >= PANEL_MIN && !app.threads.is_empty() && workspace.is_none();
     let panel = if two { app.panel() } else { None };
     let side_view = two && !matches!(app.view, View::Chat);
     let mut main = area;
+    let mut inline_cards = false;
     if app.side_hidden && !app.threads.is_empty() {
         // Folded away: a slim rail keeps one mark per room and the way back.
         let side = Rect::new(area.x, area.y, 4, area.height);
         draw_rail(f.buffer_mut(), side, app, &pal);
         main = Rect::new(area.x + 4, area.y, area.width - 4, area.height);
-    } else if wide && ((panel.is_none() && (!side_view || workspace.is_some())) || area.width >= 160) {
+    } else if wide && ((panel.is_none() && !side_view) || area.width >= 160) {
         let cw = (area.width / 5).clamp(SIDE_W, 34);
         let side = Rect::new(area.x, area.y, cw, area.height);
         draw_side(f.buffer_mut(), side, app, &pal);
@@ -110,32 +116,40 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if !app.threads.is_empty() || !app.folders.is_empty() {
         draw_strip(f.buffer_mut(), Rect::new(area.x, area.y, area.width, 1), app, &pal);
         main = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-        // No sidebar: the newest card sits above the room, so a decision is never hidden.
-        if area.height >= 20 && matches!(app.view, View::Chat) {
-            let cw = main.width.saturating_sub(4).min(64);
-            let r = Rect::new(main.x + (main.width - cw) / 2, main.y + 1, cw, (main.height / 2).min(12));
-            let end = draw_cards(f.buffer_mut(), r, app, &pal, pal.ground);
-            if end > r.y {
-                main = Rect::new(main.x, end, main.width, main.bottom().saturating_sub(end));
-            }
+        inline_cards = area.height >= 20 && matches!(app.view, View::Chat);
+    }
+    if !app.threads.is_empty() {
+        draw_workspace_tabs(f.buffer_mut(), Rect::new(main.x, main.y, main.width, 1), app, &pal);
+        main.y += 1;
+        main.height -= 1;
+    }
+    // No sidebar: the newest card sits above the room.
+    if inline_cards {
+        let cw = main.width.saturating_sub(4).min(64);
+        let r = Rect::new(main.x + (main.width - cw) / 2, main.y + 1, cw, (main.height / 2).min(12));
+        let end = draw_cards(f.buffer_mut(), r, app, &pal, pal.ground);
+        if end > r.y {
+            main = Rect::new(main.x, end, main.width, main.bottom().saturating_sub(end));
         }
     }
     let toolbar_rows = u16::from(matches!(app.view, View::Chat) && app.threads.is_empty());
     let hint = Rect::new(main.x, main.bottom()-toolbar_rows, main.width, toolbar_rows);
-    let attention = app.threads.iter().enumerate().find(|(i,t)| *i != app.focus && t.needs_you());
+    let attention = app.threads.iter().enumerate().find(|(i,t)| (workspace.is_some() || *i != app.focus) && t.needs_you());
     let notice = app.flash.as_ref().map(|(s,_)| (s.clone(), None))
         .or_else(|| attention.map(|(i,t)| (format!("{} needs you →", t.meta.title), Some(i))));
     let notice_rows = u16::from(notice.is_some() && main.height >= 12);
     if let Some((label, room)) = notice.filter(|_| notice_rows > 0) {
         let line = Rect::new(main.x, main.y, main.width, 1);
         f.buffer_mut().set_string(line.x + 1, line.y, fit(&label, line.width as usize - 2), Style::new().fg(pal.signal));
-        if let Some(i) = room { app.hits.push((line, Hit::Focus(i))); }
+        if let Some(i) = room {
+            app.hits.push((line, if workspace.is_some() { Hit::ChatFocus(i) } else { Hit::Focus(i) }));
+        }
     }
     let mut work = Rect::new(main.x, main.y + notice_rows, main.width, main.height - toolbar_rows - notice_rows);
 
     // A dedicated run sheet makes live state visible alongside the conversation.
     // A user-opened split always has priority over this summary.
-    app.sheet_clock = app.launcher && app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
+    app.sheet_clock = app.focused().is_some_and(|_| !app.threads[app.root_of(app.focus)].procs.is_empty());
     if app.focused().is_some() {
         // First look at a room this session: ask git once what it has changed.
         let r = app.root_of(app.focus);
@@ -147,23 +161,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
-        && !app.launcher && panel.is_none() && app.focused().is_some() && sheet_has_work(app) {
+        && !app.launcher && panel.is_none() && app.focused().is_some() && !app.sheet_hidden && sheet_has_work(app) {
         let width = compact_panel_width(work.width);
         let rail = Rect::new(work.right() - width, work.y, width, work.height);
         work.width -= width;
         draw_run_sheet(f.buffer_mut(), rail, app, &pal);
     }
     let mut cursor = None;
-    if panel.is_some() || side_view {
+    if let Some(body) = workspace {
+        column(f, work, app, &pal, None, body, false);
+    } else if panel.is_some() || side_view {
         // The room on the left, the panel on the right; sides never swap.
-        let lw = left_pane_width(work.width, app.split_percent, workspace, app.workspace_list_width);
+        let lw = (u32::from(work.width) * u32::from(app.split_percent) / 100) as u16;
         let a = Rect::new(work.x, work.y, lw, work.height);
         let b = Rect::new(work.x + lw + 1, work.y, work.width - lw - 1, work.height);
         for y in work.top()..work.bottom() {
             f.buffer_mut().set_string(work.x + lw, y, "│", Style::new().fg(pal.haze).bg(pal.ground));
         }
         app.hits.push((Rect::new(work.x + lw, work.y, 1, work.height), Hit::ResizePane {
-            x: work.x, width: work.width, compact: workspace == Some(false),
+            x: work.x, width: work.width,
         }));
         if work.height > 4 {
             f.buffer_mut().set_string(work.x+lw,work.y+work.height/2,"↔",Style::new().fg(pal.beacon));
@@ -179,8 +195,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let lbody = if panel.is_some() { Body::Room(left, Tabs::Chip) } else { Body::Room(left, Tabs::Lanes) };
         cursor = column(f, a, app, &pal, Some(Some(left)), lbody, true);
         let right = match (side_view, panel.and_then(|p| p.1)) {
-            (true, _) if matches!(app.view, View::Diff { .. }) => column(f, b, app, &pal, None, Body::Diff, true),
-            (true, _) if matches!(app.view, View::Files) => column(f, b, app, &pal, None, Body::Files, true),
             (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
             (true, _) if matches!(app.view, View::Docs { .. }) => column(f, b, app, &pal, None, Body::Docs, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
@@ -199,6 +213,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             View::Todo { .. } => Body::Todo,
             View::Docs { .. } => Body::Docs,
             View::Worktrees { .. } => Body::Worktrees,
+            View::GitGraph(_) => Body::GitGraph,
             _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
             View::Diff { .. } => Body::Diff,
@@ -221,27 +236,35 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if !app.sel_moved && let Some(button) = app.hovered_control() {
         let progress = (app.hover_since.elapsed().as_secs_f32()/0.18).min(1.0);
-        let on_link = !app.launcher && app.panes.first().filter(|(pane, _)| pane.x == work.x)
-            .and_then(|(pane, _)| room_links_area(*pane))
-            .is_some_and(|links| links.contains(Position::new(button.x, button.y)));
         // Sky half-blocks under a highlight would turn into bright bars: flatten them first.
         flatten_sky(f.buffer_mut(), button);
-        if app.menu.is_some() || on_link {
+        if app.menu.is_some() {
             f.buffer_mut().set_style(button, Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
         } else {
             f.buffer_mut().set_style(button, Style::new().fg(pal.ink).bg(mix(pal.wall,pal.beacon,progress*0.24)).add_modifier(Modifier::BOLD));
         }
     }
-    if let Some(c) = cursor {
+    if app.image_popup.is_none()
+        && let Some(c) = cursor
+    {
         f.set_cursor_position(c);
     }
     if app.room_menu.is_some() {
         draw_room_menu(f.buffer_mut(), area, app, &pal);
     }
+    if app.branches_dropdown.is_some() {
+        draw_branches_dropdown(f.buffer_mut(), area, app, &pal);
+    }
+    if app.branch_menu.is_some() {
+        if let Some(c) = draw_branch_menu(f.buffer_mut(), area, app, &pal) {
+            f.set_cursor_position(c);
+        }
+    }
     if app.rekindling() {
         draw_rekindle(f.buffer_mut(), area, &pal, app.rekindle_t());
     }
     draw_video(f.buffer_mut(), area, app, &pal);
+    draw_image_popup(f.buffer_mut(), area, app, &pal);
     draw_update_overlay(f.buffer_mut(), area, app, &pal);
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
@@ -275,17 +298,82 @@ fn compact_panel_width(width: u16) -> u16 {
     (width / 4).clamp(26, 34)
 }
 
-fn left_pane_width(width: u16, split_percent: u16, workspace: Option<bool>, list_width: Option<u16>) -> u16 {
-    let left = (u32::from(width) * u32::from(split_percent) / 100) as u16;
-    let Some(preview) = workspace else { return left };
-    let compact = list_width.unwrap_or_else(|| compact_panel_width(width)).clamp(26, (width / 2).max(26));
-    let right = if preview {
-        // A preview stays noticeably wider even after resizing the file list.
-        width.saturating_sub(left + 1).max(compact + 16).min(width.saturating_sub(31))
-    } else {
-        compact
-    };
-    width.saturating_sub(right + 1)
+fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    let active = app.workspace_tab();
+    let rail = Style::new().bg(mix(pal.ground, pal.wall, 0.60)).fg(pal.dim);
+    buf.set_style(r, rail);
+    let icons = r.width >= 45;
+    let padding = r.width >= 36;
+    let mut x = r.x + u16::from(icons);
+    for tab in WorkspaceTab::ALL {
+        let (icon, name) = match tab {
+            WorkspaceTab::Chat => ("◉", "Chat"),
+            WorkspaceTab::GitGraph => ("⎇", if r.width < 28 { "Graph" } else { "Git Graph" }),
+            WorkspaceTab::Changes => ("Δ", "Changes"),
+            WorkspaceTab::Files => ("▤", "Files"),
+        };
+        let label = if icons { format!(" {icon} {name} ") }
+            else if padding { format!(" {name} ") }
+            else { name.to_string() };
+        let style = if active == Some(tab) {
+            Style::new().bg(mix(pal.wall, pal.beacon, 0.18)).fg(pal.ink)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            rail
+        };
+        let w = label.width() as u16;
+        buf.set_string(x, r.y, label, style);
+        app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(tab)));
+        x += w + 1;
+    }
+    if !app.threads.is_empty() {
+        let i = app.focus.min(app.threads.len() - 1);
+        let cwd = app.threads[i].meta.cwd.clone();
+        let lane_none = app.threads[i].meta.lane.is_none();
+        let drive_none = app.threads[app.root_of(i)].meta.drive.is_none();
+        let project = app.project_for(&cwd);
+        let open = app.todo_open(&project);
+        let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|td| td.id == *id && td.project == project));
+        let run = |cmd: &str| Hit::Run(cmd.into());
+        let todo_lbl = if open > 0 { format!("Todo ({open})") } else { "Todo".to_string() };
+        let panel_lbl = if app.split.is_some() || app.launcher { "Close panel" } else { "Details" };
+        let mut actions: Vec<(String, Hit)> = Vec::new();
+        if lane_none {
+            actions.extend([("Side chat".into(), run("side")), ("Fork".into(), run("fork"))]);
+            if drive_none {
+                actions.extend([("Loop".into(), Hit::Type("/loop ".into())), ("Goal".into(), Hit::Type("/goal ".into()))]);
+            }
+        }
+        actions.push((todo_lbl, run("todo")));
+        if app.sheet_hidden && matches!(app.view, View::Chat) && !app.launcher && app.split.is_none() && sheet_has_work(app) {
+            actions.push(("Activity".into(), Hit::RunSheet));
+        }
+        actions.push((panel_lbl.into(), Hit::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL))));
+        let gap = if r.width >= 96 { 2 } else { 1 };
+        let mut rx = r.right().saturating_sub(1);
+        for (label, hit) in actions.into_iter().rev() {
+            let w = label.width() as u16;
+            if rx < x + w + 1 {
+                break;
+            }
+            rx -= w;
+            let on = match &hit {
+                Hit::Run(cmd) if cmd == "todo" => matches!(app.view, View::Todo { .. }),
+                Hit::Key(k) if k.code == KeyCode::Char('\\') => app.split.is_some() || app.launcher,
+                _ => false,
+            };
+            let st = if ringing && matches!(&hit, Hit::Run(cmd) if cmd == "todo") {
+                rail.fg(pal.signal).add_modifier(Modifier::BOLD)
+            } else if on {
+                rail.fg(pal.beacon).add_modifier(Modifier::BOLD)
+            } else {
+                rail.fg(mix(pal.dim, pal.ink, 0.7))
+            };
+            buf.set_string(rx, r.y, label, st);
+            app.hits.push((Rect::new(rx, r.y, w, 1), hit));
+            rx = rx.saturating_sub(gap);
+        }
+    }
 }
 
 /// The hidden key field: a small sheet over whatever is on screen. Shows only a
@@ -728,7 +816,21 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let tops = app.top();
     let mut order: Vec<(usize, usize)> = tops.iter().map(|&i| (shelf(app, i), i)).collect();
     order.sort_by_key(|&(s, i)| (s, std::cmp::Reverse(app.threads[i].updated), std::cmp::Reverse(app.threads[i].since)));
-    let list_end = r.bottom() - 3;
+    let footer = side_footer_items(app, pal);
+    let footer_rows = {
+        let mut rows_n = 1u16;
+        let mut fx = x;
+        for (lbl, _) in &footer {
+            let lw = lbl.width() as u16;
+            if fx > x && fx + lw > r.x + w {
+                rows_n += 1;
+                fx = x;
+            }
+            fx += lw;
+        }
+        rows_n.min(r.height.saturating_sub(4).max(1))
+    };
+    let list_end = r.bottom().saturating_sub(footer_rows + 1);
     let avail = list_end.saturating_sub(y);
     let names = ["Needs you", "In progress", "Ready to review", "Standing agents", "Conversations"];
     let root = app.root_of(app.focus);
@@ -928,32 +1030,42 @@ fn draw_side(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 
     // Footer: what is everywhere, as buttons.
-    let mut fy = r.bottom() - 2;
-    let open = app.todos.iter().filter(|t| !t.done).count();
-    let spend = app.threads.iter().fold(0.0, |sum, t| sum + t.meta.spend);
-    let dark = pal.ground == Pal::night().ground;
-    let todo_lbl = if open == 1 { " ☐ 1 todo ".to_string() } else { format!(" ☐ {open} todos ") };
-    let items: Vec<(String, Hit)> = vec![
-        (todo_lbl, Hit::Run("todo".into())),
-        (format!(" $ {spend:.2} spent "), Hit::Run("cost".into())),
-        (" ↧ import ".into(), Hit::Run("import".into())),
-        (" ⚭ connect ".into(), Hit::Run("connect".into())),
-        ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
-    ];
+    let mut fy = r.bottom().saturating_sub(footer_rows);
     let mut fx = x;
-    for (lbl, hit) in items {
+    for (lbl, hit) in footer {
         let lw = lbl.width() as u16;
-        if fx + lw > r.x + w {
+        if fx > x && fx + lw > r.x + w {
             if fy + 1 >= r.bottom() {
                 break;
             }
             fy += 1;
             fx = x;
         }
-        buf.set_string(fx, fy, &lbl, base.fg(pal.dim));
-                app.hits.push((Rect::new(fx, fy, lw, 1), hit));
+        let active = matches!((&hit, &app.view), (Hit::Run(cmd), View::GitGraph(_)) if cmd == "graph");
+        let st = if active {
+            Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+        } else {
+            base.fg(pal.dim)
+        };
+        buf.set_string(fx, fy, &lbl, st);
+        app.hits.push((Rect::new(fx, fy, lw, 1), hit));
         fx += lw;
     }
+}
+
+fn side_footer_items(app: &App, pal: &Pal) -> Vec<(String, Hit)> {
+    let open = app.todos.iter().filter(|t| !t.done).count();
+    let spend = app.threads.iter().fold(0.0, |sum, t| sum + t.meta.spend);
+    let dark = pal.ground == Pal::night().ground;
+    let todo_lbl = if open == 1 { " ☐ 1 todo ".to_string() } else { format!(" ☐ {open} todos ") };
+    vec![
+        (todo_lbl, Hit::Run("todo".into())),
+        (format!(" $ {spend:.2} spent "), Hit::Run("cost".into())),
+        (" ⎇ git graph ".into(), Hit::Run("graph".into())),
+        (" ↧ import ".into(), Hit::Run("import".into())),
+        (" ⚭ connect ".into(), Hit::Run("connect".into())),
+        ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
+    ]
 }
 
 /// One-row strip of windows for narrow terminals.
@@ -1117,6 +1229,7 @@ enum Body {
     Todo,
     Docs,
     Worktrees,
+    GitGraph,
     Launcher(usize),
     Empty,
 }
@@ -1134,7 +1247,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     };
     let rd = reading(Rect::new(r.x, r.y, r.width, 1));
     let aligned = ti.is_some() && rd.gutter > 0;
-    let (bx, bw) = if aligned { (rd.x, rd.gutter + rd.text) } else { (r.x, r.width) };
+    let (bx, bw) = if aligned { (rd.x + rd.gutter, rd.text) } else { (r.x, r.width) };
     let pad = 4u16;
     let (approval, input_lines, cur, attach) = if stack.is_some() {
         let approval = ti.map(|i| approval_lines(app, i, r.width.saturating_sub(2))).unwrap_or_default();
@@ -1149,12 +1262,18 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let chips = attachment_chips(&attach, bw, (r.height / 6).clamp(1, 3));
     let attach_h = if attach.is_empty() { 0 } else { chips.last().map_or(1, |&(_, row, _)| row + 1) };
     let appr_h = (approval.len() as u16).min(r.height / 2);
+    let tray = if live && matches!(body, Body::Room(..)) && r.height >= 12 {
+        ti.and_then(|i| plan_composer_tray(app, i, (r.height / 3).min(10)))
+    } else {
+        None
+    };
+    let tray_h = tray.as_ref().map_or(0, |t| t.rows);
     // The composer is one block under the reading column: the fire line on top,
     // what you type, then the room's controls inside the same slab.
     let controls = live && ti.is_some();
     let ctrl_h = u16::from(controls);
     let air = u16::from(stack.is_some() && r.height >= 24);
-    let bottom_h = if stack.is_some() { appr_h + attach_h + 1 + input_h + ctrl_h + air } else { 0 };
+    let bottom_h = if stack.is_some() { tray_h + appr_h + attach_h + 1 + input_h + ctrl_h + air } else { 0 };
     let mut body_r = Rect::new(r.x, r.y, r.width, r.height.saturating_sub(bottom_h));
     // A fresh room keeps its composer in the middle of the sky, like the
     // welcome; the first message sends it gliding down to its place, and the
@@ -1183,6 +1302,8 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     }
     // The spare row goes between the transcript and the composer, not under it.
     let mut y = r.y + body_r.height + air;
+    let tray_r = Rect::new(bx, y, bw, tray_h);
+    y += tray_h;
     // Approval and attachments sit on the composer block, same edges.
     let appr = if aligned { Rect::new(bx, y, bw, appr_h) } else { Rect::new(r.x + 1, y, r.width.saturating_sub(2), appr_h) };
     y += appr_h;
@@ -1193,7 +1314,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let input = Rect::new(bx, y, bw, input_h);
     let ctrl_r = Rect::new(bx, y + input_h, bw, ctrl_h);
 
-    let scene = if matches!(body, Body::Room(..)) { app.scene_paint() } else { None };
+    let scene = match body {
+        Body::Room(i, _) => app.scene_paint(Some(i)),
+        _ => None,
+    };
     let view_hint = if !matches!(body, Body::Room(..) | Body::Empty) && body_r.height > 1 {
         body_r.height -= 1;
         Some(Rect::new(body_r.x, body_r.bottom(), body_r.width, 1))
@@ -1233,6 +1357,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             app.body_h = body_r.height;
             draw_worktrees(buf, body_r, app, pal);
         }
+        Body::GitGraph => {
+            app.body_h = body_r.height;
+            draw_git_graph(buf, body_r, app, pal);
+        }
         Body::Launcher(root) => {
             let hh = draw_launcher(buf, body_r, app, root, pal);
             app.hits.extend(hh);
@@ -1249,12 +1377,20 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     if stack.is_none() {
         return None;
     }
+    if let Some(tray) = &tray {
+        draw_composer_tray(buf, tray_r, app, tray, pal);
+    }
     for (k, l) in approval.iter().take(appr_h as usize).enumerate() {
         buf.set_line(appr.x, appr.y + k as u16, l, appr.width);
     }
     if attach_h > 0 {
         let hits = draw_attach(buf, attach_r, &chips, attach.len(), pal);
         if live {
+            for (k, (x, y, label)) in chips.iter().enumerate() {
+                if crate::app::is_image(&attach[k]) {
+                    app.hits.push((Rect::new(attach_r.x + x, attach_r.y + y, label.width() as u16, 1), Hit::PreviewImage(attach[k].clone())));
+                }
+            }
             app.hits.extend(hits);
         }
     }
@@ -1286,7 +1422,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
     let pending = app.focused().is_some_and(|t| t.needs_you()) && !app.deferred;
     // Menus float over the transcript, docked to the composer; never over an approval.
     if !pending {
-        let bounds = Rect::new(r.x, r.y, r.width, rule.y.saturating_sub(r.y));
+        let bounds = Rect::new(bx, r.y, bw, rule.y.saturating_sub(r.y));
         if app.menu.is_some() {
             // Global menus are rendered after the columns.
         } else {
@@ -1328,16 +1464,227 @@ fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, scene: c
     });
 }
 
-/// Summarize the focused room; drill-down rows open the existing detail views.
-/// The run sheet earns its column only while something is going on beside the
-/// conversation: subagents, background processes, side chats, a loop, a plan.
+struct ComposerTray {
+    root: usize,
+    show_procs: bool,
+    show_files: bool,
+    gap: bool,
+    proc_cap: usize,
+    proc_tails: bool,
+    file_cap: usize,
+    rows: u16,
+}
+
+fn plan_composer_tray(app: &App, i: usize, max_h: u16) -> Option<ComposerTray> {
+    if max_h < 2 {
+        return None;
+    }
+    let root = app.root_of(i);
+    let rt = &app.threads[root];
+    let t = &app.threads[i];
+    let lane_busy = app.threads.iter().any(|l| l.meta.parent == Some(rt.meta.id) && l.meta.lane.is_some() && l.busy);
+    let task_busy = t.busy || t.starting || rt.busy || rt.starting || lane_busy;
+    let show_procs = !rt.procs.is_empty();
+    let show_files = !task_busy && !rt.files.is_empty() && (!rt.blocks.is_empty() || rt.base.is_some() || !rt.touched.is_empty());
+    if !show_procs && !show_files {
+        return None;
+    }
+    let limit = max_h as usize;
+    let mut used = 0usize;
+    let mut proc_cap = 0usize;
+    let mut proc_tails = false;
+    if show_procs {
+        used += 1;
+        proc_cap = rt.procs.len().min(4).min(limit.saturating_sub(used));
+        used += proc_cap;
+        if rt.procs.len() > proc_cap && used < limit {
+            used += 1;
+        }
+        let tail_rows = rt.procs.iter().take(proc_cap)
+            .filter(|(k, _, _)| rt.proc_tail.get(k).is_some_and(|l| !l.1.is_empty()))
+            .count();
+        if tail_rows > 0 && used + tail_rows + if show_files { 3 } else { 0 } <= limit {
+            proc_tails = true;
+            used += tail_rows;
+        }
+    }
+    let mut file_cap = 0usize;
+    let mut show_files_final = false;
+    let mut has_gap = false;
+    if show_files {
+        let gap = usize::from(proc_cap > 0 && used + 3 <= limit);
+        if used + gap + 2 <= limit {
+            used += gap + 1;
+            let avail = limit.saturating_sub(used);
+            let want = rt.files.len().min(6);
+            file_cap = if rt.files.len() > avail.min(6) && avail > 1 {
+                (avail - 1).min(6)
+            } else {
+                want.min(avail)
+            };
+            used += file_cap;
+            if rt.files.len() > file_cap && used < limit {
+                used += 1;
+            }
+            show_files_final = file_cap > 0;
+            has_gap = show_files_final && gap > 0;
+        }
+    }
+    if proc_cap == 0 && !show_files_final {
+        return None;
+    }
+    Some(ComposerTray {
+        root,
+        show_procs: proc_cap > 0,
+        show_files: show_files_final,
+        gap: has_gap,
+        proc_cap,
+        proc_tails,
+        file_cap,
+        rows: used as u16,
+    })
+}
+
+fn draw_composer_tray(buf: &mut Buffer, r: Rect, app: &mut App, tray: &ComposerTray, pal: &Pal) {
+    if r.height == 0 || r.width < 12 {
+        return;
+    }
+    let bg = mix(pal.ground, pal.wall, 0.45);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(r, base);
+    let bar = if tray.show_procs { pal.signal } else { pal.haze };
+    for y in r.top()..r.bottom() {
+        buf.set_string(r.x, y, "▎", base.fg(bar));
+    }
+    let x = r.x + 2;
+    let width = r.width.saturating_sub(4);
+    if width == 0 {
+        return;
+    }
+    let mut y = r.y;
+    let rt = &app.threads[tray.root];
+    if tray.show_procs && y < r.bottom() {
+        let head = if rt.procs.len() == 1 {
+            "running".to_string()
+        } else {
+            format!("running · {}", rt.procs.len())
+        };
+        buf.set_string(x, y, fit(&head, width as usize), base.fg(pal.dim));
+        y += 1;
+        for (key, cmd, since) in rt.procs.iter().take(tray.proc_cap) {
+            if y >= r.bottom() { break; }
+            let elapsed = clock(since.elapsed().as_secs());
+            let stop_lbl = " ■ ";
+            let stop_w = stop_lbl.width() as u16;
+            let time_txt = format!("{elapsed}  ");
+            let cmd_room = width.saturating_sub(2 + time_txt.width() as u16 + stop_w + 1) as usize;
+            buf.set_string(x, y, "◌ ", base.fg(pal.beacon));
+            buf.set_string(x + 2, y, &time_txt, base.fg(pal.dim));
+            buf.set_string(x + 2 + time_txt.width() as u16, y, fit(cmd, cmd_room), base.fg(pal.ink));
+            let sx = x + width.saturating_sub(stop_w);
+            buf.set_string(sx, y, stop_lbl, base.fg(pal.dim));
+            app.hits.push((Rect::new(sx, y, stop_w, 1), Hit::StopProc(tray.root, key.clone())));
+            y += 1;
+            if tray.proc_tails && y < r.bottom() {
+                if let Some((_, last)) = rt.proc_tail.get(key).filter(|l| !l.1.is_empty()) {
+                    buf.set_string(x + 2, y, fit(&format!("› {last}"), width.saturating_sub(2) as usize), base.fg(pal.dim));
+                    y += 1;
+                }
+            }
+        }
+        if rt.procs.len() > tray.proc_cap && y < r.bottom() {
+            buf.set_string(x, y, fit(&format!("+{} more running", rt.procs.len() - tray.proc_cap), width as usize), base.fg(pal.dim));
+            y += 1;
+        }
+        if tray.gap && y < r.bottom() {
+            y += 1;
+        }
+    }
+    if tray.show_files && y < r.bottom() {
+        let turn = rt.base.is_some() && !app.rail_all;
+        let (fa, fd) = rt.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+        let count = rt.files.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        let hy = y;
+        buf.set_string(x, hy, "edited", base.fg(pal.dim));
+        let stat = format!("+{fa}");
+        let sx = x + 7;
+        buf.set_string(sx, hy, &stat, base.fg(pal.ok));
+        let dx = sx + stat.width() as u16 + 1;
+        let del = format!("−{fd}");
+        buf.set_string(dx, hy, &del, base.fg(pal.ember));
+        let cx = dx + del.width() as u16 + 1;
+        let cnt = format!("· {count} {noun}");
+        let after = if cx + cnt.width() as u16 <= x + width {
+            buf.set_string(cx, hy, &cnt, base.fg(pal.dim));
+            cx + cnt.width() as u16 + 1
+        } else {
+            dx + del.width() as u16 + 1
+        };
+        let mut rx = x + width;
+        let open_lbl = "diff ↗";
+        let ow = open_lbl.width() as u16;
+        if rx >= after + ow {
+            rx -= ow;
+            buf.set_string(rx, hy, open_lbl, base.fg(pal.dim));
+            app.hits.push((Rect::new(rx, hy, ow, 1), Hit::Run("diff".into())));
+            if rt.base.is_some() {
+                let mode = if turn { "this turn ▾" } else { "uncommitted ▾" };
+                let mode = if rx >= after + mode.width() as u16 + 2 { mode } else if turn { "turn ▾" } else { "all ▾" };
+                let mw = mode.width() as u16;
+                if rx >= after + mw + 2 {
+                    rx -= mw + 2;
+                    buf.set_string(rx, hy, mode, base.fg(pal.dim));
+                    app.hits.push((Rect::new(rx, hy, mw, 1), Hit::Run("rail".into())));
+                }
+            }
+        }
+        y += 1;
+        for (path, a, d) in rt.files.iter().take(tray.file_cap) {
+            if y >= r.bottom() { break; }
+            let who = crate::app::touched_by(rt, path);
+            let mut gx = x;
+            let mut gw = 0usize;
+            for (k, role) in who.iter().take(2) {
+                let g = match role { 1 => "⤷", 2 => "⑂", 3 => "⇢", _ => agent_mark(k, false, 0) };
+                buf.set_string(gx, y, g, base.fg(pal.hue(k)));
+                let w = g.width();
+                gx += w as u16;
+                gw += w;
+            }
+            if gw == 0 {
+                buf.set_string(x, y, "·", base.fg(pal.haze));
+            }
+            let nums = format!("+{a} −{d}");
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let dir = path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
+            let room = (width as usize).saturating_sub(3 + nums.width() + 1);
+            let nx = x + 3.max(gw as u16 + 1);
+            let nm = fit(name, room);
+            buf.set_string(nx, y, &nm, base.fg(pal.ink));
+            if !dir.is_empty() && nm.width() + 2 < room {
+                buf.set_string(nx + nm.width() as u16 + 1, y, fit(dir, room - nm.width() - 1), base.fg(pal.haze));
+            }
+            let ax = x + width.saturating_sub(nums.width() as u16);
+            let pa = format!("+{a}");
+            buf.set_string(ax, y, &pa, base.fg(mix(pal.ok, pal.dim, 0.3)));
+            buf.set_string(ax + pa.width() as u16 + 1, y, format!("−{d}"), base.fg(mix(pal.ember, pal.dim, 0.3)));
+            app.hits.push((Rect::new(x, y, width, 1), Hit::Run(format!("file {path}"))));
+            y += 1;
+        }
+        if rt.files.len() > tray.file_cap && y < r.bottom() {
+            buf.set_string(x, y, fit(&format!("+{} more · open all", rt.files.len() - tray.file_cap), width as usize), base.fg(pal.dim));
+            app.hits.push((Rect::new(x, y, width, 1), Hit::Run("diff".into())));
+        }
+    }
+}
+
 fn sheet_has_work(app: &App) -> bool {
     let root = app.root_of(app.focus);
     let r = &app.threads[root];
-    if !r.files.is_empty() || !r.procs.is_empty() || r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
+    if r.meta.drive.is_some() || r.plan.iter().any(|p| p.1 != 2) || app.comparisons.contains_key(&r.meta.id) {
         return true;
     }
-    // Side chats stay listed; a subagent keeps the column only while it runs.
     let id = r.meta.id;
     app.threads.iter().any(|t| t.meta.parent == Some(id) && (t.meta.lane.is_none() || t.busy))
 }
@@ -1355,104 +1702,16 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
     let width = r.width.saturating_sub(5);
     let mut y = r.y + 1;
     let mut hits = Vec::new();
-    // Small buttons at a row's right end; pushed after the row hits so they win.
     let mut extra: Vec<(Rect, Hit)> = Vec::new();
     let stop_at = |y: u16| Rect::new(x + width.saturating_sub(1), y, 1, 1);
     let head = base.fg(pal.dim);
     let t = &app.threads[root];
-    // Changes first: git says what changed, kiln says who changed it.
-    if !t.files.is_empty() {
-        let turn = t.base.is_some() && !app.rail_all;
-        let (fa, fd) = t.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
-        let mode = if turn { "this turn ▾" } else if t.base.is_some() { "uncommitted ▾" } else { "uncommitted" };
-        let hy = y;
-        buf.set_string(x, hy, "changes", head);
-        let stat = format!("+{fa}");
-        let sx = x + 8;
-        buf.set_string(sx, hy, &stat, base.fg(pal.ok));
-        let dx = sx + stat.width() as u16 + 1;
-        let del = format!("−{fd}");
-        buf.set_string(dx, hy, &del, base.fg(pal.ember));
-        let after = dx + del.width() as u16 + 1;
-        let mode = if after + mode.width() as u16 <= x + width { mode } else if turn { "turn ▾" } else if t.base.is_some() { "all ▾" } else { "all" };
-        let mx = x + width.saturating_sub(mode.width() as u16);
-        // Without a turn baseline (after a relaunch) there is only one view: no toggle.
-        if mx >= after && t.base.is_some() {
-            buf.set_string(mx, hy, mode, base.fg(pal.dim));
-            hits.push((Rect::new(mx, hy, mode.width() as u16, 1), Hit::Run("rail".into())));
-        }
-        y += 1;
-        let room_kind = t.meta.kind.clone();
-        let mut legend: Vec<(String, Color, String)> = Vec::new();
-        let cap = 12usize;
-        for (path, a, d) in t.files.iter().take(cap) {
-            if y >= r.bottom() { break; }
-            let who = crate::app::touched_by(t, path);
-            let mut marks: Vec<Span> = Vec::new();
-            for (k, role) in who.iter().take(2) {
-                let g = match role { 1 => "⤷", 2 => "⑂", 3 => "⇢", _ => agent_mark(k, false, 0) };
-                let c = pal.hue(k);
-                let what = match role { 1 => "subagent", 2 => "side chat", 3 => "helper", _ => k.name() }.to_string();
-                if !legend.iter().any(|l| l.0 == g && l.1 == c) {
-                    legend.push((g.to_string(), c, what));
-                }
-                marks.push(Span::styled(g.to_string(), base.fg(c)));
-            }
-            let _ = &room_kind;
-            let gw: usize = marks.iter().map(|m| m.content.width()).sum();
-            let mut gx = x;
-            for m in &marks {
-                buf.set_string(gx, y, m.content.as_ref(), m.style);
-                gx += m.content.width() as u16;
-            }
-            if marks.is_empty() {
-                buf.set_string(x, y, "·", base.fg(pal.haze));
-            }
-            let nums = format!("+{a} −{d}");
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let dir = path.strip_suffix(name).unwrap_or("").trim_end_matches('/');
-            let room = (width as usize).saturating_sub(3 + nums.width() + 1);
-            let nx = x + 3.max(gw as u16 + 1);
-            let nm = fit(name, room);
-            buf.set_string(nx, y, &nm, base.fg(pal.ink));
-            if !dir.is_empty() && nm.width() + 2 < room {
-                buf.set_string(nx + nm.width() as u16 + 1, y, fit(dir, room - nm.width() - 1), base.fg(pal.haze));
-            }
-            let ax = x + width.saturating_sub(nums.width() as u16);
-            let pa = format!("+{a}");
-            buf.set_string(ax, y, &pa, base.fg(mix(pal.ok, pal.dim, 0.3)));
-            buf.set_string(ax + pa.width() as u16 + 1, y, format!("−{d}"), base.fg(mix(pal.ember, pal.dim, 0.3)));
-            hits.push((Rect::new(x, y, width, 1), Hit::Run(format!("file {path}"))));
-            y += 1;
-        }
-        if t.files.len() > cap {
-            if y < r.bottom() {
-                buf.set_string(x, y, format!("{} more · open all", t.files.len() - cap), base.fg(pal.dim));
-                hits.push((Rect::new(x, y, width, 1), Hit::Run("diff".into())));
-                y += 1;
-            }
-        }
-        if !legend.is_empty() && y < r.bottom() {
-            let mut lx = x;
-            for (g, c, what) in &legend {
-                let piece = format!("{g} {what}  ");
-                if lx > x && lx + piece.width() as u16 > x + width {
-                    y += 1;
-                    lx = x;
-                    if y >= r.bottom() { break; }
-                }
-                buf.set_string(lx, y, g, base.fg(*c));
-                buf.set_string(lx + g.width() as u16 + 1, y, what.as_str(), base.fg(pal.haze));
-                lx += piece.width() as u16;
-            }
-            y += 1;
-        }
-        y += 1;
-    }
+    let close_rect = (r.height > 1 && width >= 4).then(|| Rect::new(x + width - 3, r.y + 1, 3, 1));
     let mut line = |label: &str, style: Style, action: Option<Hit>| -> u16 {
         if y >= r.bottom() { return u16::MAX; }
-        buf.set_string(x, y, fit(label, width as usize), style);
-        if let Some(action) = action { hits.push((Rect::new(x,y,width,1), action)); }
+        let max_w = if y == r.y + 1 && close_rect.is_some() { width.saturating_sub(4) } else { width };
+        buf.set_string(x, y, fit(label, max_w as usize), style);
+        if let Some(action) = action { hits.push((Rect::new(x,y,max_w,1), action)); }
         y += 1;
         y - 1
     };
@@ -1493,20 +1752,6 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
         }
         line("", base, None);
     }
-    let procs = &app.threads[root].procs;
-    if !procs.is_empty() {
-        line("processes", head, None);
-        for (key, cmd, since) in procs.iter().take(6) {
-            let row = line(&format!("◌ {}  {}", clock(since.elapsed().as_secs()), cmd), base, Some(Hit::Run("open".into())));
-            if row != u16::MAX {
-                extra.push((stop_at(row), Hit::StopProc(root, key.clone())));
-            }
-            if let Some((_, last)) = app.threads[root].proc_tail.get(key).filter(|l| !l.1.is_empty()) {
-                line(&format!("  › {last}"), base.fg(pal.dim), None);
-            }
-        }
-        line("", base, None);
-    }
     let sides: Vec<usize> = lanes.iter().copied().filter(|&j| app.threads[j].meta.lane.is_none()).collect();
     if !sides.is_empty() {
         line("side chats", head, None);
@@ -1516,12 +1761,16 @@ pub(crate) fn draw_run_sheet(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal
         }
         line("+ another side chat", base.fg(pal.dim), Some(Hit::Run("side".into())));
     }
-    app.sheet_clock = !app.threads[root].procs.is_empty();
+    app.sheet_clock |= !app.threads[root].procs.is_empty();
     for (r, _) in &extra {
         buf.set_string(r.x, r.y, "■", base.fg(pal.dim));
     }
     app.hits.extend(hits);
     app.hits.extend(extra);
+    if let Some(cr) = close_rect {
+        buf.set_string(cr.x, cr.y, " × ", Style::new().bg(pal.wall).fg(pal.dim));
+        app.hits.push((cr, Hit::RunSheet));
+    }
 }
 
 /// The empty panel: what can open beside this room, and the lanes it has.
@@ -1805,8 +2054,7 @@ pub(crate) fn draw_launcher(buf: &mut Buffer, r: Rect, app: &App, root: usize, p
 fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, mode: Tabs, pal: &Pal) {
     app.ensure_loaded(i);
     let step = app.step();
-    let links = if app.launcher || matches!(mode, Tabs::Panel) { None } else { room_links_area(r) };
-    let width = links.map_or(r.width, |area| area.x - r.x - 1);
+    let width = r.width;
     let header = Rect::new(r.x, r.y, width, 1);
     let tabs = r.height > 6 && lane_tabs(buf, Rect::new(r.x, r.y + 1, width, 1), app, i, mode, pal);
     let skip = 1 + tabs as u16;
@@ -1826,15 +2074,12 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     buf.set_string(header.x + 1, header.y, mark, mst);
     let mut x = header.x + 3;
     let title_st = if in_focus { hs.add_modifier(Modifier::BOLD) } else { hs.fg(pal.dim) };
-    let title = fit(&t.meta.title, (header.width as usize / 3).max(if links.is_some() { 8 } else { 12 }));
+    let title = fit(&t.meta.title, (header.width as usize * 2 / 5).clamp(12, 40));
     buf.set_string(x, header.y, &title, title_st);
     x += title.width() as u16 + 2;
-    let mut meta = vec![t.meta.kind.name().to_string()];
+    let mut meta: Vec<String> = Vec::new();
     if t.asleep {
         meta.push("asleep".into());
-    }
-    if let Some(m) = &t.meta.model {
-        meta.push(m.clone());
     }
     if let Some(b) = &t.meta.branch {
         meta.push(format!("⑂ {b}"));
@@ -1842,12 +2087,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     if t.meta.bili {
         meta.push("bili".into());
     }
-    // Right side, most useful first; each group shows only if it still leaves
-    // the title and kind readable.
     let mut groups: Vec<Vec<Span>> = Vec::new();
-    if let (Some(p), false) = (&t.pace, t.busy) {
-        groups.push(vec![Span::styled(format!(" {p} "), hs.fg(pal.dim))]);
-    }
     if let Some((used, size)) = t.ctx.filter(|c| c.1 > 0) {
         let pct = (used * 100 / size).min(100);
         let cells = 8usize;
@@ -1871,107 +2111,90 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         (_, n) if n > 0 && t.meta.prior < 0.005 => Some(format!("{} tok", crate::usage::tokens(n))),
         _ => None,
     };
-    let spent = match (links, spent) {
-        (Some(area), Some(s)) => {
-            let s = fit(&s, area.width as usize);
-            buf.set_string(area.x, header.y, &s, hs);
-            app.hits.push((Rect::new(area.x, header.y, s.width() as u16, 1), Hit::Run("cost".into())));
-            None
-        }
-        (_, spent) => spent,
-    };
     let spend_first = spent.is_some() || t.meta.prior >= 0.005;
     if spend_first {
         let mut g = Vec::new();
         if let Some(s) = spent {
-            g.push(Span::styled(format!(" {s}"), hs.fg(pal.ink)));
+            g.push(Span::styled(s, hs.fg(pal.ink)));
         }
         // Agents that report no cost show only what came before the switch.
         if t.meta.prior >= 0.005 {
             g.push(Span::styled(format!(" +${:.2} before", t.meta.prior), hs.fg(pal.dim)));
         }
-        g.push(Span::styled(" ", hs));
         groups.insert(0, g);
     }
-    // Leading chips that act when clicked: stop while working, the project's todos.
     let cwd = t.meta.cwd.clone();
-    let project = app.project_for(&cwd);
-    let open = app.todo_open(&project);
-    let ringing = app.ringing.iter().any(|id| app.todos.iter().any(|t| t.id == *id && t.project == project));
     let app_auto = app.auto_of(i);
-    let docked = app.dock_open();
     let t = &mut app.threads[i];
     let mut lead: Vec<(String, Style, Hit)> = Vec::new();
-    // The side panel, always one click away (⌘\ or ctrl-\ too).
-    if t.meta.parent.is_none() && !matches!(mode, Tabs::Panel) {
-        if docked {
-            lead.push((" ◧ panel × ".into(), hs.fg(pal.ink), Hit::DockClose));
-        } else {
-            lead.push((" ◧ panel ".into(), hs.fg(pal.dim), Hit::DockNew));
-        }
-    }
-    if t.busy && t.meta.lane.is_none() {
-        lead.push((" ■ stop ".into(), Style::new().bg(pal.wall).fg(pal.ink), Hit::Stop(i)));
-    }
-    // The room's permission mode, always visible; a click flips it.
     if app_auto {
-        lead.push((" ⚡ full access ".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
+        lead.push(("⚡ full access".into(), hs.fg(pal.signal), Hit::Run("auto".into())));
     } else if t.meta.lane.is_none() {
-        lead.push((" asks first ".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
+        lead.push(("asks first".into(), hs.fg(pal.dim), Hit::Run("auto".into())));
     }
-    // Orchestrator rooms say so (a click turns it off); other rooms keep the header quiet.
     if t.meta.orchestrate && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" ◈ orchestrator ".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
+        lead.push(("◈ orchestrator".into(), hs.fg(pal.ok), Hit::Run("orchestrate".into())));
     }
     if t.meta.python && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" λ python ".into(), hs.fg(pal.ok), Hit::Run("python".into())));
+        lead.push(("λ python".into(), hs.fg(pal.ok), Hit::Run("python".into())));
     }
     if t.meta.octopus.on && t.meta.parent.is_none() && t.delegated.is_none() {
-        lead.push((" octopus ".into(), hs.fg(pal.ok), Hit::Run("octopus".into())));
+        lead.push(("octopus".into(), hs.fg(pal.ok), Hit::Run("octopus".into())));
     }
-    if open > 0 || ringing {
-        let st = if ringing { Style::new().bg(pal.signal).fg(pal.on_light) } else { hs.fg(pal.ink) };
-        lead.push((format!(" ☐ {open} "), st, Hit::Run("todo".into())));
-    }
-    let lead_w: usize = lead.iter().map(|l| l.0.width() + 1).sum();
-    let keep = (x as usize - header.x as usize) + t.meta.kind.name().len() + 4 + lead_w;
+    let lead_w: usize = lead.iter().map(|l| l.0.width()).sum::<usize>() + lead.len().saturating_sub(1) * 2;
+    let keep = (x as usize - header.x as usize) + lead_w + 4;
     let mut right: Vec<Span> = Vec::new();
     let mut rw = 0usize;
     let mut spend_w = None;
     for (gi, g) in groups.into_iter().enumerate() {
         let w: usize = g.iter().map(|s| s.content.width()).sum();
-        if keep + rw + w < header.width as usize {
+        let sep = usize::from(rw > 0);
+        if keep + rw + sep + w < header.width as usize {
             if gi == 0 && spend_first {
                 spend_w = Some(w);
+            }
+            if sep > 0 {
+                right.push(Span::styled(" ", hs));
+                rw += 1;
             }
             rw += w;
             right.extend(g);
         }
     }
-    let room = (header.right().saturating_sub(x + rw as u16 + 1)) as usize;
-    // Leave room for the lead chips (stop, todos, full access): they act, the meta only describes.
-    let room = room.saturating_sub(lead_w).max(room.min(12));
+    let sep_w = if !lead.is_empty() && rw > 0 { 3usize } else { 0 };
+    let reserved = rw + sep_w + lead_w + 3;
+    let room = (header.right().saturating_sub(x) as usize).saturating_sub(reserved).max(
+        (header.right().saturating_sub(x) as usize).saturating_sub(rw + 2).min(10),
+    );
     let meta = fit(&meta.join(" · "), room);
-    buf.set_string(x, header.y, &meta, hs.fg(mix(hue, pal.ink, 0.25)));
-    // Model opens the picker; the spend chip opens the spend view.
+    if !meta.is_empty() {
+        buf.set_string(x, header.y, &meta, hs.fg(pal.dim));
+    }
     let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
-    app.hits.push((Rect::new(x, header.y, meta.width() as u16, 1), Hit::Key(ctrl_p)));
+    let head_end = if meta.is_empty() { header.x + 3 + title.width() as u16 } else { x + meta.width() as u16 };
+    app.hits.push((Rect::new(header.x + 3, header.y, head_end.saturating_sub(header.x + 3), 1), Hit::Key(ctrl_p)));
     if let Some(w) = spend_w {
         app.hits.push((Rect::new(header.right() - rw as u16 - 1, header.y, w as u16, 1), Hit::Run("cost".into())));
     }
     if rw > 0 {
         buf.set_line(header.right() - rw as u16 - 1, header.y, &Line::from(right), rw as u16);
     }
-    // Lead chips sit just left of the right-hand group.
     let mut lx = header.right().saturating_sub(rw as u16 + 1);
+    if !lead.is_empty() && rw > 0 && lx >= x + meta.width() as u16 + 5 {
+        lx -= 3;
+        buf.set_string(lx, header.y, " · ", hs.fg(pal.haze));
+    }
+    let mut first_lead = true;
     for (label, st, hit) in lead.into_iter().rev() {
         let w = label.width() as u16;
-        if lx < x + meta.width() as u16 + w + 1 {
+        let gap = if first_lead { 0 } else { 2 };
+        if lx < x + meta.width() as u16 + w + gap + 2 {
             break;
         }
-        lx -= w + 1;
+        lx -= w + gap;
         buf.set_string(lx, header.y, &label, st);
         app.hits.push((Rect::new(lx, header.y, w, 1), hit));
+        first_lead = false;
     }
 
     // Body.
@@ -2120,6 +2343,10 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         let streaming = t.busy && k + 1 == n;
         // Code blocks in replies copy on click: count runs of code lines.
         let reply = matches!(t.blocks[k], Block::Assistant(_));
+        let image_path = match &t.blocks[k] {
+            Block::Image(path) => Some(path.clone()),
+            _ => None,
+        };
         let label = if spine { spine_label(&t.blocks, k, &who, hue, pal) } else { None };
         let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
@@ -2143,6 +2370,11 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
+            }
+            if let Some(path) = &image_path
+                && j == gap
+            {
+                app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::PreviewImage(path.clone())));
             }
             y += 1;
         }
@@ -2196,9 +2428,6 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             buf.set_string(x, body.y, s, Style::new().fg(pal.ink).bg(pal.haze));
         }
     }
-    if let Some(area) = links {
-        draw_room_links(buf, area, app, i, pal);
-    }
 }
 
 fn gap_before(blocks: &[Block], i: usize) -> usize {
@@ -2225,7 +2454,7 @@ struct Reading {
 }
 
 const GUTTER: u16 = 11;
-const MEASURE: u16 = 96;
+const MEASURE: u16 = 107;
 
 fn reading(body: Rect) -> Reading {
     // One column on the right stays free for the scrollbar.
@@ -3176,6 +3405,85 @@ fn draw_video(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
+fn draw_image_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(pop) = app.image_popup.as_mut() else { return };
+    if area.width < 14 || area.height < 6 {
+        pop.area = None;
+        return;
+    }
+    let max_w = area.width.saturating_sub(6).max(16).min(area.width);
+    let max_h = area.height.saturating_sub(4).max(6).min(area.height);
+    let inner_max_w = max_w.saturating_sub(4).max(8);
+    let inner_max_h = max_h.saturating_sub(3).max(1);
+    let (w, h, cols, dims) = match &mut pop.res {
+        Ok(pic) => {
+            let dims = pic.dims();
+            let (cols, lines) = pic.fit_lines(inner_max_w, inner_max_h);
+            let dim_txt = format!("  {}×{}", dims.0, dims.1);
+            let title_w = (pop.name.width() + dim_txt.width() + 10) as u16;
+            let w = (cols + 4).max(title_w.min(max_w)).clamp(20.min(max_w), max_w);
+            let h = (lines.len() as u16 + 3).clamp(5.min(max_h), max_h);
+            (w, h, cols, Some(dims))
+        }
+        Err(err) => {
+            let title_w = (pop.name.width() + 10) as u16;
+            let msg_w = (err.width() + 4) as u16;
+            let w = title_w.max(msg_w).clamp(24.min(max_w), max_w);
+            (w, 5.min(max_h), 0, None)
+        }
+    };
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let panel = Rect::new(x, y, w, h);
+    pop.area = Some(panel);
+    for yy in panel.top()..panel.bottom() {
+        for xx in panel.left()..panel.right() {
+            if let Some(c) = buf.cell_mut((xx, yy)) {
+                c.reset();
+            }
+        }
+    }
+    let bg = pal.wall;
+    let edge = mix(pal.ground, pal.ink, 0.28);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(panel, base);
+    let bar = |l: &str, mid: &str, rr: &str| format!("{l}{}{rr}", mid.repeat(panel.width.saturating_sub(2) as usize));
+    buf.set_string(panel.x, panel.y, bar("╭", "─", "╮"), base.fg(edge));
+    buf.set_string(panel.x, panel.bottom() - 1, bar("╰", "─", "╯"), base.fg(edge));
+    for yy in panel.y + 1..panel.bottom() - 1 {
+        buf.set_string(panel.x, yy, "│", base.fg(edge));
+        buf.set_string(panel.right() - 1, yy, "│", base.fg(edge));
+    }
+    let close_r = Rect::new(panel.right().saturating_sub(4), panel.y + 1, 3, 1);
+    let close_st = Style::new().bg(mix(bg, pal.ink, 0.14)).fg(pal.ink).add_modifier(Modifier::BOLD);
+    buf.set_string(close_r.x, close_r.y, " × ", close_st);
+    app.hits.push((close_r, Hit::CloseImagePopup));
+    let head_room = close_r.x.saturating_sub(panel.x + 3) as usize;
+    let dim_txt = dims.map(|(pw, ph)| format!("  {pw}×{ph}")).unwrap_or_default();
+    let name_room = head_room.saturating_sub(2 + dim_txt.width());
+    let head_name = format!("▣ {}", fit(&pop.name, name_room));
+    let hw = head_name.width() as u16;
+    buf.set_string(panel.x + 2, panel.y + 1, &head_name, base.add_modifier(Modifier::BOLD));
+    if !dim_txt.is_empty() && (hw as usize + dim_txt.width() <= head_room) {
+        buf.set_string(panel.x + 2 + hw, panel.y + 1, &dim_txt, base.fg(pal.dim));
+    }
+    let body_top = panel.y + 2;
+    let body_h = panel.bottom().saturating_sub(1).saturating_sub(body_top);
+    match &mut pop.res {
+        Ok(pic) => {
+            let (_, lines) = pic.fit_lines(inner_max_w, inner_max_h);
+            let img_x = panel.x + 2 + panel.width.saturating_sub(4 + cols) / 2;
+            let draw_w = cols.min(panel.width.saturating_sub(4));
+            for (row_i, line) in lines.iter().take(body_h as usize).enumerate() {
+                buf.set_line(img_x, body_top + row_i as u16, line, draw_w);
+            }
+        }
+        Err(err) => {
+            buf.set_string(panel.x + 2, body_top, fit(err, panel.width.saturating_sub(4) as usize), base.fg(pal.ember));
+        }
+    }
+}
+
 fn draw_update_overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Pal) {
     let Some((clock, progress, title, detail, hint)) = app.update_display() else {
         return;
@@ -3195,8 +3503,6 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
     }
     let (icon, name) = if side_view {
         match app.view {
-            View::Diff { .. } => ("Δ", "Changes".to_string()),
-            View::Files => ("▤", "Files".to_string()),
             View::Todo { .. } => ("☐", "Todos".to_string()),
             View::Docs { .. } => ("▤", app.docs.open.as_ref().map(|o| if o.title.is_empty() { o.rel.clone() } else { o.title.clone() }).unwrap_or_else(|| "Docs".to_string())),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
@@ -3231,8 +3537,7 @@ fn draw_dock_tab_row(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let tabs = app.dock_tabs.clone();
     let mut x = r.x + 1;
     let max_x = r.right().saturating_sub(8);
-    let plain = r.width < 35 && app.workspace_preview().is_some();
-    let padding = if plain { 2 } else { 5 };
+    let padding = 5;
     for (i, tab) in tabs.iter().enumerate() {
         let room = max_x.saturating_sub(x) as usize;
         if room <= padding {
@@ -3249,12 +3554,10 @@ fn draw_dock_tab_row(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         let bg = if live { pal.wall } else { pal.ground };
         let fg = if live { pal.ink } else { pal.dim };
         buf.set_style(tab_r, Style::new().bg(bg).fg(fg));
-        if !plain {
-            buf.set_string(tab_r.x + 1, r.y, icon, Style::new().bg(bg).fg(pal.beacon));
-        }
+        buf.set_string(tab_r.x + 1, r.y, icon, Style::new().bg(bg).fg(pal.beacon));
         let name_st = Style::new().bg(bg).fg(fg);
         let name_st = if live { name_st.add_modifier(Modifier::BOLD) } else { name_st };
-        buf.set_string(tab_r.x + if plain { 1 } else { 3 }, r.y, &label, name_st);
+        buf.set_string(tab_r.x + 3, r.y, &label, name_st);
         app.hits.push((tab_r, Hit::DockTab(i)));
         x = tab_r.right() + 1;
     }
@@ -3279,8 +3582,6 @@ fn dock_tab_label<'a>(app: &'a App, tab: &crate::app::DockTab) -> (&'a str, Stri
         }
         DockTab::Todo => ("☐", "Todos".into()),
         DockTab::Docs => ("▤", "Docs".into()),
-        DockTab::Diff => ("Δ", "Changes".into()),
-        DockTab::Files => ("▤", "Files".into()),
         DockTab::Usage => ("$", "Usage".into()),
         DockTab::Worktrees => ("⎇", "Worktrees".into()),
     }
@@ -3400,6 +3701,359 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x + 2, yy, fit(text, w as usize - 7), st.fg(if danger { pal.signal } else { pal.ink }).fg(if danger && confirm && on { pal.ground } else if danger { pal.signal } else { pal.ink }));
         buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
         hits.push((row, Hit::RoomAct(k)));
+    }
+    app.hits.extend(hits);
+}
+
+fn draw_popup_input(buf: &mut Buffer, r: Rect, text: &str, cursor: usize, focused: bool, pal: &Pal) -> Option<Position> {
+    if r.width < 4 || r.height == 0 {
+        return None;
+    }
+    let st = if focused {
+        Style::new().bg(pal.ground).fg(pal.ink)
+    } else {
+        Style::new().bg(mix(pal.ground, pal.wall, 0.5)).fg(pal.dim)
+    };
+    buf.set_style(r, st);
+    let inner_w = r.width.saturating_sub(2) as usize;
+    let cur_byte = cursor.min(text.len());
+    let cur_col = text[..cur_byte].width();
+    let scroll_col = (cur_col + 1).saturating_sub(inner_w);
+    let visible = crate::app::slice_cols(text, scroll_col, scroll_col + inner_w);
+    buf.set_string(r.x + 1, r.y, &visible, st);
+    if focused {
+        let dx = cur_col.saturating_sub(scroll_col).min(inner_w) as u16;
+        Some(Position::new(r.x + 1 + dx, r.y))
+    } else {
+        None
+    }
+}
+
+fn draw_branch_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) -> Option<Position> {
+    use crate::app::{branch_menu_actions, BranchAction, BranchMenuMode, View};
+    let Some(m) = app.branch_menu.as_ref() else { return None };
+    let hidden = match &app.view {
+        View::GitGraph(st) => Some(&st.hidden_branches),
+        _ => None,
+    };
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    let dim_st = base.fg(pal.dim);
+    let sep_st = base.fg(pal.haze);
+    let mut hits: Vec<(Rect, Hit)> = Vec::new();
+    let mut cursor_pos = None;
+
+    match &m.mode {
+        BranchMenuMode::Menu => {
+            let acts = branch_menu_actions(&m.target);
+            let has_top_group = acts.iter().any(|a| matches!(a, BranchAction::Rename | BranchAction::Push));
+            let has_copy = acts.iter().any(|a| matches!(a, BranchAction::CopyName));
+            let div_count = usize::from(has_top_group) + usize::from(has_copy && acts.len() > 1);
+            let w = 36u16.min(area.width);
+            let h = (4 + acts.len() + div_count) as u16;
+            let h = h.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let icon = if m.target.kind == crate::git::RefKind::Tag { "⚑" } else { "⎇" };
+            let title = format!("{icon} {}", m.target.name);
+            if y + 1 < card.bottom() {
+                buf.set_string(x + 2, y + 1, fit(&title, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            }
+            let mut yy = y + 2;
+            if yy < card.bottom() && w >= 4 {
+                buf.set_string(x + 1, yy, "─".repeat(w.saturating_sub(2) as usize), sep_st);
+                yy += 1;
+            }
+            for (k, act) in acts.iter().enumerate() {
+                if yy >= card.bottom().saturating_sub(1) {
+                    break;
+                }
+                if (*act == BranchAction::Archive && has_top_group)
+                    || (*act == BranchAction::CopyName && acts.len() > 1)
+                {
+                    if w >= 4 {
+                        buf.set_string(x + 1, yy, "─".repeat(w.saturating_sub(2) as usize), sep_st);
+                    }
+                    yy += 1;
+                    if yy >= card.bottom().saturating_sub(1) {
+                        break;
+                    }
+                }
+                let (label, key) = match act {
+                    BranchAction::Rename => ("Rename Branch…", "R"),
+                    BranchAction::Push => ("Push Branch…", "P"),
+                    BranchAction::Archive => ("Create Archive", "A"),
+                    BranchAction::ToggleFilter => {
+                        if hidden.is_some_and(|h| h.contains(&m.target.name)) {
+                            ("Select in Branches Dropdown", "U")
+                        } else {
+                            ("Unselect in Branches Dropdown", "U")
+                        }
+                    }
+                    BranchAction::CopyName => ("Copy Branch Name to Clipboard", "C"),
+                };
+                let row = Rect::new(x, yy, w, 1);
+                let st = if k == m.sel { base.bg(pal.wall) } else { base };
+                buf.set_style(row, st);
+                buf.set_string(x + 2, yy, fit(label, w.saturating_sub(6) as usize), st);
+                buf.set_string(x + w.saturating_sub(3), yy, key, st.fg(pal.dim));
+                hits.push((row, Hit::GraphBranchAct(k)));
+                yy += 1;
+            }
+        }
+        BranchMenuMode::Rename { input, cursor } => {
+            let w = 46u16.min(area.width);
+            let h = 7u16.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Rename {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if y + 3 < card.bottom() {
+                let inp_r = Rect::new(x + 2, y + 3, w.saturating_sub(4), 1);
+                cursor_pos = draw_popup_input(buf, inp_r, input, *cursor, true, pal);
+                hits.push((inp_r, Hit::GraphBranchModalOpt(0)));
+            }
+            if y + 5 < card.bottom() {
+                let save = " Rename ";
+                let cancel = " Cancel ";
+                let sr = Rect::new(x + 2, y + 5, save.width() as u16, 1);
+                let cr = Rect::new(sr.right() + 2, y + 5, cancel.width() as u16, 1);
+                buf.set_string(sr.x, sr.y, save, Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD));
+                if cr.right() < card.right() {
+                    buf.set_string(cr.x, cr.y, cancel, Style::new().bg(pal.wall).fg(pal.dim));
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+                hits.push((sr, Hit::GraphBranchModalConfirm));
+            }
+        }
+        BranchMenuMode::Push { remotes, remote_idx, force, sel } => {
+            let w = 42u16.min(area.width);
+            let h = if remotes.is_empty() { 6u16 } else { 9u16 }.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Push {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if remotes.is_empty() {
+                if y + 3 < card.bottom() {
+                    buf.set_string(x + 2, y + 3, "No git remotes configured.", dim_st);
+                }
+                if y + 4 < card.bottom() {
+                    let close = " Close ";
+                    let cr = Rect::new(x + 2, y + 4, close.width() as u16, 1);
+                    buf.set_string(cr.x, cr.y, close, Style::new().bg(pal.wall).fg(pal.ink));
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+            } else {
+                let remote_name = remotes.get(*remote_idx).map(String::as_str).unwrap_or("origin");
+                if y + 3 < card.bottom() {
+                    let row = Rect::new(x, y + 3, w, 1);
+                    let st = if *sel == 0 { base.bg(pal.wall) } else { base };
+                    buf.set_style(row, st);
+                    let val = if remotes.len() > 1 {
+                        format!("Remote   ◀ {remote_name} ▶")
+                    } else {
+                        format!("Remote   {remote_name}")
+                    };
+                    buf.set_string(x + 2, y + 3, fit(&val, w.saturating_sub(4) as usize), st);
+                    hits.push((row, Hit::GraphBranchModalOpt(0)));
+                }
+                if y + 4 < card.bottom() {
+                    let row = Rect::new(x, y + 4, w, 1);
+                    let st = if *sel == 1 { base.bg(pal.wall) } else { base };
+                    buf.set_style(row, st);
+                    let lbl = if *force { "[✓] Force with lease" } else { "[ ] Force with lease" };
+                    buf.set_string(x + 2, y + 4, fit(lbl, w.saturating_sub(4) as usize), st.fg(if *force { pal.signal } else { pal.ink }));
+                    hits.push((row, Hit::GraphBranchModalOpt(1)));
+                }
+                if y + 6 < card.bottom() {
+                    let push_lbl = " Push ";
+                    let cancel_lbl = " Cancel ";
+                    let pr = Rect::new(x + 2, y + 6, push_lbl.width() as u16, 1);
+                    let cr = Rect::new(pr.right() + 2, y + 6, cancel_lbl.width() as u16, 1);
+                    let pst = if *sel == 2 {
+                        Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+                    };
+                    let cst = if *sel == 3 {
+                        Style::new().bg(pal.wall).fg(pal.ink)
+                    } else {
+                        Style::new().bg(pal.wall).fg(pal.dim)
+                    };
+                    buf.set_string(pr.x, pr.y, push_lbl, pst);
+                    hits.push((pr, Hit::GraphBranchModalConfirm));
+                    if cr.right() < card.right() {
+                        buf.set_string(cr.x, cr.y, cancel_lbl, cst);
+                        hits.push((cr, Hit::GraphBranchModalCancel));
+                    }
+                }
+            }
+        }
+        BranchMenuMode::Archive { input, cursor, format_idx, sel } => {
+            let w = 56u16.min(area.width);
+            let h = 9u16.min(area.height);
+            let x = m.x.min(area.right().saturating_sub(w));
+            let y = if m.y + 1 + h <= area.bottom() { m.y + 1 } else { m.y.saturating_sub(h) }.max(area.y);
+            let card = Rect::new(x, y, w, h);
+            for yy in card.top()..card.bottom() {
+                buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+            }
+            hits.push((card, Hit::GraphBranchModalCard));
+
+            let hdr = format!("Create archive · {}", m.target.name);
+            buf.set_string(x + 2, y + 1, fit(&hdr, w.saturating_sub(4) as usize), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+            if y + 3 < card.bottom() {
+                let inp_r = Rect::new(x + 2, y + 3, w.saturating_sub(4), 1);
+                cursor_pos = draw_popup_input(buf, inp_r, input, *cursor, *sel == 0, pal);
+                hits.push((inp_r, Hit::GraphBranchModalOpt(0)));
+            }
+            if y + 5 < card.bottom() {
+                let row = Rect::new(x, y + 5, w, 1);
+                let fst = if *sel == 1 { base.bg(pal.wall) } else { base };
+                buf.set_style(row, fst);
+                let z_lbl = if *format_idx == 0 { " (•) .zip " } else { " ( ) .zip " };
+                let t_lbl = if *format_idx == 1 { " (•) .tar.gz " } else { " ( ) .tar.gz " };
+                let zr = Rect::new(x + 2, y + 5, z_lbl.width() as u16, 1);
+                let tr = Rect::new(zr.right() + 1, y + 5, t_lbl.width() as u16, 1);
+                buf.set_string(zr.x, zr.y, z_lbl, fst.fg(if *format_idx == 0 { pal.beacon } else { pal.dim }));
+                hits.push((zr, Hit::GraphBranchModalOpt(1)));
+                if tr.right() < card.right() {
+                    buf.set_string(tr.x, tr.y, t_lbl, fst.fg(if *format_idx == 1 { pal.beacon } else { pal.dim }));
+                    hits.push((tr, Hit::GraphBranchModalOpt(2)));
+                }
+            }
+            if y + 7 < card.bottom() {
+                let create_lbl = " Create Archive ";
+                let cancel_lbl = " Cancel ";
+                let ar = Rect::new(x + 2, y + 7, create_lbl.width() as u16, 1);
+                let cr = Rect::new(ar.right() + 2, y + 7, cancel_lbl.width() as u16, 1);
+                let ast = if *sel == 0 || *sel == 2 {
+                    Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+                };
+                let cst = if *sel == 3 {
+                    Style::new().bg(pal.wall).fg(pal.ink)
+                } else {
+                    Style::new().bg(pal.wall).fg(pal.dim)
+                };
+                buf.set_string(ar.x, ar.y, create_lbl, ast);
+                hits.push((ar, Hit::GraphBranchModalConfirm));
+                if cr.right() < card.right() {
+                    buf.set_string(cr.x, cr.y, cancel_lbl, cst);
+                    hits.push((cr, Hit::GraphBranchModalCancel));
+                }
+            }
+        }
+    }
+    app.hits.extend(hits);
+    cursor_pos
+}
+
+fn draw_branches_dropdown(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    use crate::app::View;
+    let (all_branches, refs, hidden) = match &app.view {
+        View::GitGraph(st) => (st.all_branches, st.available_refs.clone(), st.hidden_branches.clone()),
+        _ => return,
+    };
+    let Some(dd) = app.branches_dropdown.as_mut() else { return };
+    let w = 40u16.min(area.width);
+    let max_vis = area.height.saturating_sub(6).clamp(4, 14) as usize;
+    let shown_refs = refs.len().min(max_vis);
+    let h = (5 + shown_refs + usize::from(refs.is_empty())) as u16;
+    let h = h.min(area.height);
+    let x = dd.x.min(area.right().saturating_sub(w));
+    let y = dd.y.min(area.bottom().saturating_sub(h)).max(area.y);
+    let card = Rect::new(x, y, w, h);
+    dd.area = Some(card);
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    for yy in card.top()..card.bottom() {
+        buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+    }
+
+    let mut hits = Vec::new();
+    let r0 = Rect::new(x, y + 1, w, 1);
+    let all_on = all_branches && hidden.is_empty();
+    let st0 = if dd.sel == 0 { base.bg(pal.wall) } else { base };
+    buf.set_style(r0, st0);
+    let mark0 = if all_on { "●" } else { "○" };
+    buf.set_string(x + 2, y + 1, format!("{mark0} All branches"), st0.fg(if all_on { pal.beacon } else { pal.ink }));
+    hits.push((r0, Hit::GraphBranchFilterAll));
+
+    if y + 2 < card.bottom() {
+        let r1 = Rect::new(x, y + 2, w, 1);
+        let st1 = if dd.sel == 1 { base.bg(pal.wall) } else { base };
+        buf.set_style(r1, st1);
+        let mark1 = if !all_branches { "●" } else { "○" };
+        buf.set_string(x + 2, y + 2, format!("{mark1} Current branch only"), st1.fg(if !all_branches { pal.beacon } else { pal.ink }));
+        hits.push((r1, Hit::GraphBranchFilterCurrent));
+    }
+
+    if y + 3 < card.bottom() && w >= 4 {
+        buf.set_string(x + 1, y + 3, "─".repeat(w.saturating_sub(2) as usize), base.fg(pal.haze));
+    }
+
+    if refs.is_empty() {
+        if y + 4 < card.bottom() {
+            buf.set_string(x + 2, y + 4, "No branches found.", base.fg(pal.dim));
+        }
+    } else {
+        let list_h = card.bottom().saturating_sub(y + 5).max(1) as usize;
+        if dd.snap {
+            if dd.sel >= 2 {
+                let ridx = dd.sel - 2;
+                if ridx < dd.scroll {
+                    dd.scroll = ridx;
+                } else if ridx >= dd.scroll + list_h {
+                    dd.scroll = ridx + 1 - list_h;
+                }
+            } else {
+                dd.scroll = 0;
+            }
+            dd.snap = false;
+        }
+        dd.scroll = dd.scroll.min(refs.len().saturating_sub(list_h));
+        for (n, gref) in refs.iter().enumerate().skip(dd.scroll).take(list_h) {
+            let yy = y + 4 + (n - dd.scroll) as u16;
+            if yy >= card.bottom().saturating_sub(1) {
+                break;
+            }
+            let row = Rect::new(x, yy, w, 1);
+            let on = dd.sel == 2 + n;
+            let st = if on { base.bg(pal.wall) } else { base };
+            buf.set_style(row, st);
+            let checked = !hidden.contains(&gref.name);
+            let box_ch = if checked { "[✓]" } else { "[ ]" };
+            let tag = match gref.kind {
+                crate::git::RefKind::Head => "head",
+                crate::git::RefKind::Branch => "branch",
+                crate::git::RefKind::Remote => "remote",
+                crate::git::RefKind::Tag => "tag",
+            };
+            let lbl = format!("{box_ch} {}", gref.name);
+            buf.set_string(x + 2, yy, fit(&lbl, w.saturating_sub(11) as usize), st.fg(if checked { pal.ink } else { pal.dim }));
+            buf.set_string(x + w.saturating_sub(8), yy, format!("{tag:>6}"), st.fg(pal.dim));
+            hits.push((row, Hit::GraphBranchFilterToggle(gref.name.clone())));
+        }
     }
     app.hits.extend(hits);
 }
@@ -3582,15 +4236,16 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let selected = targets.get(*sel).cloned();
     let confirm = *confirm;
 
+    let vis_start = lines.partition_point(|(raw_idx, _)| *raw_idx < start);
+    let vis_end = lines.partition_point(|(raw_idx, _)| *raw_idx < end);
     let height = body.height as usize;
-    *scroll = (*scroll).clamp(start, end.saturating_sub(height).max(start));
+    *scroll = (*scroll).clamp(vis_start, vis_end.saturating_sub(height).max(vis_start));
     let mut hits: Vec<(Rect, Hit)> = Vec::new();
-    for (k, l) in lines.iter().skip(*scroll).take(height.min(end.saturating_sub(*scroll))).enumerate() {
-        let abs = *scroll + k;
+    for (k, (raw_idx, l)) in lines[vis_start..vis_end].iter().skip(*scroll - vis_start).take(height).enumerate() {
         let y = body.y + k as u16;
         let row = Rect::new(body.x, y, body.width, 1);
-        let is_header = selected.as_ref().is_some_and(|t| t.line == abs);
-        let in_body = selected.as_ref().is_some_and(|t| abs > t.line && abs < t.end_line);
+        let is_header = selected.as_ref().is_some_and(|t| t.line == *raw_idx);
+        let in_body = selected.as_ref().is_some_and(|t| *raw_idx > t.line && *raw_idx < t.end_line);
         buf.set_line(body.x + 2, y, l, w);
         if is_header {
             let bg = if confirm { mix(pal.ground, pal.ember, 0.22) } else { pal.wall };
@@ -3601,7 +4256,7 @@ fn draw_diff(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let mark = if confirm { pal.ember } else { pal.dim };
             buf.set_string(body.x, y, "│", Style::new().fg(mark));
         }
-        if let Some(idx) = targets.partition_point(|t| t.line <= abs).checked_sub(1) {
+        if let Some(idx) = targets.partition_point(|t| t.line <= *raw_idx).checked_sub(1) {
             hits.push((row, Hit::DiffSel(idx)));
         }
     }
@@ -3632,17 +4287,51 @@ fn draw_diff_actions(buf: &mut Buffer, r: Rect, pal: &Pal, mode: crate::app::Dif
     hits
 }
 
-fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<Line<'static>> {
-    let mut lang = String::new();
+fn parse_diff_hunk_header(hunk: &str) -> (usize, usize, String) {
+    let mut ranges = hunk.split_whitespace();
+    let first = |range: Option<&str>| range.and_then(|s| s.get(1..))
+        .and_then(|s| s.split(',').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let old = first(ranges.next());
+    let new = first(ranges.next());
+    let title = format!("  Line {new}{}", hunk.split_once(" @@").map_or(String::new(), |(_, context)| workspace_line(context)));
+    (old, new, title)
+}
+
+fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<(usize, Line<'static>)> {
+    wrap_diff_lines(raw, "", width, pal, false)
+}
+
+fn diff_wrapped_file_lines(raw: &[&str], default_lang: &str, width: u16, pal: &Pal) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = wrap_diff_lines(raw, default_lang, width, pal, true)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    if out.is_empty() {
+        let msg = if raw.iter().any(|l| l.starts_with("Binary files ") || *l == "GIT binary patch") {
+            "Binary file changed"
+        } else {
+            "No text changes"
+        };
+        out.push(Line::styled(fit(msg, width as usize), Style::new().fg(pal.dim)));
+    }
+    out
+}
+
+fn wrap_diff_lines(raw: &[&str], default_lang: &str, width: u16, pal: &Pal, blank_between_hunks: bool) -> Vec<(usize, Line<'static>)> {
+    let mut lang = default_lang.to_string();
     let (mut old, mut new) = (0usize, 0usize);
     let mut in_hunk = false;
     let w = width as usize;
     let gutter = if w >= 36 { 12 } else { 6 };
+    let code_w = w.saturating_sub(gutter + 2).max(1);
+    let blank_nums = " ".repeat(gutter);
     let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-    raw.iter().map(|line| {
+    let mut out = Vec::new();
+    for (raw_idx, line) in raw.iter().enumerate() {
         if line.starts_with("diff --git ") {
             in_hunk = false;
-            lang.clear();
+            lang = default_lang.to_string();
+            continue;
         }
         if !in_hunk && let Some(path) = line.strip_prefix("+++ ")
             && let Some(path) = crate::app::unquote_diff_header_path(path, "b/")
@@ -3650,17 +4339,23 @@ fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<Line<'static>> {
             lang = crate::hl::lang_of(&path).to_string();
         }
         if let Some(hunk) = line.strip_prefix("@@ ") {
-            let mut ranges = hunk.split_whitespace();
-            let first = |range: Option<&str>| range.and_then(|s| s.get(1..))
-                .and_then(|s| s.split(',').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
-            old = first(ranges.next());
-            new = first(ranges.next());
+            let title;
+            (old, new, title) = parse_diff_hunk_header(hunk);
             in_hunk = true;
-            let title = format!("  Line {new}{}", hunk.split_once(" @@").map_or(String::new(), |(_, context)| workspace_line(context)));
-            return Line::styled(fit(&title, w), Style::new().fg(pal.beacon));
+            if blank_between_hunks && !out.is_empty() {
+                out.push((raw_idx, Line::default()));
+            }
+            let title_style = Style::new().fg(pal.beacon);
+            let inner = title.trim_start();
+            let wrap_w = w.saturating_sub(2).max(1);
+            for range in preview_wrap(inner, wrap_w) {
+                let text = format!("  {}", inner[range].trim_start());
+                out.push((raw_idx, Line::styled(fit(&text, w), title_style)));
+            }
+            continue;
         }
         if !in_hunk {
-            return Line::default();
+            continue;
         }
         let (before, after, sign, color, bg, code) = match line.as_bytes().first() {
             Some(b'+') => {
@@ -3676,26 +4371,38 @@ fn diff_code_lines(raw: &[&str], width: u16, pal: &Pal) -> Vec<Line<'static>> {
                 new += 1;
                 (Some(old - 1), Some(new - 1), " ", pal.dim, pal.ground, &line[1..])
             }
-            _ => return Line::styled(fit(&workspace_line(line), w), Style::new().fg(pal.dim)),
+            _ => {
+                let text = workspace_line(line);
+                let style = Style::new().fg(pal.dim);
+                for range in preview_wrap(&text, w.max(1)) {
+                    out.push((raw_idx, Line::styled(text[range].to_string(), style)));
+                }
+                continue;
+            }
         };
         let nums = if gutter == 12 {
             format!("{:>5} {:>5} ", number(before), number(after))
         } else {
             format!("{:>5} ", number(after.or(before)))
         };
-        let code = fit(&workspace_line(code), w.saturating_sub(gutter + 2));
-        let pad = w.saturating_sub(gutter + 2 + code.width());
+        let code_text = workspace_line(code);
         let base = Style::new().bg(bg).fg(pal.ink);
-        let mut spans = vec![
-            Span::styled(fit(&nums, gutter), base.fg(pal.dim)),
-            Span::styled(format!("{sign} "), base.fg(color)),
-        ];
-        spans.extend(crate::hl::line(&code, &lang, &pal.syn, base));
-        if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), base));
+        for (range, body) in wrap_highlighted_ranges(&code_text, &lang, base, &pal.syn, code_w) {
+            let first = range.start == 0;
+            let mut spans = vec![
+                Span::styled(if first { fit(&nums, gutter) } else { blank_nums.clone() }, base.fg(pal.dim)),
+                Span::styled(if first { format!("{sign} ") } else { "  ".to_string() }, base.fg(color)),
+            ];
+            let chunk_w = code_text[range].width();
+            spans.extend(body);
+            let pad = w.saturating_sub(gutter + 2 + chunk_w);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base));
+            }
+            out.push((raw_idx, Line::from(spans)));
         }
-        Line::from(spans)
-    }).collect()
+    }
+    out
 }
 
 fn workspace_line(line: &str) -> String {
@@ -3742,6 +4449,31 @@ fn preview_wrap(line: &str, width: usize) -> Vec<std::ops::Range<usize>> {
     rows
 }
 
+fn wrap_highlighted_ranges(line: &str, lang: &str, base: Style, syn: &crate::theme::Syn, width: usize) -> Vec<(std::ops::Range<usize>, Vec<Span<'static>>)> {
+    let highlighted = crate::hl::line(line, lang, syn, base);
+    let mut spans = highlighted.iter().peekable();
+    let mut offset = 0;
+    let mut out = Vec::new();
+    for range in preview_wrap(line, width) {
+        let mut row = Vec::new();
+        while let Some(span) = spans.peek() {
+            let end = offset + span.content.len();
+            let start_in_span = range.start.saturating_sub(offset);
+            let end_in_span = range.end.min(end).saturating_sub(offset);
+            if start_in_span < end_in_span {
+                row.push(Span::styled(span.content[start_in_span..end_in_span].to_string(), span.style));
+            }
+            if range.end < end {
+                break;
+            }
+            spans.next();
+            offset = end;
+        }
+        out.push((range, row));
+    }
+    out
+}
+
 fn file_preview_layout(contents: &str, lang: &str, width: u16, pal: &Pal) -> crate::explorer::PreviewLayout {
     use crate::explorer::{PreviewLayout, PreviewRow};
 
@@ -3753,25 +4485,10 @@ fn file_preview_layout(contents: &str, lang: &str, width: u16, pal: &Pal) -> cra
 
     for (number, line) in contents.lines().enumerate() {
         let line = workspace_line(line);
-        let highlighted = crate::hl::line(&line, lang, &pal.syn, base);
-        let mut spans = highlighted.iter().peekable();
-        let mut offset = 0;
-        for range in preview_wrap(&line, text_width) {
+        for (range, body) in wrap_highlighted_ranges(&line, lang, base, &pal.syn, text_width) {
             let label = if range.start == 0 { format!(" {:>numbers$} ", number + 1) } else { " ".repeat(gutter) };
             let mut row = vec![Span::styled(label, base.fg(pal.dim))];
-            while let Some(span) = spans.peek() {
-                let end = offset + span.content.len();
-                let start_in_span = range.start.saturating_sub(offset);
-                let end_in_span = range.end.min(end).saturating_sub(offset);
-                if start_in_span < end_in_span {
-                    row.push(Span::styled(span.content[start_in_span..end_in_span].to_string(), span.style));
-                }
-                if range.end < end {
-                    break;
-                }
-                spans.next();
-                offset = end;
-            }
+            row.extend(body);
             rows.push(PreviewRow { origin: (number, range.start), line: Line::from(row) });
         }
     }
@@ -4584,6 +5301,690 @@ fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
+fn graph_lane_color(idx: usize, pal: &Pal) -> Color {
+    [pal.beacon, pal.hues[1], pal.hues[2], pal.hues[3], pal.hues[4], pal.hues[0]][idx % 6]
+}
+
+fn format_commit_time(ts: i64, off: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let local = ts + off;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let hour = secs / 3600;
+    let min = (secs % 3600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+fn graph_ref_style(r: &crate::git::GraphRef, pal: &Pal) -> Style {
+    use crate::git::RefKind;
+    if r.is_head {
+        Style::new().bg(mix(pal.wall, pal.beacon, 0.28)).fg(pal.signal).add_modifier(Modifier::BOLD)
+    } else {
+        match r.kind {
+            RefKind::Head => Style::new().bg(mix(pal.wall, pal.beacon, 0.28)).fg(pal.signal).add_modifier(Modifier::BOLD),
+            RefKind::Branch => Style::new().bg(pal.wall).fg(pal.ok).add_modifier(Modifier::BOLD),
+            RefKind::Remote => Style::new().bg(pal.wall).fg(pal.hues[1]),
+            RefKind::Tag => Style::new().bg(pal.wall).fg(pal.hues[4]),
+        }
+    }
+}
+
+fn draw_ref_pills(
+    buf: &mut Buffer,
+    mut x: u16,
+    y: u16,
+    max_x: u16,
+    refs: &[crate::git::GraphRef],
+    cap_each: usize,
+    hidden: Option<&std::collections::BTreeSet<String>>,
+    pal: &Pal,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> u16 {
+    for (idx, r) in refs.iter().enumerate() {
+        let label = if r.is_head && r.name != "HEAD" {
+            format!(" HEAD → {} ", r.name)
+        } else if r.kind == crate::git::RefKind::Tag {
+            format!(" ⚑ {} ", r.name)
+        } else {
+            format!(" {} ", r.name)
+        };
+        let room = max_x.saturating_sub(x) as usize;
+        let lim = if cap_each > 0 { room.min(cap_each) } else { room };
+        if lim < 5 {
+            let left = refs.len() - idx;
+            let more = format!("+{left}");
+            if max_x.saturating_sub(x) as usize >= more.len() {
+                buf.set_string(x, y, &more, Style::new().fg(pal.dim));
+                x += more.len() as u16 + 1;
+            }
+            break;
+        }
+        let shown = fit(&label, lim);
+        let w = shown.width() as u16;
+        let st = if hidden.is_some_and(|h| h.contains(&r.name)) {
+            Style::new().bg(pal.wall).fg(pal.dim)
+        } else {
+            graph_ref_style(r, pal)
+        };
+        buf.set_string(x, y, &shown, st);
+        if w > 0 {
+            hits.push((Rect::new(x, y, w, 1), Hit::GraphRef(r.clone())));
+        }
+        x += w + 1;
+    }
+    x
+}
+
+fn commit_message_lines(subject: &str, body: &str, width: usize, info_bg: Style, pal: &Pal) -> Vec<Line<'static>> {
+    let w = width.max(12);
+    let subj_st = info_bg.fg(pal.ink).add_modifier(Modifier::BOLD);
+    let mut out = md::wrap(&[Span::styled(subject.to_string(), subj_st)], w, Span::raw(""), Span::raw(""));
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let body_st = info_bg.fg(pal.dim);
+    let mut prev_blank = false;
+    for raw in trimmed.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            if !prev_blank {
+                out.push(Line::default());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+        let indent = if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") {
+            "  "
+        } else {
+            ""
+        };
+        out.extend(md::wrap(
+            &[Span::styled(line.to_string(), body_st)],
+            w,
+            Span::raw(""),
+            Span::styled(indent.to_string(), body_st),
+        ));
+    }
+    out
+}
+
+fn draw_git_graph(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::app::{GraphFocus, View};
+    if r.height < 4 || r.width < 20 {
+        return;
+    }
+    let off = crate::usage::utc_offset();
+    let now = crate::app::unix_now() as i64;
+    let active_bg = mix(pal.wall, pal.haze, 0.55);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    let hs = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_style(r, plain);
+    buf.set_style(Rect::new(r.x, r.y, r.width, 1), hs);
+
+    let View::GitGraph(st) = &mut app.view else { return };
+    st.graph_area = None;
+    st.files_area = None;
+    st.diff_area = None;
+
+    let repo_label = st
+        .repo
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "no repo".to_string());
+
+    let mut rx = r.right().saturating_sub(1);
+    let refresh_lbl = " ↻ ";
+    let rw = refresh_lbl.width() as u16;
+    if rx > r.x + rw + 14 {
+        rx -= rw;
+        buf.set_string(rx, r.y, refresh_lbl, hs.fg(pal.beacon));
+        app.hits.push((Rect::new(rx, r.y, rw, 1), Hit::GraphRefresh));
+    }
+    let det_lbl = if st.detail_open { " ▾ details " } else { " ▸ details " };
+    let dw = det_lbl.width() as u16;
+    if rx > r.x + dw + 14 {
+        rx -= dw + 1;
+        buf.set_string(rx, r.y, det_lbl, hs.fg(if st.detail_open { pal.ink } else { pal.dim }));
+        app.hits.push((Rect::new(rx, r.y, dw, 1), Hit::GraphToggleDetail));
+    }
+    let total_refs = st.available_refs.len();
+    let shown_refs = st.available_refs.iter().filter(|r| !st.hidden_branches.contains(&r.name)).count();
+    let drop_lbl = if !st.all_branches {
+        " branches ▾ ".to_string()
+    } else if !st.hidden_branches.is_empty() && total_refs > 0 {
+        format!(" {shown_refs}/{total_refs} branches ▾ ")
+    } else {
+        " branches ▾ ".to_string()
+    };
+    let drw = drop_lbl.width() as u16;
+    if rx > r.x + drw + 14 {
+        rx -= drw + 1;
+        let active = app.branches_dropdown.is_some() || (st.all_branches && !st.hidden_branches.is_empty());
+        buf.set_string(rx, r.y, &drop_lbl, hs.fg(if active { pal.beacon } else { pal.dim }));
+        app.hits.push((Rect::new(rx, r.y, drw, 1), Hit::GraphBranchesMenu));
+    }
+    let br_lbl = if st.all_branches { " all " } else { " current " };
+    let bw = br_lbl.width() as u16;
+    if rx > r.x + bw + 14 {
+        rx -= bw + 1;
+        buf.set_string(rx, r.y, br_lbl, hs.fg(if st.all_branches && st.hidden_branches.is_empty() { pal.beacon } else { pal.ink }));
+        app.hits.push((Rect::new(rx, r.y, bw, 1), Hit::GraphToggleBranches));
+    }
+
+    let mut lx = r.x + 1;
+    let repo_room = rx.saturating_sub(lx + 1) as usize;
+    let repo_shown = fit(&repo_label, repo_room.min(18));
+    let repo_w = repo_shown.width() as u16;
+    buf.set_string(lx, r.y, &repo_shown, hs.fg(pal.ink).add_modifier(Modifier::BOLD));
+    lx += repo_w + 2;
+
+    if lx + 8 < rx {
+        let search_txt = if st.searching {
+            format!(" / {}▏", st.query)
+        } else if !st.query.is_empty() {
+            format!(" / {} ", st.query)
+        } else {
+            " / search… ".to_string()
+        };
+        let search_st = if st.searching {
+            Style::new().bg(active_bg).fg(pal.beacon).add_modifier(Modifier::BOLD)
+        } else if !st.query.is_empty() {
+            Style::new().bg(active_bg).fg(pal.ink)
+        } else {
+            hs.fg(pal.dim)
+        };
+        let sw = (search_txt.width() as u16).min(rx.saturating_sub(lx + 1));
+        buf.set_string(lx, r.y, fit(&search_txt, sw as usize), search_st);
+        app.hits.push((Rect::new(lx, r.y, sw, 1), Hit::GraphSearch));
+    }
+
+    let has_col_hdr = r.height >= 12 && r.width >= 48;
+    if has_col_hdr {
+        let cy = r.y + 1;
+        buf.set_string(r.x + 2, cy, "Commit", plain.fg(pal.dim));
+        let mut cx = r.right().saturating_sub(8);
+        buf.set_string(cx, cy, "SHA", plain.fg(pal.dim));
+        cx = cx.saturating_sub(6);
+        buf.set_string(cx, cy, "Age", plain.fg(pal.dim));
+        if r.width >= 62 {
+            cx = cx.saturating_sub(14);
+            buf.set_string(cx, cy, "Author", plain.fg(pal.dim));
+        }
+    }
+
+    let top_off = 1 + u16::from(has_col_hdr);
+    let body = Rect::new(r.x, r.y + top_off, r.width, r.height - top_off);
+    if let Some(err) = &st.error {
+        buf.set_string(body.x + 2, body.y + 1, fit(err, body.width.saturating_sub(4) as usize), plain.fg(pal.ember));
+        return;
+    }
+    if st.busy && st.commits.is_empty() {
+        buf.set_string(body.x + 2, body.y + 1, "loading git graph…", plain.fg(pal.dim));
+        return;
+    }
+
+    let filtered = st.filtered_commits();
+    if filtered.is_empty() {
+        let msg = if st.query.is_empty() { "No commits in this repository." } else { "No matching commits." };
+        buf.set_string(body.x + 2, body.y + 1, fit(msg, body.width.saturating_sub(4) as usize), plain.fg(pal.dim));
+        return;
+    }
+
+    st.sel = st.sel.min(filtered.len() - 1);
+    let show_detail = st.detail_open && body.height >= 12;
+    let has_body = st.detail.as_ref().is_some_and(|d| !d.body.trim().is_empty());
+    let graph_h = if show_detail {
+        let pct = if has_body { 34 } else { 42 };
+        (body.height * pct / 100).clamp(4, body.height.saturating_sub(7))
+    } else {
+        body.height
+    };
+    let graph_r = Rect::new(body.x, body.y, body.width, graph_h);
+    st.graph_area = Some(graph_r);
+
+    enum VisualRow<'a> {
+        Commit { filtered_idx: usize, commit_idx: usize, row: Option<&'a crate::git::GraphRow> },
+        Connector { spans: &'a [crate::git::GraphSpan] },
+    }
+    let mut visual: Vec<VisualRow<'_>> = Vec::new();
+    let mut sel_vis = 0usize;
+    if st.query.trim().is_empty() {
+        for (idx, c_idx) in filtered.iter().enumerate() {
+            if idx == st.sel {
+                sel_vis = visual.len();
+            }
+            let row = st.rows.get(*c_idx);
+            visual.push(VisualRow::Commit { filtered_idx: idx, commit_idx: *c_idx, row });
+            if let Some(conn) = row.and_then(|r| r.connector.as_deref()) {
+                visual.push(VisualRow::Connector { spans: conn });
+            }
+        }
+    } else {
+        for (idx, c_idx) in filtered.iter().enumerate() {
+            if idx == st.sel {
+                sel_vis = visual.len();
+            }
+            visual.push(VisualRow::Commit { filtered_idx: idx, commit_idx: *c_idx, row: None });
+        }
+    }
+
+    let vh = graph_r.height as usize;
+    let max_scroll = visual.len().saturating_sub(vh);
+    if st.snap_sel {
+        if sel_vis < st.list_scroll {
+            st.list_scroll = sel_vis;
+        } else if sel_vis >= st.list_scroll + vh {
+            st.list_scroll = sel_vis + 1 - vh;
+        }
+        st.snap_sel = false;
+    }
+    st.list_scroll = st.list_scroll.min(max_scroll);
+
+    for (n, vrow) in visual.iter().skip(st.list_scroll).take(vh).enumerate() {
+        let y = graph_r.y + n as u16;
+        let row_r = Rect::new(graph_r.x, y, graph_r.width, 1);
+        match vrow {
+            VisualRow::Connector { spans } => {
+                let mut gx = graph_r.x + 1;
+                for sp in *spans {
+                    if gx >= graph_r.right() {
+                        break;
+                    }
+                    if sp.ch != ' ' {
+                        buf.set_string(gx, y, sp.ch.to_string(), plain.fg(graph_lane_color(sp.color, pal)));
+                    }
+                    gx += 1;
+                }
+            }
+            VisualRow::Commit { filtered_idx, commit_idx, row } => {
+                let c = &st.commits[*commit_idx];
+                let selected = *filtered_idx == st.sel;
+                let row_st = if selected { Style::new().bg(active_bg).fg(pal.ink) } else { plain };
+                buf.set_style(row_r, row_st);
+                let accent = row.map_or(pal.beacon, |gr| graph_lane_color(gr.color, pal));
+                if selected {
+                    let bar_col = if st.focus == GraphFocus::Commits { accent } else { pal.dim };
+                    buf.set_string(graph_r.x, y, "▌", row_st.fg(bar_col));
+                }
+
+                let mut lx = graph_r.x + 1;
+                if let Some(gr) = row {
+                    for sp in &gr.node {
+                        if lx + 2 >= graph_r.right() {
+                            break;
+                        }
+                        if sp.ch != ' ' {
+                            buf.set_string(lx, y, sp.ch.to_string(), row_st.fg(graph_lane_color(sp.color, pal)));
+                        }
+                        lx += 1;
+                    }
+                    lx += 2;
+                } else {
+                    let glyph = if c.uncommitted > 0 { "○" } else if c.refs.iter().any(|r| r.is_head) { "◉" } else { "●" };
+                    buf.set_string(lx, y, glyph, row_st.fg(accent));
+                    lx += 2;
+                }
+
+                let mut right_edge = graph_r.right().saturating_sub(1);
+                if graph_r.width >= 38 {
+                    let hash_w = 7u16;
+                    let hx = right_edge.saturating_sub(hash_w);
+                    let hst = if c.uncommitted > 0 { row_st.fg(pal.beacon) } else { row_st.fg(pal.hues[4]) };
+                    buf.set_string(hx, y, fit(&c.short, hash_w as usize), hst);
+                    right_edge = hx.saturating_sub(1);
+
+                    let age = if c.uncommitted > 0 { "now".to_string() } else { clock(now.saturating_sub(c.time).max(0) as u64) };
+                    if right_edge > lx + 12 {
+                        let ax = right_edge.saturating_sub(5);
+                        buf.set_string(ax, y, format!("{age:>4}"), row_st.fg(pal.dim));
+                        right_edge = ax.saturating_sub(1);
+                    }
+                    if graph_r.width >= 62 && right_edge > lx + 20 {
+                        let auth_w = 12u16;
+                        let aux = right_edge.saturating_sub(auth_w);
+                        buf.set_string(aux, y, fit(&c.author, auth_w as usize), row_st.fg(pal.dim));
+                        right_edge = aux.saturating_sub(2);
+                    }
+                }
+
+                if !c.refs.is_empty() && lx + 20 < right_edge {
+                    let pill_max = right_edge.saturating_sub(18).max(lx);
+                    lx = draw_ref_pills(buf, lx, y, pill_max, &c.refs, 22, Some(&st.hidden_branches), pal, &mut app.hits);
+                }
+                if lx < right_edge {
+                    let msg_st = if c.uncommitted > 0 {
+                        row_st.fg(pal.beacon).add_modifier(Modifier::BOLD)
+                    } else if selected {
+                        row_st.add_modifier(Modifier::BOLD)
+                    } else {
+                        row_st
+                    };
+                    buf.set_string(lx, y, fit(&c.subject, (right_edge - lx) as usize), msg_st);
+                }
+                app.hits.push((row_r, Hit::GraphSelect(*filtered_idx)));
+            }
+        }
+    }
+
+    if !show_detail {
+        return;
+    }
+
+    let detail_r = Rect::new(body.x, body.y + graph_h, body.width, body.height - graph_h);
+    for x in detail_r.left()..detail_r.right() {
+        buf.set_string(x, detail_r.y, "─", plain.fg(pal.haze));
+    }
+    let detail_body = Rect::new(detail_r.x, detail_r.y + 1, detail_r.width, detail_r.height.saturating_sub(1));
+    if detail_body.height < 4 {
+        return;
+    }
+
+    let selected_hash = st.commits[filtered[st.sel]].hash.clone();
+    if st.detail_loading.as_deref() == Some(selected_hash.as_str()) && st.detail.as_ref().is_none_or(|d| d.hash != selected_hash) {
+        buf.set_string(detail_body.x + 2, detail_body.y + 1, "loading commit details…", plain.fg(pal.dim));
+        return;
+    }
+    let Some(detail) = st.detail.as_ref() else {
+        buf.set_string(detail_body.x + 2, detail_body.y + 1, "Select a commit to inspect its changes.", plain.fg(pal.dim));
+        return;
+    };
+
+    let mut dy = detail_body.y;
+    let info_bg = Style::new().bg(pal.wall).fg(pal.ink);
+    let is_wt = detail.hash.is_empty();
+    let has_sep = detail_body.height >= 6;
+    let dt = if is_wt { String::new() } else { format_commit_time(detail.time, off) };
+    let rel = if is_wt { String::new() } else { clock(now.saturating_sub(detail.time).max(0) as u64) };
+    let when = if dt.is_empty() { rel } else { format!("{dt} ({rel})") };
+    let who = if detail.email.is_empty() {
+        detail.author.clone()
+    } else {
+        format!("{} <{}>", detail.author, detail.email)
+    };
+    let meta = format!("{who}  ·  {when}");
+    let parent_pills: Vec<(String, String)> = detail.parents.iter()
+        .map(|p| (p.clone(), format!(" {} ", p.chars().take(7).collect::<String>())))
+        .collect();
+    let parents_w: usize = if parent_pills.is_empty() {
+        0
+    } else {
+        "parents ".len() + parent_pills.iter().map(|(_, lbl)| lbl.width() + 1).sum::<usize>()
+    };
+    let inline_parents = !is_wt && !parent_pills.is_empty()
+        && detail_body.width as usize >= meta.width() + parents_w + 6;
+    let separate_parents = !is_wt && !parent_pills.is_empty() && !inline_parents;
+
+    let msg_w = detail_body.width.saturating_sub(4) as usize;
+    let all_msg = if is_wt {
+        Vec::new()
+    } else {
+        commit_message_lines(&detail.subject, &detail.body, msg_w, info_bg, pal)
+    };
+    let min_split = 5u16.min(detail_body.height / 2);
+    let (card_h, shown_msg) = if is_wt {
+        (1u16.min(detail_body.height.saturating_sub(2)), 0usize)
+    } else {
+        let meta_rows = 2u16 + u16::from(separate_parents);
+        let msg_cap = (detail_body.height.saturating_sub(meta_rows + 1 + u16::from(has_sep) + min_split) as usize).max(1);
+        let shown = all_msg.len().min(msg_cap);
+        let h = (meta_rows + shown as u16 + 1).min(detail_body.height.saturating_sub(2 + u16::from(has_sep)));
+        (h, shown)
+    };
+    let header_h = card_h + u16::from(has_sep);
+    buf.set_style(Rect::new(detail_body.x, dy, detail_body.width, card_h), info_bg);
+
+    let close_lbl = " × ";
+    let close_r = Rect::new(detail_body.right().saturating_sub(close_lbl.width() as u16), dy, close_lbl.width() as u16, 1);
+    buf.set_string(close_r.x, dy, close_lbl, info_bg.fg(pal.dim));
+    app.hits.push((close_r, Hit::GraphToggleDetail));
+
+    let mut hdr_end = close_r.x.saturating_sub(1);
+    if is_wt {
+        let total_adds: usize = detail.files.iter().map(|f| f.adds).sum();
+        let total_dels: usize = detail.files.iter().map(|f| f.dels).sum();
+        let fc = detail.files.len();
+        let title = format!("Uncommitted · {fc} file{}", if fc == 1 { "" } else { "s" });
+        let mut hx = detail_body.x + 2;
+        let shown = fit(&title, hdr_end.saturating_sub(hx) as usize);
+        buf.set_string(hx, dy, &shown, info_bg.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        hx += shown.width() as u16 + 2;
+        if hx + 6 <= hdr_end && (total_adds > 0 || total_dels > 0) {
+            let add_s = format!("+{total_adds}");
+            buf.set_string(hx, dy, &add_s, info_bg.fg(pal.ok));
+            hx += add_s.width() as u16 + 1;
+            let del_s = format!("−{total_dels}");
+            if hx + (del_s.width() as u16) <= hdr_end {
+                buf.set_string(hx, dy, &del_s, info_bg.fg(pal.ember));
+            }
+        }
+    } else {
+        if hdr_end > detail_body.x + 20 {
+            let copy_lbl = " copy ";
+            let copy_r = Rect::new(hdr_end.saturating_sub(copy_lbl.width() as u16), dy, copy_lbl.width() as u16, 1);
+            buf.set_string(copy_r.x, dy, copy_lbl, info_bg.fg(pal.beacon));
+            app.hits.push((copy_r, Hit::GraphCopyHash));
+            hdr_end = copy_r.x.saturating_sub(1);
+        }
+
+        let hash_lbl = if detail_body.width >= 68 {
+            format!("commit {}", detail.hash)
+        } else {
+            format!("commit {}", detail.hash.chars().take(12).collect::<String>())
+        };
+        let mut hx = detail_body.x + 2;
+        let hw = hdr_end.saturating_sub(hx) as usize;
+        let shown_hash = fit(&hash_lbl, hw);
+        buf.set_string(hx, dy, &shown_hash, info_bg.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        hx += shown_hash.width() as u16 + 1;
+        if !detail.refs.is_empty() && hx + 6 < hdr_end {
+            draw_ref_pills(buf, hx, dy, hdr_end, &detail.refs, 0, Some(&st.hidden_branches), pal, &mut app.hits);
+        }
+        dy += 1;
+
+        let card_bottom = detail_body.y + card_h;
+        if dy < card_bottom {
+            let meta_max = if inline_parents {
+                detail_body.width.saturating_sub(4 + parents_w as u16) as usize
+            } else {
+                detail_body.width.saturating_sub(4) as usize
+            };
+            buf.set_string(detail_body.x + 2, dy, fit(&meta, meta_max), info_bg.fg(pal.dim));
+            if inline_parents {
+                let mut px = detail_body.right().saturating_sub(parents_w as u16 + 1);
+                buf.set_string(px, dy, "parents ", info_bg.fg(pal.dim));
+                px += 8;
+                for (p, lbl) in &parent_pills {
+                    let pw = lbl.width() as u16;
+                    buf.set_string(px, dy, lbl, info_bg.fg(pal.hues[1]).add_modifier(Modifier::UNDERLINED));
+                    app.hits.push((Rect::new(px, dy, pw, 1), Hit::GraphJumpHash(p.clone())));
+                    px += pw + 1;
+                }
+            }
+            dy += 1;
+        }
+
+        if separate_parents && dy < card_bottom {
+            buf.set_string(detail_body.x + 2, dy, "parents ", info_bg.fg(pal.dim));
+            let mut px = detail_body.x + 10;
+            for (p, lbl) in &parent_pills {
+                let pw = lbl.width() as u16;
+                if px + pw >= detail_body.right() {
+                    break;
+                }
+                buf.set_string(px, dy, lbl, info_bg.fg(pal.hues[1]).add_modifier(Modifier::UNDERLINED));
+                app.hits.push((Rect::new(px, dy, pw, 1), Hit::GraphJumpHash(p.clone())));
+                px += pw + 1;
+            }
+            dy += 1;
+        }
+
+        let truncated_msg = all_msg.len() > shown_msg;
+        for (idx, line) in all_msg.iter().take(shown_msg).enumerate() {
+            if dy >= card_bottom {
+                break;
+            }
+            if truncated_msg && idx + 1 == shown_msg && shown_msg >= 2 {
+                let rem = all_msg.len() - (shown_msg - 1);
+                buf.set_string(detail_body.x + 2, dy, fit(&format!("… +{rem} more lines"), msg_w), info_bg.fg(pal.haze));
+            } else {
+                buf.set_line(detail_body.x + 2, dy, line, msg_w as u16);
+            }
+            dy += 1;
+        }
+
+        if dy < card_bottom {
+            let total_adds: usize = detail.files.iter().map(|f| f.adds).sum();
+            let total_dels: usize = detail.files.iter().map(|f| f.dels).sum();
+            let fc = detail.files.len();
+            let summary = format!("{fc} file{} changed", if fc == 1 { "" } else { "s" });
+            let mut sx = detail_body.x + 2;
+            let max_x = detail_body.right().saturating_sub(1);
+            let sw = summary.width().min(max_x.saturating_sub(sx) as usize);
+            buf.set_string(sx, dy, fit(&summary, sw), info_bg.fg(pal.dim));
+            sx += sw as u16 + 2;
+            if sx + 10 <= max_x && (total_adds > 0 || total_dels > 0) {
+                let add_s = format!("+{total_adds}");
+                buf.set_string(sx, dy, &add_s, info_bg.fg(pal.ok));
+                sx += add_s.width() as u16 + 1;
+                let del_s = format!("−{total_dels}");
+                if sx + (del_s.width() as u16) <= max_x {
+                    buf.set_string(sx, dy, &del_s, info_bg.fg(pal.ember));
+                }
+            }
+        }
+    }
+
+    let split_area = Rect::new(detail_body.x, detail_body.y + header_h, detail_body.width, detail_body.height.saturating_sub(header_h));
+    if has_sep {
+        let sep_y = detail_body.y + card_h;
+        for x in detail_body.left()..detail_body.right() {
+            buf.set_string(x, sep_y, "─", plain.fg(pal.haze));
+        }
+        if split_area.width >= 66 {
+            let fw = (split_area.width / 3).clamp(22, 34);
+            buf.set_string(split_area.x + fw, sep_y, "┬", plain.fg(pal.haze));
+        }
+    }
+    if split_area.height < 2 {
+        return;
+    }
+    let (files_r, diff_r) = if split_area.width >= 66 {
+        let fw = (split_area.width / 3).clamp(22, 34);
+        for y in split_area.top()..split_area.bottom() {
+            buf.set_string(split_area.x + fw, y, "│", plain.fg(pal.haze));
+        }
+        (
+            Rect::new(split_area.x, split_area.y, fw, split_area.height),
+            Rect::new(split_area.x + fw + 1, split_area.y, split_area.width - fw - 1, split_area.height),
+        )
+    } else {
+        let fh = (detail.files.len() as u16).clamp(1, (split_area.height / 3).clamp(2, 5));
+        (
+            Rect::new(split_area.x, split_area.y, split_area.width, fh),
+            Rect::new(split_area.x, split_area.y + fh, split_area.width, split_area.height.saturating_sub(fh)),
+        )
+    };
+
+    st.files_area = Some(files_r);
+    st.diff_area = Some(diff_r);
+
+    if detail.files.is_empty() {
+        buf.set_string(files_r.x + 1, files_r.y, "No file changes", plain.fg(pal.dim));
+    } else {
+        st.file_sel = st.file_sel.min(detail.files.len() - 1);
+        let fh = files_r.height as usize;
+        if st.focus == GraphFocus::Files && fh > 0 {
+            if st.file_sel < st.file_scroll {
+                st.file_scroll = st.file_sel;
+            } else if st.file_sel >= st.file_scroll + fh {
+                st.file_scroll = st.file_sel + 1 - fh;
+            }
+        }
+        st.file_scroll = st.file_scroll.min(detail.files.len().saturating_sub(fh));
+        for (n, file) in detail.files.iter().skip(st.file_scroll).take(fh).enumerate() {
+            let idx = st.file_scroll + n;
+            let y = files_r.y + n as u16;
+            let f_row = Rect::new(files_r.x, y, files_r.width, 1);
+            let active = idx == st.file_sel;
+            let fst = if active { Style::new().bg(active_bg).fg(pal.ink) } else { plain };
+            buf.set_style(f_row, fst);
+            if active {
+                let bar_col = if st.focus == GraphFocus::Files { pal.beacon } else { pal.dim };
+                buf.set_string(files_r.x, y, "▌", fst.fg(bar_col));
+            }
+            let sc = match file.status {
+                'A' => pal.ok,
+                'D' => pal.ember,
+                'R' => pal.beacon,
+                _ => pal.signal,
+            };
+            buf.set_string(files_r.x + 1, y, file.status.to_string(), fst.fg(sc).add_modifier(Modifier::BOLD));
+            let stat = format!("+{} −{}", file.adds, file.dels);
+            let sw = stat.width() as u16;
+            let show_stat = files_r.width > sw + 10;
+            if show_stat {
+                let sx = files_r.right().saturating_sub(sw + 1);
+                let add_s = format!("+{}", file.adds);
+                let del_s = format!("−{}", file.dels);
+                buf.set_string(sx, y, &add_s, fst.fg(pal.ok));
+                buf.set_string(sx + add_s.width() as u16 + 1, y, &del_s, fst.fg(pal.ember));
+            }
+            let name_room = files_r.width.saturating_sub(4 + if show_stat { sw + 2 } else { 0 }) as usize;
+            let label = match &file.old_path {
+                Some(old) => format!("{old} → {}", file.path),
+                None => file.path.clone(),
+            };
+            buf.set_string(files_r.x + 3, y, fit(&one_line(&workspace_line(&label), 180), name_room), fst);
+            app.hits.push((f_row, Hit::GraphFile(idx)));
+        }
+    }
+
+    if diff_r.height > 0 && diff_r.width > 4 {
+        let w = diff_r.width.saturating_sub(2);
+        app.sel_regions.push(Rect::new(diff_r.x + 1, diff_r.y, w, diff_r.height));
+        if detail.diff.is_empty() {
+            buf.set_string(diff_r.x + 2, diff_r.y, "No text diff", plain.fg(pal.dim));
+            return;
+        }
+        let file_sel = st.file_sel.min(detail.files.len().saturating_sub(1));
+        let need_rebuild = st.diff_cache.as_ref().is_none_or(|(cw, h, fs, _)| *cw != w || h != &detail.hash || *fs != file_sel);
+        if need_rebuild {
+            let raw: Vec<&str> = detail.diff.lines().collect();
+            let lines = if let Some(file) = detail.files.get(file_sel) {
+                let start = file.diff_line.min(raw.len());
+                let end = raw[start..].iter().enumerate().skip(1)
+                    .find(|(_, l)| l.starts_with("diff --git "))
+                    .map_or(raw.len(), |(off, _)| start + off);
+                diff_wrapped_file_lines(&raw[start..end], crate::hl::lang_of(&file.path), w, pal)
+            } else {
+                diff_wrapped_file_lines(&raw, "", w, pal)
+            };
+            st.diff_cache = Some((w, detail.hash.clone(), file_sel, lines));
+        }
+        let lines = &st.diff_cache.as_ref().unwrap().3;
+        let dh = diff_r.height as usize;
+        st.diff_scroll = st.diff_scroll.min(lines.len().saturating_sub(dh));
+        for (n, l) in lines.iter().skip(st.diff_scroll).take(dh).enumerate() {
+            buf.set_line(diff_r.x + 1, diff_r.y + n as u16, l, w);
+        }
+    }
+}
+
 fn draw_usage(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::usage::{dollars, group, short, today, tokens, Row, Sum};
     if r.height == 0 {
@@ -4931,41 +6332,6 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
     (lines, cursor)
 }
 
-fn room_links_area(pane: Rect) -> Option<Rect> {
-    let width = 12;
-    (pane.width >= 28 && pane.height > 1).then(||
-        Rect::new(pane.right() - width - 1, pane.y + 1, width, pane.height - 1))
-}
-
-fn draw_room_links(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, pal: &Pal) {
-    let t = &app.threads[i];
-    let run = |cmd: &str| Hit::Run(cmd.into());
-    let mut links = vec![("Changes", Hit::OpenChanges), ("Files", run("files"))];
-    if t.meta.lane.is_none() {
-        links.extend([("Side chat", run("side")), ("Fork", run("fork"))]);
-        if app.threads[app.root_of(i)].meta.drive.is_none() {
-            links.extend([("Loop", Hit::Type("/loop ".into())), ("Goal", Hit::Type("/goal ".into()))]);
-        }
-    }
-    links.push(("Todo", run("todo")));
-    links.push((if app.split.is_some() { "Close panel" } else { "Details" },
-        Hit::Key(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL))));
-    let rows = usize::from(r.height);
-    let step = if rows >= 2 * links.len() { 2 } else { 1 };
-    let height = 1 + step * links.len().saturating_sub(1);
-    let top = r.top() + rows.saturating_sub(height) as u16 / 2;
-    for ((label, hit), y) in links.into_iter().zip((top..r.bottom()).step_by(step)) {
-        let active = match &hit {
-            Hit::OpenChanges => matches!(app.view, View::Diff { .. }),
-            Hit::Run(cmd) if cmd == "files" => matches!(app.view, View::Files),
-            _ => false,
-        };
-        let style = if active { Style::new().fg(pal.beacon).add_modifier(Modifier::BOLD) } else { Style::new().fg(pal.ink) };
-        buf.set_string(r.x, y, label, style);
-        app.hits.push((Rect::new(r.x, y, label.width() as u16, 1), hit));
-    }
-}
-
 fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
     let key = |c: KeyCode, m: KeyModifiers| Hit::Key(KeyEvent::new(c, m));
@@ -5011,7 +6377,7 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
             left = vec![
                 ("←", if *preview { "Files" } else { "Back" }, key(KeyCode::Esc, none)),
                 ("⟲", mode.label(), Hit::DiffCycleMode),
-                ("⇥", if *nav { "Type" } else { "Nav keys" }, Hit::DiffNav),
+                ("⇥", if *nav { "Keys on" } else { "Nav keys" }, Hit::DiffNav),
             ];
             if *confirm {
                 left.push(("×", "Confirm discard", Hit::DiffDiscard));
@@ -5046,6 +6412,15 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
                     ("↻", "Refresh", Hit::WorktreeRefresh),
                 ];
             }
+        }
+        View::GitGraph(_) => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("⇥", "Pane", key(KeyCode::Tab, none)),
+                ("/", "Search", Hit::GraphSearch),
+                ("b", "Branches", Hit::GraphToggleBranches),
+                ("↻", "Refresh", Hit::GraphRefresh),
+            ];
         }
         View::Chat if app.launcher => {
             left = vec![("←", "Close", key(KeyCode::Esc, none))];
@@ -5350,8 +6725,8 @@ mod tests {
     #[test]
     fn reading_column_is_centred_and_capped() {
         let r = reading(Rect::new(0, 0, 200, 10));
-        assert_eq!(r.gutter + r.text, 107);
-        assert_eq!(r.x, 1 + (198 - 107) / 2);
+        assert_eq!(r.gutter + r.text, 118);
+        assert_eq!(r.x, 1 + (198 - 118) / 2);
         let n = reading(Rect::new(0, 0, 50, 10));
         assert_eq!(n.gutter, 0);
         assert_eq!(n.text, 46);
@@ -5416,6 +6791,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -5441,7 +6817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn centered_navigation_opens_changes_and_file_previews_beside_chat() {
+    async fn workspace_tabs_replace_chat_and_keep_file_previews_and_drafts() {
         use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -5450,7 +6826,7 @@ mod tests {
         let path = tmp.path().join("read me.txt");
         let image = tmp.path().join("sample.png");
         image::RgbImage::from_pixel(48, 32, image::Rgb([22, 100, 214])).save(&image).unwrap();
-        let readme = format!("EXPLORER_PREVIEW{}\nLAST_PREVIEW_LINE", " word".repeat(240));
+        let readme = format!("EXPLORER_PREVIEW{}\nLAST_PREVIEW_LINE", " word".repeat(650));
         std::fs::write(&path, readme).unwrap();
         let pal = Pal::night();
         let mut app = App::new(pal.clone(), tmp.path().to_path_buf(), tx, None);
@@ -5476,6 +6852,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -5493,62 +6870,54 @@ mod tests {
         let composer = |app: &App| app.hits.iter().find_map(|(r, h)|
             matches!(h, Hit::Composer { room: Some(0), .. }).then_some(*r)).unwrap();
         let original = composer(&app);
-        let divider = |app: &App| app.hits.iter().find_map(|(r, h)| match h {
-            Hit::ResizePane { x, width, compact } => Some((*r, x + width - r.right(), *compact)),
-            _ => None,
-        }).unwrap();
+        let tab = |app: &App, want| app.hits.iter().find_map(|(r, h)|
+            matches!(h, Hit::WorkspaceTab(tab) if *tab == want).then_some(*r)).unwrap();
+        let no_chat = |app: &App| {
+            assert!(app.panes.is_empty());
+            assert!(!app.hits.iter().any(|(_, h)| matches!(h, Hit::Composer { .. } | Hit::ResizePane { .. })));
+        };
         let mouse_at = |r: Rect, kind| Event::Mouse(MouseEvent {
             kind, column: r.x, row: r.y, modifiers: KeyModifiers::NONE,
         });
 
-        let links: Vec<_> = app.hits.iter().filter_map(|(r, h)| match h {
-            Hit::OpenChanges => Some(*r),
-            Hit::Run(cmd) if matches!(cmd.as_str(), "files" | "side" | "fork" | "todo") => Some(*r),
+        let files_tab = tab(&app, WorkspaceTab::Files);
+        let top_actions: Vec<_> = app.hits.iter().filter_map(|(r, h)| (r.y == files_tab.y).then_some(()).and_then(|_| match h {
+            Hit::Run(cmd) if matches!(cmd.as_str(), "side" | "fork" | "todo") => Some(*r),
             Hit::Key(k) if k.code == KeyCode::Char('\\') && k.modifiers == KeyModifiers::CONTROL => Some(*r),
             Hit::Type(cmd) if matches!(cmd.as_str(), "/loop " | "/goal ") => Some(*r),
             _ => None,
-        }).collect();
+        })).collect();
         let usage = |app: &App| app.hits.iter().find_map(|(r, h)|
             matches!(h, Hit::Run(cmd) if cmd == "cost").then_some(*r)).unwrap();
         let counter = usage(&app);
         let text: String = (counter.x..counter.right())
             .map(|x| terminal.backend().buffer()[(x, counter.y)].symbol()).collect();
-        assert_eq!(text, "6.8M tok");
-        assert_eq!(links.len(), 8);
-        let area = room_links_area(app.panes[0].0).unwrap();
-        let changes = links[0];
-        let last = links.last().unwrap();
-        assert!(changes.y.saturating_sub(area.y).abs_diff(area.bottom() - last.bottom()) <= 1);
-        for (n, link) in links.iter().enumerate() {
-            assert_eq!((link.x, link.y), (counter.x, changes.y + 2 * n as u16));
-        }
-        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: changes.x, row: changes.y, modifiers: KeyModifiers::NONE });
+        assert_eq!(text.trim(), "6.8M tok");
+        assert_eq!(counter.y, app.panes[0].0.y);
+        assert_eq!(top_actions.len(), 6);
+        assert!(top_actions.iter().all(|r| r.x >= files_tab.right()));
+        let meta_r = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::Key(k) if k.code == KeyCode::Char('p') && r.y == counter.y => Some(*r),
+            _ => None,
+        }).unwrap();
+        let auto_r = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::Run(c) if c == "auto" && r.y == counter.y => Some(*r),
+            _ => None,
+        }).unwrap();
+        assert!(meta_r.right() + 2 <= auto_r.x);
+        assert!(!app.hits.iter().any(|(r, h)| r.y == counter.y && matches!(h, Hit::DockNew | Hit::DockClose)));
+        let changes_tab = tab(&app, WorkspaceTab::Changes);
+        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: changes_tab.x + 1, row: changes_tab.y, modifiers: KeyModifiers::NONE });
         app.on_event(mouse(MouseEventKind::Moved));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let cell = &terminal.backend().buffer()[(changes.x, changes.y)];
-        let ground = match pal.ground {
-            Color::Rgb(r, g, b) if !crate::theme::truecolor() => Color::Indexed(crate::theme::to_256(r, g, b)),
-            c => c,
-        };
-        assert_eq!(cell.symbol(), "C");
-        assert_eq!(cell.bg, ground);
-        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        let cell = &terminal.backend().buffer()[(changes_tab.x + 1, changes_tab.y)];
+        assert!(cell.modifier.contains(Modifier::BOLD));
 
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left)));
         assert!(matches!(app.view, View::Diff { .. }));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let counter = usage(&app);
-        assert!(app.hits.iter().any(|(r, h)| r.x == counter.x && matches!(h, Hit::OpenChanges)));
-        assert!(app.hits.iter().any(|(r, h)| counter.right() < r.x && matches!(h, Hit::ResizePane { .. })));
-        assert!(app.panes.iter().any(|(_, i)| *i == 0));
-        let input = composer(&app);
-        assert_eq!((input.y, input.height), (original.y, original.height));
-        assert!(app.hits.iter().any(|(r, h)| r.y == input.bottom() && r.right() <= input.right() && matches!(h, Hit::Send(0))));
-
+        no_chat(&app);
         let click = |app: &mut App, r: Rect| app.on_event(mouse_at(r, MouseEventKind::Down(MouseButton::Left)));
-        let (_, compact_width, compact) = divider(&app);
-        assert!(compact);
-        assert_eq!(compact_width, compact_panel_width(114));
         if let View::Diff { text, .. } = &mut app.view {
             *text = "diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n@@ -1 +1 @@\n-old\n+new".into();
         }
@@ -5556,18 +6925,18 @@ mod tests {
         let changed = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::DiffFile(0)).then_some(*r)).unwrap();
         click(&mut app, changed);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let (_, diff_width, compact) = divider(&app);
-        assert!(!compact && diff_width > compact_width);
+        no_chat(&app);
+        assert_eq!(app.diff_list.unwrap().0.x, 0);
         let close = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::DiffClosePreview).then_some(*r)).unwrap();
+        assert!(close.x > 100);
         click(&mut app, close);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert_eq!(divider(&app).1, compact_width);
+        assert!(matches!(app.view, View::Diff { preview: false, .. }));
 
         app.diff_jump = Some("file.rs".into());
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert_eq!(divider(&app).1, diff_width);
+        assert!(matches!(app.view, View::Diff { preview: true, .. }));
 
-        let files = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(cmd) if cmd == "files").then_some(*r)).unwrap();
+        let files = tab(&app, WorkspaceTab::Files);
         app.input = "unsent draft".into();
         app.cursor = app.input.len();
         click(&mut app, files);
@@ -5584,23 +6953,13 @@ mod tests {
         app.on_msg(explorer_update(&mut rx).await);
         assert!(matches!(app.view, View::Files));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let (handle, files_width, compact) = divider(&app);
-        assert_eq!((files_width, compact), (compact_width, true));
-        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DockTab(0))));
-        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DockTab(1))));
-        click(&mut app, handle);
-        let dragged = Rect::new(handle.x - 4, handle.y, 1, 1);
-        app.on_event(mouse_at(dragged, MouseEventKind::Drag(MouseButton::Left)));
-        app.on_event(mouse_at(dragged, MouseEventKind::Up(MouseButton::Left)));
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let resized = compact_width + 4;
-        assert_eq!(divider(&app).1, resized);
+        no_chat(&app);
+        assert_eq!(app.explorer.tree_area.unwrap().width, 114);
 
         let row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &path).then_some(*r)).unwrap();
         click(&mut app, row);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let (_, file_width, compact) = divider(&app);
-        assert!(!compact && file_width > resized);
+        assert!(app.explorer.preview_area.unwrap().width > 80);
         app.on_msg(explorer_update(&mut rx).await);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let preview = app.explorer.preview_area.unwrap();
@@ -5615,20 +6974,22 @@ mod tests {
         assert_eq!(app.explorer.preview_top, rows - usize::from(preview.height));
         let bottom: String = (preview.x..preview.right()).map(|x| terminal.backend().buffer()[(x, preview.bottom() - 1)].symbol()).collect();
         assert!(bottom.contains("LAST_PREVIEW_LINE"), "{bottom}");
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        app.on_event(Event::Paste("pasted text".into()));
         assert_eq!(app.input, "unsent draft");
+        let chat = tab(&app, WorkspaceTab::Chat);
+        click(&mut app, chat);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
         let input = composer(&app);
         assert_eq!((input.y, input.height), (original.y, original.height));
-        let send = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Send(0)).then_some(*r)).unwrap();
-        assert_eq!(send.y, input.bottom());
-        assert!(send.right() <= input.right());
-        let (handle, _, _) = divider(&app);
-        assert!(app.hits.iter().any(|(r, h)| r.x > handle.x && r.y == send.y && matches!(h, Hit::FileRefresh)));
-        if crate::attachment::NATIVE {
-            assert!(app.hits.iter().any(|(r, h)| r.y == send.y && r.right() <= input.right()
-                && matches!(h, Hit::Key(k) if k.code == KeyCode::Char('v') && k.modifiers == KeyModifiers::CONTROL)));
-        }
-        let footer: String = (input.x..input.right()).map(|x| terminal.backend().buffer()[(x, send.y)].symbol()).collect();
-        assert!(!footer.contains("+ image") && !footer.contains("Refresh"));
+        assert!(app.hits.iter().any(|(r, h)| r.y == input.bottom() && matches!(h, Hit::Send(0))));
+        assert_eq!(app.input, "unsent draft");
+        let files = tab(&app, WorkspaceTab::Files);
+        click(&mut app, files);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        no_chat(&app);
+        assert_eq!(app.explorer.preview_path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.explorer.preview_top, rows - usize::from(preview.height));
 
         let image_row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &image).then_some(*r)).unwrap();
         click(&mut app, image_row);
@@ -5646,16 +7007,22 @@ mod tests {
         let close = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileClosePreview).then_some(*r)).unwrap();
         click(&mut app, close);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert_eq!(divider(&app).1, resized);
-        let changes = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::OpenChanges).then_some(*r)).unwrap();
+        assert!(app.explorer.preview_area.is_none());
+        let changes = tab(&app, WorkspaceTab::Changes);
         click(&mut app, changes);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert_eq!(divider(&app).1, resized);
+        assert!(matches!(app.view, View::Diff { preview: true, .. }));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(app.input, "unsent draft");
 
-        let compact = Rect::new(0, 0, 12, 8);
-        app.hits.clear();
-        draw_room_links(&mut Buffer::empty(compact), compact, &mut app, 0, &pal);
-        assert_eq!(app.hits.iter().map(|(r, _)| r.y).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        app.side_hidden = true;
+        let mut narrow = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        narrow.draw(|f| draw(f, &mut app)).unwrap();
+        let tabs = WorkspaceTab::ALL.map(|kind| tab(&app, kind));
+        assert!(tabs.iter().all(|r| r.y == 0 && r.x >= 4 && r.right() <= 30));
+        assert!(tabs.windows(2).all(|pair| pair[0].right() <= pair[1].x));
+        click(&mut app, tabs[0]);
+        narrow.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(matches!(app.view, View::Chat));
     }
 
     #[test]
@@ -5768,6 +7135,62 @@ new file mode 100644
     }
 
     #[tokio::test]
+    async fn changes_preview_wraps_long_lines_and_keeps_hunk_hits_and_scroll() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("."), tx, None);
+        app.welcome = false;
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 111..222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@ fn very_long_hunk_context_header_name_that_should_also_wrap()
+ pub fn existing() {}
++    let value = \"this long added line in the changes tab should wrap cleanly to END_OF_WRAPPED_LINE\";
+ pub fn after() {}
+@@ -20,1 +21,2 @@
+ pub fn second_hunk_start() {}
++    let second = \"SECOND_HUNK_LINE_TAIL\";";
+        app.view = View::Diff {
+            tid: 1,
+            text: diff.into(),
+            scroll: 0,
+            cache: None,
+            mode: crate::app::DiffMode::Unstaged,
+            sel: 1,
+            preview: true,
+            confirm: false,
+            nav: false,
+        };
+        let area = Rect::new(0, 0, 54, 14);
+        let render = |app: &mut App| {
+            app.hits.clear();
+            app.diff_list = None;
+            let mut buf = Buffer::empty(area);
+            draw_diff(&mut buf, area, app, &pal);
+            (0..area.height).map(|y| {
+                (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()
+            }).collect::<Vec<_>>()
+        };
+
+        let rows = render(&mut app);
+        let body_text = rows[4..].join("\n");
+        assert!(!body_text.contains('…'), "changes diff should wrap instead of truncating:\n{body_text}");
+        assert!(body_text.contains("END_OF_WRAPPED_LINE"), "wrapped tail missing:\n{body_text}");
+        let hunk1_hits = app.hits.iter().filter(|(_, h)| matches!(h, Hit::DiffSel(1))).count();
+        assert!(hunk1_hits >= 5, "expected wrapped rows of hunk 1 to carry Hit::DiffSel(1), got {hunk1_hits}");
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::Diff { sel: 2, .. }));
+        let scrolled = render(&mut app).join("\n");
+        assert!(scrolled.contains("Line 21") && scrolled.contains("second_hunk_start"), "stepping to hunk 2 should scroll it into view:\n{scrolled}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DiffSel(2))));
+    }
+
+    #[tokio::test]
     async fn draw_launcher_and_pane_show_evolve_badge_and_revision() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Store::at(dir.path().join("ui_evolve.db")).unwrap();
@@ -5807,6 +7230,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -5856,6 +7280,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -5953,6 +7378,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6057,6 +7483,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6125,6 +7552,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6242,6 +7670,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6266,6 +7695,15 @@ new file mode 100644
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(box_r.x + 2, box_r.y)].symbol(), "›");
         assert_eq!(buf[(box_r.x + 4, box_r.y)].symbol(), "h");
+        let you_row = (0..box_r.y).find(|&y| {
+            let line: String = (0..114).map(|x| buf[(x, y)].symbol()).collect();
+            line.contains("you") && line.contains("Hi")
+        }).expect("user turn row");
+        let you_x = (0..114).find(|&x| buf[(x, you_row)].symbol() == "y").unwrap();
+        assert!(you_x < box_r.x, "gutter label should sit left of textbox: {you_x} vs {}", box_r.x);
+        assert_eq!(buf[(box_r.x, you_row)].symbol(), " ");
+        assert_eq!(buf[(box_r.x + 2, you_row)].symbol(), "H");
+        assert_eq!(buf[(box_r.right() - 1, you_row - 1)].symbol(), "▄");
     }
 
     #[tokio::test]
@@ -6297,6 +7735,7 @@ new file mode 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -6399,6 +7838,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6420,25 +7860,6 @@ new file mode 100644
         let mouse = |kind, (column, row)| Event::Mouse(MouseEvent {
             kind, column, row, modifiers: KeyModifiers::NONE,
         });
-        let files_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(cmd) if cmd == "files").then_some(*r)).unwrap();
-        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (files_btn.x, files_btn.y)));
-        async fn next_explorer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>) -> crate::event::Msg {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let m = rx.recv().await.unwrap();
-                    if matches!(m, crate::event::Msg::Explorer(_)) {
-                        break m;
-                    }
-                }
-            }).await.unwrap()
-        }
-        app.on_msg(next_explorer(&mut rx).await);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-        let file_row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &file).then_some(*r)).unwrap();
-        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (file_row.x, file_row.y)));
-        app.on_msg(next_explorer(&mut rx).await);
-        terminal.draw(|f| draw(f, &mut app)).unwrap();
-
         let find_text = |screen: &[String], needle: &str| -> (u16, u16) {
             for (y, row) in screen.iter().enumerate() {
                 if let Some(byte) = row.find(needle) {
@@ -6457,9 +7878,13 @@ new file mode 100644
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
         let bounds = app.sel_bounds.unwrap();
-        let plate_ink = Color::Rgb(0xF3, 0xE6, 0xD4);
+        let plate_ink = if crate::theme::truecolor() {
+            Color::Rgb(0xF3, 0xE6, 0xD4)
+        } else {
+            Color::Indexed(crate::theme::to_256(0xF3, 0xE6, 0xD4))
+        };
         assert!(!buf[(0, y1)].modifier.contains(Modifier::REVERSED));
-        assert_ne!(buf[(0, y1)].fg, plate_ink);
+        assert!(!(buf[(0, y1)].fg == plate_ink && buf[(0, y1)].bg == buf[(x1, y1)].bg));
         assert!(!buf[(bounds.x.saturating_sub(1), y2)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(bounds.right(), y1)].modifier.contains(Modifier::REVERSED));
         assert!(!buf[(x1, y1)].modifier.contains(Modifier::REVERSED));
@@ -6477,6 +7902,25 @@ new file mode 100644
         app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (x1, y1)));
         app.on_event(mouse(MouseEventKind::Up(MouseButton::Left), (x1, y1)));
         assert!(app.flash.as_ref().is_some_and(|(s, _)| s == "copied code block (2 lines)"));
+
+        let files_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Files)).then_some(*r)).unwrap();
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (files_btn.x, files_btn.y)));
+        async fn next_explorer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>) -> crate::event::Msg {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::Explorer(_)) {
+                        break m;
+                    }
+                }
+            }).await.unwrap()
+        }
+        app.on_msg(next_explorer(&mut rx).await);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let file_row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &file).then_some(*r)).unwrap();
+        app.on_event(mouse(MouseEventKind::Down(MouseButton::Left), (file_row.x, file_row.y)));
+        app.on_msg(next_explorer(&mut rx).await);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
 
         let (fx1, fy1) = find_text(&app.screen, "alpha = 1;");
         let (fx2, fy2) = find_text(&app.screen, "beta");
@@ -6517,6 +7961,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6556,11 +8001,16 @@ new file mode 100644
         }));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
 
+        let plate_ink = if crate::theme::truecolor() {
+            Color::Rgb(0xF3, 0xE6, 0xD4)
+        } else {
+            Color::Indexed(crate::theme::to_256(0xF3, 0xE6, 0xD4))
+        };
         let buf = terminal.backend().buffer();
         for x in x1..=x2 {
             let cell = &buf[(x, row_y)];
             assert!(!cell.modifier.contains(Modifier::REVERSED));
-            assert_eq!(cell.fg, Color::Rgb(0xF3, 0xE6, 0xD4));
+            assert_eq!(cell.fg, plate_ink);
             assert_ne!(cell.symbol(), "▀");
         }
         let copied = crate::app::selection_text(&app.screen, app.sel_anchor.unwrap(), app.sel_at.unwrap(), app.sel_bounds);
@@ -6594,6 +8044,7 @@ new file mode 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -6610,6 +8061,874 @@ new file mode 100644
         for x in r.left()..r.right() {
             assert_eq!(buf[(x, 0)].fg, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn sidebar_footer_shows_git_graph_button_and_renders_commit_graph_and_details() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@kiln.local"]);
+        run_git(&["config", "user.name", "Kiln Dev"]);
+        std::fs::write(p.join("a.rs"), "fn alpha() {}\n").unwrap();
+        run_git(&["add", "a.rs"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        run_git(&["checkout", "-q", "-b", "feature/graph"]);
+        std::fs::write(p.join("b.rs"), "pub fn graph() -> i32 { 42 }\n").unwrap();
+        run_git(&["add", "b.rs"]);
+        run_git(&["commit", "-q", "-m", "add graph feature\n\nfull commit body"]);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), p.to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Graph room".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: p.to_path_buf(),
+            branch: Some("feature/graph".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            octopus: Default::default(),
+            folder: None,
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("hi".into())], true));
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(c) if c == "graph").then_some(*r)).expect("git graph footer button");
+        let side_text: String = (btn.x..btn.right())
+            .map(|x| terminal.backend().buffer()[(x, btn.y)].symbol())
+            .collect();
+        assert!(side_text.contains("git graph"), "{side_text}");
+        let btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::GitGraph)).then_some(*r))
+            .expect("Git Graph workspace tab");
+        assert_eq!(btn.y, 0);
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btn.x + 1,
+            row: btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::GitGraph(_)));
+
+        let msg_graph = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::GitGraph { .. }) {
+                    return m;
+                }
+            }
+        }).await.unwrap();
+        app.on_msg(msg_graph);
+
+        let msg_detail = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::GitGraphDetail { .. }) {
+                    return m;
+                }
+            }
+        }).await.unwrap();
+        app.on_msg(msg_detail);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Git Graph"), "{rendered}");
+        assert!(app.panes.is_empty());
+        assert!(app.hits.iter().find(|(_, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::GitGraph)))
+            .is_some_and(|(r, _)| buf[(r.x + 1, r.y)].modifier.contains(Modifier::UNDERLINED)));
+        assert!(rendered.contains("add graph feature"), "{rendered}");
+        assert!(rendered.contains("initial commit"), "{rendered}");
+        assert!(rendered.contains("HEAD →"), "{rendered}");
+        assert!(rendered.contains("dev@kiln.local"), "{rendered}");
+        assert!(rendered.contains("b.rs"), "{rendered}");
+        assert!(rendered.contains("pub fn graph()"), "{rendered}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::GraphFile(0))));
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::GraphJumpHash(_))));
+        if let View::GitGraph(st) = &app.view {
+            let dr = st.diff_area.expect("diff area");
+            let first_diff_row: String = (dr.x..dr.right()).map(|x| buf[(x, dr.y)].symbol()).collect();
+            assert!(first_diff_row.contains("Line "), "expected hunk header on top diff row, got: {first_diff_row:?}");
+        }
+    }
+
+    #[test]
+    fn git_graph_diff_wraps_long_lines_without_leading_blank_space() {
+        let pal = Pal::night();
+        let raw = [
+            "diff --git a/src/lib.rs b/src/lib.rs",
+            "index 1111111..2222222 100644",
+            "--- a/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -1,1 +1,2 @@ pub fn prune_worktrees(repo: &Path, branch: &str)",
+            " pub fn existing() {}",
+            "+    let long_value = \"this line should wrap cleanly across multiple rows instead of truncating\";",
+        ];
+        let lines = diff_wrapped_file_lines(&raw, "rs", 48, &pal);
+        let texts: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert!(texts[0].trim_start().starts_with("Line 1"), "top row should not be blank: {:?}", texts[0]);
+        let joined = texts.join("\n");
+        assert!(!joined.contains('…'), "diff lines should wrap instead of truncating:\n{joined}");
+        assert!(joined.contains("truncating"), "wrapped tail missing:\n{joined}");
+        assert!(texts.len() > 4, "expected wrapped continuation rows, got:\n{joined}");
+    }
+
+    #[tokio::test]
+    async fn git_graph_right_click_branch_menu_actions_and_branches_dropdown() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@kiln.local"]);
+        run_git(&["config", "user.name", "Kiln Dev"]);
+        std::fs::write(p.join("a.rs"), "fn alpha() {}\n").unwrap();
+        run_git(&["add", "a.rs"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        run_git(&["checkout", "-q", "-b", "feature/graph"]);
+        std::fs::write(p.join("b.rs"), "pub fn graph() -> i32 { 42 }\n").unwrap();
+        run_git(&["add", "b.rs"]);
+        run_git(&["commit", "-q", "-m", "add graph feature"]);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), p.to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Graph room".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: p.to_path_buf(),
+            branch: Some("feature/graph".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            octopus: Default::default(),
+            folder: None,
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("hi".into())], true));
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::GitGraph)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab.x + 1,
+            row: tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+
+        async fn recv_graph(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>, app: &mut App) {
+            let m = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::GitGraph { .. }) {
+                        return m;
+                    }
+                }
+            }).await.unwrap();
+            app.on_msg(m);
+        }
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ref_rect = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphRef(gref) if gref.name == "feature/graph" => Some(*r),
+            _ => None,
+        }).expect("feature/graph ref pill");
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.branch_menu.is_some());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("Rename Branch…"), "{rendered}");
+        assert!(rendered.contains("Push Branch…"), "{rendered}");
+        assert!(rendered.contains("Create Archive"), "{rendered}");
+        assert!(rendered.contains("Unselect in Branches Dropdown"), "{rendered}");
+        assert!(rendered.contains("Copy Branch Name to Clipboard"), "{rendered}");
+
+        let copy_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(4)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy_btn.x + 1,
+            row: copy_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.branch_menu.is_none());
+        assert_eq!(app.flash.as_ref().map(|(s, _)| s.as_str()), Some("copied feature/graph"));
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let unsel_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(3)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: unsel_btn.x + 1,
+            row: unsel_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("1/2 branches ▾"), "{rendered}");
+        assert!(!rendered.contains("add graph feature"), "{rendered}");
+
+        let drop_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchesMenu).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: drop_btn.x + 1,
+            row: drop_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let toggle_feat = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphBranchFilterToggle(n) if n == "feature/graph" => Some(*r),
+            _ => None,
+        }).expect("feature/graph in dropdown");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_feat.x + 1,
+            row: toggle_feat.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        recv_graph(&mut rx, &mut app).await;
+        app.branches_dropdown = None;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ref_rect = app.hits.iter().find_map(|(r, h)| match h {
+            Hit::GraphRef(gref) if gref.name == "feature/graph" => Some(*r),
+            _ => None,
+        }).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: ref_rect.x + 1,
+            row: ref_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rename_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::GraphBranchAct(0)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rename_btn.x + 1,
+            row: rename_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        for _ in 0.."graph".len() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        }
+        for c in "renamed".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+        let done_msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::GitBranchDone { .. }) {
+                    return m;
+                }
+            }
+        }).await.unwrap();
+        app.on_msg(done_msg);
+        recv_graph(&mut rx, &mut app).await;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..32).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("feature/renamed"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn composer_tray_shows_procs_then_edited_files_without_opening_right_sidebar() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(p).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(p.join("main.rs"), "fn main() {}
+").unwrap();
+        run_git(&["add", "main.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), p.to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Room".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: p.to_path_buf(),
+            branch: Some("main".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        let mut thread = Thread::new(meta, vec![Block::User("edit main.rs".into())], true);
+        thread.rail_seen = true;
+        thread.busy = true;
+        thread.procs.push(("p1".into(), "cargo test --quiet".into(), std::time::Instant::now()));
+        thread.proc_tail.insert("p1".into(), (None, "running 12 tests".into()));
+        thread.files = vec![("main.rs".into(), 3, 1)];
+        app.threads.push(thread);
+        app.welcome = false;
+        app.scenery = false;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 34)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!sheet_has_work(&app));
+        assert!(app.sheet_clock);
+        let pane_w_running = app.panes[0].0.width;
+        let composer_y = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(r.y)).unwrap();
+        let stop_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::StopProc(0, k) if k == "p1").then_some(*r)).expect("stop button above composer");
+        assert!(stop_hit.y < composer_y);
+        let buf = terminal.backend().buffer();
+        let screen_running: String = (0..34).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(screen_running.contains("cargo test --quiet"), "{screen_running}");
+        assert!(screen_running.contains("running 12 tests"), "{screen_running}");
+        assert!(!screen_running.contains("edited"), "{screen_running}");
+
+        app.threads[0].procs.clear();
+        app.threads[0].proc_tail.clear();
+        app.threads[0].busy = false;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(!sheet_has_work(&app));
+        assert!(!app.sheet_clock);
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+        let buf = terminal.backend().buffer();
+        let screen_done: String = (0..34).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(!screen_done.contains("cargo test --quiet"), "{screen_done}");
+        assert!(screen_done.contains("edited +3 −1"), "{screen_done}");
+        assert!(screen_done.contains("main.rs"), "{screen_done}");
+        let file_hit = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Run(c) if c == "file main.rs").then_some(*r)).expect("edited file row hit");
+        let composer_y_done = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(r.y)).unwrap();
+        assert!(file_hit.y < composer_y_done);
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file_hit.x + 1,
+            row: file_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::Diff { .. }));
+        assert_eq!(app.diff_jump.as_deref(), Some("main.rs"));
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let chat_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Chat)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chat_tab.x + 1,
+            row: chat_tab.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.threads[0].meta.drive = Some(crate::drive::Drive::Goal {
+            text: "keep going".into(),
+            check: None,
+            turns: 1,
+            budget: 8,
+            status: "running".into(),
+            paused: false,
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(sheet_has_work(&app));
+        assert!(app.sheet_hidden);
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+
+        let open_sheet = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::RunSheet).then_some(*r)).expect("open run sheet button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: open_sheet.x + 1,
+            row: open_sheet.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.sheet_hidden);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.panes[0].0.width < pane_w_running);
+
+        let close_sheet = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::RunSheet).then_some(*r)).expect("run sheet close button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: close_sheet.x + 1,
+            row: close_sheet.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.sheet_hidden);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.panes[0].0.width, pane_w_running);
+    }
+
+    #[tokio::test]
+    async fn slash_menu_matches_composer_width_and_shows_full_descriptions() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Slash".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("hi".into())], true));
+        app.welcome = false;
+        app.scenery = false;
+        app.side_hidden = true;
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let composer = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Composer { .. }).then_some(*r)).unwrap();
+        let first_row = app.menu_rows.first().expect("slash menu rows").0;
+        assert_eq!(first_row.x, composer.x + 1);
+        assert_eq!(first_row.width, composer.width - 2);
+        let buf = terminal.backend().buffer();
+        let bottom_border_y = composer.y - 2;
+        assert_eq!(buf[(composer.x, bottom_border_y)].symbol(), "╰");
+        assert_eq!(buf[(composer.right() - 1, bottom_border_y)].symbol(), "╯");
+        let rendered: String = (0..32).map(|y| (0..150).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("
+");
+        assert!(rendered.contains("organize chats or open a chat in a project"), "{rendered}");
+        assert!(rendered.contains("open a side chat, on this agent or another"), "{rendered}");
+        assert!(rendered.contains("branch this conversation, on this agent or another"), "{rendered}");
+        assert!(rendered.contains("pass this conversation to another agent"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn new_chat_keeps_left_sidebar_open_and_right_column_closed() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("/tmp"), tx, None);
+        assert!(!app.side_hidden);
+        assert!(app.sheet_hidden);
+        for c in "/new agy".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!app.side_hidden);
+        assert!(app.sheet_hidden);
+        assert!(!app.threads.is_empty());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::NewMenu)));
+    }
+
+    #[tokio::test]
+    async fn room_header_omits_pace_agent_and_model_names() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        let mut meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Header".into(),
+            kind: crate::provider::Kind::Agy,
+            model: Some("Gemini 4 Hydrogen".into()),
+            cwd: std::path::PathBuf::from("/tmp"),
+            branch: Some("main".into()),
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        meta.spend = 0.25;
+        let mut thread = Thread::new(meta, vec![Block::User("hi".into())], true);
+        thread.pace = Some("first word 0.8s · ~45 tok/s".into());
+        thread.ctx = Some((20, 100));
+        thread.busy = true;
+        app.threads.push(thread);
+
+        let area = Rect::new(0, 0, 140, 12);
+        let mut buf = Buffer::empty(area);
+        draw_pane(&mut buf, area, &mut app, 0, true, Tabs::Chip, &pal);
+        let header: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header.contains("Header"), "{header}");
+        assert!(header.contains("⑂ main"), "{header}");
+        assert!(header.contains("$0.25"), "{header}");
+        assert!(header.contains("ctx"), "{header}");
+        assert!(!header.contains("■ stop"), "{header}");
+        assert!(!header.contains("agy"), "{header}");
+        assert!(!header.contains("Gemini 4 Hydrogen"), "{header}");
+        assert!(!header.contains("first word"), "{header}");
+        assert!(!header.contains("tok/s"), "{header}");
+    }
+
+    #[tokio::test]
+    async fn clicking_attached_or_sent_image_opens_preview_popup_and_closes_on_cross_outside_or_esc() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([220, 120, 40, 255]));
+        image::DynamicImage::ImageRgba8(img).save(&img_path).unwrap();
+        let path_str = img_path.to_string_lossy().into_owned();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), dir.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Images".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::User("look".into()), Block::Image(path_str.clone())], true));
+        app.welcome = false;
+        app.scenery = false;
+        app.attach = vec![path_str.clone()];
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let chip_hit = app.hits.iter().filter_map(|(r, h)| matches!(h, Hit::PreviewImage(p) if p == &path_str).then_some(*r))
+            .max_by_key(|r| r.y)
+            .expect("attached image chip preview hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip_hit.x + 1,
+            row: chip_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+        assert_eq!(app.attach.len(), 1);
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let pop_area = app.image_popup.as_ref().unwrap().area.unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (pop_area.y..pop_area.bottom())
+            .map(|y| (pop_area.x..pop_area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(rendered.contains("shot.png"), "{rendered}");
+        assert!(rendered.contains("40×20"), "{rendered}");
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pop_area.x + 2,
+            row: pop_area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::CloseImagePopup).then_some(*r)).expect("popup close button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: close_btn.x + 1,
+            row: close_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_none());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let sent_hit = app.hits.iter().filter_map(|(r, h)| matches!(h, Hit::PreviewImage(p) if p == &path_str).then_some(*r))
+            .min_by_key(|r| r.y)
+            .expect("sent image block hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sent_hit.x + 1,
+            row: sent_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let pop_area = app.image_popup.as_ref().unwrap().area.unwrap();
+        let out_x = if pop_area.x > 0 { pop_area.x - 1 } else { pop_area.right() + 1 };
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: out_x,
+            row: pop_area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_none());
+
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sent_hit.x + 1,
+            row: sent_hit.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.image_popup.is_some());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.image_popup.is_none());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let unattach_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::Unattach(0)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: unattach_btn.x + 1,
+            row: unattach_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.attach.is_empty());
+        assert!(app.image_popup.is_none());
+    }
+
+    #[tokio::test]
+    async fn git_graph_commit_details_shows_full_wrapped_description() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pal = Pal::night();
+        let mut app = App::new(pal.clone(), std::path::PathBuf::from("/tmp"), tx, None);
+        app.welcome = false;
+        app.scenery = false;
+        let mut st = crate::app::GitGraphState::new(Some(std::path::PathBuf::from("/tmp")));
+        st.busy = false;
+        st.commits = vec![crate::git::GraphCommit {
+            hash: "75d0e60a9557128e7d69cd9bb7028a75026a35be".into(),
+            short: "75d0e60".into(),
+            parents: vec!["0170003".into()],
+            refs: Vec::new(),
+            author: "Kushal".into(),
+            email: "kushalp5454@gmail.com".into(),
+            time: 1_700_000_000,
+            subject: "Add workspace tabs, Git Graph view, /account agy, and quiet auto-allow".into(),
+            uncommitted: 0,
+        }];
+        st.detail = Some(crate::git::CommitDetail {
+            hash: "75d0e60a9557128e7d69cd9bb7028a75026a35be".into(),
+            parents: vec!["0170003".into()],
+            refs: Vec::new(),
+            author: "Kushal".into(),
+            email: "kushalp5454@gmail.com".into(),
+            time: 1_700_000_000,
+            subject: "Add workspace tabs, Git Graph view, /account agy, and quiet auto-allow".into(),
+            body: "- Replace chat-area file/diff switching with a top WorkspaceTab bar that preserves drafts and open dock panels.\n- Add interactive Git Graph with commit lane rendering, ref pills, filtering, and wrapped diff views.\n- Add /account agy [reload] and quiet auto-allow notices.".into(),
+            files: vec![crate::git::CommitFile {
+                status: 'M',
+                path: "src/app.rs".into(),
+                old_path: None,
+                adds: 834,
+                dels: 85,
+                diff_line: 0,
+            }],
+            diff: "diff --git a/src/app.rs b/src/app.rs
+@@ -70,1 +70,2 @@ pub enum Hit {
++    PreviewImage(String),".into(),
+        });
+        app.view = View::GitGraph(Box::new(st));
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 38)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..38)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("preserves drafts and open dock"), "{rendered}");
+        assert!(rendered.contains("    panels."), "{rendered}");
+        assert!(rendered.contains("filtering, and wrapped diff views."), "{rendered}");
+        assert!(rendered.contains("quiet auto-allow notices."), "{rendered}");
+        assert!(rendered.contains("┬"), "{rendered}");
+        assert!(rendered.contains("Line 70"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn folder_ellipsis_menu_opens_next_to_button_and_keeps_anchor_on_subpages() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("."), tx, None);
+        app.welcome = false;
+        app.side_hidden = false;
+        app.folders.push(crate::store::Folder {
+            id: 7,
+            name: "Bing-transit".into(),
+            cwd: Some(std::path::PathBuf::from("/tmp/Bing-transit")),
+            collapsed: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let ellipsis = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::Folders(Folders::Open(7))).then_some(*r))
+            .expect("folder ellipsis button");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ellipsis.x + 1,
+            row: ellipsis.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let first_row = app.menu_rows.first().expect("folder menu rows").0;
+        assert!(first_row.x >= ellipsis.right(), "menu should open next to button, got x={} vs button right={}", first_row.x, ellipsis.right());
+        assert!(first_row.y <= ellipsis.y + 5 && first_row.y >= ellipsis.y, "menu should open near button y={}, got {}", ellipsis.y, first_row.y);
+
+        let rename_row = app.menu_rows.iter().nth(1).expect("rename row").0;
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rename_row.x + 1,
+            row: rename_row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let sub_row = app.menu_rows.first().expect("rename submenu rows").0;
+        assert!(sub_row.x >= ellipsis.right(), "submenu should stay anchored next to button, got x={}", sub_row.x);
+        assert!(sub_row.y <= ellipsis.y + 5 && sub_row.y >= ellipsis.y, "submenu should stay near button y={}, got {}", ellipsis.y, sub_row.y);
     }
 }
 

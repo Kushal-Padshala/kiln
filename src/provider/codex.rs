@@ -13,11 +13,64 @@ const THREAD: i64 = 2;
 const MODELS: i64 = 3;
 const LIMITS: i64 = 4;
 
+const RESEARCH_SERVER: &str = "kiln_research";
+
+async fn list_mcp(spec: &Spec, config: &[String]) -> anyhow::Result<Vec<(String, bool)>> {
+    let mut args = config.to_vec();
+    args.extend(["mcp".into(), "list".into(), "--json".into()]);
+    let mut cmd = command("codex", "codex", &args, spec);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await.map_err(|_| anyhow!("Timed out checking Codex's research tool configuration"))??;
+    if !out.status.success() {
+        anyhow::bail!("Could not check Codex's research tool configuration ({})", out.status);
+    }
+    #[derive(serde::Deserialize)]
+    struct Server { name: String, enabled: bool }
+    let servers: Vec<Server> = serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow!("Codex returned an unexpected MCP listing; cannot isolate research tools"))?;
+    Ok(servers.into_iter().map(|s| (s.name, s.enabled)).collect())
+}
+
+fn research_mcp_override(servers: &[(String, bool)], exe: &str, args: &[String]) -> anyhow::Result<String> {
+    if servers.iter().any(|(name, _)| name == RESEARCH_SERVER) {
+        anyhow::bail!("Codex has a preconfigured {RESEARCH_SERVER} MCP server; rename it or use /research --agent claude");
+    }
+    // Codex merges config tables: explicitly switch off every preconfigured MCP server.
+    let mut entries = servers.iter().filter(|(_, enabled)| *enabled)
+        .map(|(name, _)| format!("{}={{enabled=false}}", super::toml_str(name)))
+        .collect::<Vec<_>>();
+    entries.push(format!(
+        "{RESEARCH_SERVER}={{command={},args={},env_vars={},tool_timeout_sec=200,default_tools_approval_mode=\"approve\"}}",
+        super::toml_str(exe), super::toml_array(args), super::toml_array(&[crate::research::FIRECRAWL_KEY_ENV.to_owned()]),
+    ));
+    Ok(format!("mcp_servers={{{}}}", entries.join(",")))
+}
+
+async fn research_config(spec: &Spec) -> anyhow::Result<Vec<String>> {
+    let mut args = Vec::new();
+    for feature in ["shell_tool", "unified_exec", "apps", "plugins", "remote_plugin", "hooks",
+                    "multi_agent", "multi_agent_v2", "code_mode", "view_image", "image_generation"] {
+        args.extend(["-c".into(), format!("features.{feature}=false")]);
+    }
+    args.extend(["-c".into(), "web_search=\"live\"".into()]);
+    let servers = list_mcp(spec, &args).await?;
+    let (exe, mcp_args) = crate::research::server()?;
+    args.extend(["-c".into(), research_mcp_override(&servers, &exe, &mcp_args)?]);
+    let active = list_mcp(spec, &args).await?.into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name)).collect::<Vec<_>>();
+    if active != [RESEARCH_SERVER] {
+        anyhow::bail!("Could not isolate Codex's MCP servers; research was not started");
+    }
+    Ok(args)
+}
+
 pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     // Full access: codex asks nothing and is not sandboxed; otherwise it asks before leaving the workspace.
     // An orchestrator reads but never writes: every command outside the trusted read-only set asks,
     // and kiln declines those for it, so the work goes to helpers.
-    let (policy, sandbox) = if spec.orchestrate {
+    let (policy, sandbox) = if spec.research {
+        ("never", "read-only")
+    } else if spec.orchestrate {
         ("untrusted", "read-only")
     } else if spec.full {
         ("never", "danger-full-access")
@@ -26,10 +79,12 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     };
     let mut args = vec!["app-server".to_string()];
     // kiln's todo/reminder tools and any user-enabled MCP servers (names via -c, secret values via env).
-    let mcp = super::codex_mcp_config(
-        crate::todo::server(&spec.cwd, &spec.link),
-        &crate::integrations::enabled_mcp(),
-    );
+    let mcp = if spec.research {
+        args.extend(research_config(&spec).await?);
+        super::CodexMcpConfig::default()
+    } else {
+        super::codex_mcp_config(crate::todo::server(&spec.cwd, &spec.link), &crate::integrations::enabled_mcp())
+    };
     args.extend(mcp.flags);
     for name in &mcp.skipped {
         emit.send(AgentEvent::Notice(format!(
@@ -59,9 +114,13 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
         }
     }
     let harness_ctx = spec.harness.as_ref().map(super::HarnessSpec::as_context);
-    let base: Option<String> = (!spec.native).then(|| {
-        crate::drive::system_with_harness(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools, harness_ctx.as_ref())
-    });
+    let base = if spec.research {
+        Some(crate::research::INSTRUCTIONS.to_owned())
+    } else {
+        (!spec.native).then(|| {
+            crate::drive::system_with_harness(&spec.cwd, spec.model.as_deref().unwrap_or("codex"), own_tools, harness_ctx.as_ref())
+        })
+    };
     let mut cmd = command("codex", "codex", &args, &spec);
     cmd.envs(mcp.env);
     let mut p = Proc::start(cmd)?;
@@ -676,6 +735,17 @@ mod tests {
             out.push(ev);
         }
         out
+    }
+
+    #[test]
+    fn research_isolates_existing_mcp_and_passes_only_the_key_name() {
+        let args = ["mcp".to_owned(), "--research".to_owned()];
+        let table = research_mcp_override(&[("other".into(), true), ("already-off".into(), false)], "/path/kiln", &args).unwrap();
+        assert!(table.contains("\"other\"={enabled=false}"));
+        assert!(!table.contains("already-off"));
+        assert!(table.contains("kiln_research={command=\"/path/kiln\""));
+        assert!(table.contains("env_vars=[\"FIRECRAWL_API_KEY\"]"));
+        assert!(research_mcp_override(&[("kiln_research".into(), false)], "/path/kiln", &args).is_err());
     }
 
     #[test]

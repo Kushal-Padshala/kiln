@@ -17,6 +17,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("folder", "", "[new|move]", "organize chats or open a chat in a project"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
     ("effort", "", "[level|default]", "set reasoning effort for this room"),
+    ("research", "", "<question> · or --agent claude|codex <question>", "research the public web in a read-only room, with citations"),
     ("side", "", "[agent] [title]", "open a side chat, on this agent or another"),
     ("fork", "", "[agent] [title]", "branch this conversation, on this agent or another"),
     ("handoff", "h", "<agent> [note]", "pass this conversation to another agent"),
@@ -33,6 +34,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("loop", "", "[10m] [x5] <prompt>", "send a prompt again and again"),
     ("agent", "", "fixer · every 30m [agent] <job> · run · pause · autopilot · stop", "a standing agent that checks on schedule and brings you cards"),
     ("connect", "", "linear <key> · slack <webhook> · mcp <name>", "GitHub, Linear, Slack and your MCP servers"),
+    ("account", "", "agy [reload]", "switch Antigravity accounts or reload your CLI login"),
     ("goal", "", "[x8] <goal> [check: cmd]", "keep going until a goal is met"),
     ("delegate", "", "", "toggle handing big tasks to subagents"),
     ("orchestrate", "", "", "main agent only plans and delegates; workers do the work"),
@@ -154,11 +156,12 @@ pub struct Menu {
     pub tab: usize,
     /// Model picker: reasoning level chosen for the selected model.
     pub effort: Option<String>,
+    pub anchor: Option<Rect>,
 }
 
 impl Menu {
     pub fn new(kind: Kind) -> Menu {
-        Menu { kind, query: String::new(), sel: 0, top: 0, tab: 0, effort: None }
+        Menu { kind, query: String::new(), sel: 0, top: 0, tab: 0, effort: None, anchor: None }
     }
 
     pub fn step(&mut self, d: isize, len: usize) {
@@ -251,16 +254,41 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
     let search = m.kind != Kind::Slash;
     let extras = v.info.len() as u16 + u16::from(!v.efforts.is_empty()) * 2;
     let chrome = 2 + u16::from(model) * 2 + u16::from(search) * 2 + extras + u16::from(extras > 0) + 1;
-    let room = anchor_y.saturating_sub(bounds.y);
+    let room = if m.anchor.is_some() { bounds.height } else { anchor_y.saturating_sub(bounds.y) };
     let want = v.items.len().max(1) as u16;
     let list_h = want.min(if model { 9 } else { 10 }).min(room.saturating_sub(chrome)).max(1);
     let h = (list_h + chrome).min(room);
-    if h < 4 {
+    let (rx, ry, w) = if m.kind == Kind::Slash {
+        (bounds.x, anchor_y.saturating_sub(h), bounds.width)
+    } else {
+        let w_want = bounds.width.saturating_sub(2).min(if m.kind == Kind::Search { 88 } else { 72 }).max(20).min(bounds.width);
+        if let Some(btn) = m.anchor {
+            let right_x = btn.right().saturating_add(1);
+            let right_w = bounds.right().saturating_sub(right_x);
+            if right_w >= 36 {
+                let w = w_want.min(right_w);
+                let ry = btn.y.clamp(bounds.y, bounds.bottom().saturating_sub(h).max(bounds.y));
+                (right_x, ry, w)
+            } else {
+                let rx = btn.x.min(bounds.right().saturating_sub(w_want)).max(bounds.x);
+                let ry = if btn.bottom().saturating_add(h) <= bounds.bottom() {
+                    btn.bottom()
+                } else if btn.y >= bounds.y.saturating_add(h) {
+                    btn.y - h
+                } else {
+                    bounds.bottom().saturating_sub(h).max(bounds.y)
+                };
+                (rx, ry, w_want)
+            }
+        } else {
+            (bounds.x + 1, anchor_y.saturating_sub(h), w_want)
+        }
+    };
+    if h < 4 || w < 12 {
         return Vec::new();
     }
     let mut rows = Vec::new();
-    let w = bounds.width.saturating_sub(2).min(if m.kind == Kind::Slash { 64 } else if m.kind == Kind::Search { 88 } else { 72 }).max(20);
-    let r = Rect::new(bounds.x + 1, anchor_y - h, w, h);
+    let r = Rect::new(rx, ry, w, h);
     let (bg, edge) = surface(pal);
     let base = Style::new().bg(bg).fg(pal.ink);
     // Wipe what's underneath, wide glyphs included.
@@ -359,22 +387,25 @@ pub fn draw(buf: &mut Buffer, bounds: Rect, anchor_y: u16, m: &mut Menu, v: &Dat
             x += 2;
         }
         let hint_w = it.hint.width() as u16 + if it.star { 2 } else { 0 };
-        let avail = inner.right().saturating_sub(x + hint_w + 1) as usize;
+        let max_w = inner.right().saturating_sub(x) as usize;
+        let avail = inner.right().saturating_sub(x).saturating_sub(hint_w + 1) as usize;
         let lab_st = if on { st.fg(pal.ink).add_modifier(Modifier::BOLD) } else { st.fg(pal.ink) };
-        let label = fit(&it.label, avail);
+        let label = fit(&it.label, if avail > 0 { avail } else { max_w });
         buf.set_string(x, y, &label, lab_st);
         let used = label.width() as u16;
         if !it.detail.is_empty() && (used as usize) + 3 < avail {
             let d = fit(&it.detail, avail - used as usize - 2);
             buf.set_string(x + used + 2, y, d, st.fg(pal.dim));
         }
-        let mut hx = inner.right() - hint_w;
-        if !it.hint.is_empty() {
-            buf.set_string(hx, y, &it.hint, st.fg(if on { pal.ink } else { pal.dim }));
-            hx += it.hint.width() as u16 + 1;
-        }
-        if it.star {
-            buf.set_string(hx, y, "★", st.fg(pal.beacon));
+        let mut hx = inner.right().saturating_sub(hint_w);
+        if hx >= x + used + 1 {
+            if !it.hint.is_empty() {
+                buf.set_string(hx, y, &it.hint, st.fg(if on { pal.ink } else { pal.dim }));
+                hx += it.hint.width() as u16 + 1;
+            }
+            if it.star {
+                buf.set_string(hx, y, "★", st.fg(pal.beacon));
+            }
         }
         rows.push((row, k));
         y += 1;

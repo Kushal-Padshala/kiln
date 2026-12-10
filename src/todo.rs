@@ -479,19 +479,28 @@ fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Resu
 
 /// One JSON-RPC message in, maybe one out.
 pub fn handle(db: &Connection, project: &str, msg: &Value, off: i64) -> Option<Value> {
+    mcp_reply(msg, "kiln", tools, |name, args| call(db, project, name, args, off))
+}
+
+pub(crate) fn mcp_reply(
+    msg: &Value,
+    server: &str,
+    tools: impl FnOnce() -> Value,
+    call: impl FnOnce(&str, &Value) -> Result<String, String>,
+) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let result = match method {
         "initialize" => {
             let v = msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18");
-            json!({"protocolVersion": v, "capabilities": {"tools": {}}, "serverInfo": {"name": "kiln", "version": env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion": v, "capabilities": {"tools": {}}, "serverInfo": {"name": server, "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call(db, project, name, &args, off) {
+            match call(name, &args) {
                 Ok(t) => json!({"content": [{"type": "text", "text": t}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
             }
@@ -506,12 +515,16 @@ pub fn serve(project: Option<String>) -> anyhow::Result<()> {
     let project = project.unwrap_or_else(|| project_of(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))));
     let db = open(&crate::store::data_dir())?;
     let off = crate::usage::utc_offset();
+    serve_stdio(|msg| handle(&db, &project, msg, off))
+}
+
+pub(crate) fn serve_stdio(handle: impl Fn(&Value) -> Option<Value>) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line?;
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(reply) = handle(&db, &project, &msg, off) {
+        if let Some(reply) = handle(&msg) {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }

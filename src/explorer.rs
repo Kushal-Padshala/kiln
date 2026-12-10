@@ -58,11 +58,31 @@ impl Picture {
         Self { pic, layout: None }
     }
 
+    pub fn dims(&self) -> (u32, u32) {
+        (self.pic.w, self.pic.h)
+    }
+
     pub fn lines(&mut self, width: u16) -> &[Line<'static>] {
         if self.layout.as_ref().is_none_or(|(w, _)| *w != width) {
             self.layout = Some((width, self.pic.lines(width as usize)));
         }
         &self.layout.as_ref().unwrap().1
+    }
+
+    pub fn fit_lines(&mut self, max_w: u16, max_h: u16) -> (u16, &[Line<'static>]) {
+        let mut w = (self.pic.cols(max_w as usize) as u16).max(1).min(max_w);
+        let target_h = max_h as usize;
+        if target_h > 0 {
+            let rows = self.lines(w).len();
+            if rows > target_h {
+                w = ((w as usize * target_h) / rows).max(4) as u16;
+                while w > 4 && self.lines(w).len() > target_h {
+                    w -= 1;
+                }
+            }
+        }
+        let used = (self.pic.cols(w as usize) as u16).max(1).min(max_w);
+        (used, self.lines(used))
     }
 }
 
@@ -249,18 +269,20 @@ fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result
             Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
             Err(e) => Err(e),
         },
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => {
-            let mut bytes = Vec::new();
-            File::open(&path).and_then(|file| file.take((IMAGE_LIMIT + 1) as u64).read_to_end(&mut bytes))
-                .map_err(|e| e.to_string())?;
-            if bytes.len() > IMAGE_LIMIT {
-                return Err("Image is too large for the inline preview (limit: 32 MiB)".into());
-            }
-            let pic = crate::pic::Pic::decode(&bytes, under).ok_or("Can't decode this image")?;
-            Ok(Preview::Image(Picture::new(pic.for_terminal())))
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(&path, under).map(Preview::Image),
         _ => read_text(&path).map(Preview::Text).map_err(|e| e.to_string()),
     }
+}
+
+pub fn load_picture(path: &Path, under: [u8; 3]) -> Result<Picture, String> {
+    let mut bytes = Vec::new();
+    File::open(path).and_then(|file| file.take((IMAGE_LIMIT + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > IMAGE_LIMIT {
+        return Err("Image is too large for the inline preview (limit: 32 MiB)".into());
+    }
+    let pic = crate::pic::Pic::decode(&bytes, under).ok_or("Can't decode this image")?;
+    Ok(Picture::new(pic.for_terminal()))
 }
 
 fn read_text(path: &Path) -> io::Result<Text> {

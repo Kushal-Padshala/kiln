@@ -447,6 +447,22 @@ and × on attachments and queued messages (a queued message comes back to the
 composer for editing). Still keyboard-only: composer editing keys and history
 (↑), and the todo view's space/del (the row's ☐ and × do the same).
 
+## Research
+
+Type `/research <question>` to open a separate, read-only public-web research chat.
+It searches several angles, reads sources, and reports findings with inline
+citations and any gaps in the evidence. Follow up in the same chat, or use the
+normal Stop control to interrupt a run. The chat uses Codex or Claude Code from
+your existing login; choose one with `/research --agent claude|codex <question>`.
+
+Research does not attach project files or grant the agent coding tools or your
+other MCP integrations. Search terms go to the search provider. By default Kiln
+offers DuckDuckGo search and direct page reading alongside the agent's built-in
+search. To opt into Firecrawl, launch Kiln with `FIRECRAWL_API_KEY` in its
+environment. Firecrawl handles Kiln's batched searches and can render public
+pages that need JavaScript; those queries and URLs are sent to Firecrawl and may
+use Firecrawl credits. Without a key, the built-in research tools still work.
+
 ## Commands
 
 ```
@@ -461,6 +477,7 @@ composer for editing). Still keyboard-only: composer editing keys and history
 /import                resume a claude or codex session from this project as a room
 /export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
+/research <question>   public-web research with citations
 /side [agent]          a side chat (or just ask: "open a codex side chat")
 /fork [agent]          a copy of this conversation (or: "fork this to agy")
 /todo [add text @10m]  your todo list for this project (tab: all projects)
@@ -560,10 +577,7 @@ providers. Set `KILN_QA_PREVIEW_DIR` to export terminal captures.
 
 ## The landscape
 
-Behind every room and the welcome screen sits a dusk landscape: three ridgelines, a moon (a low sun in day mode) and stars, ordered-dithered into half-block pixels. Slabs, code and the composer float above it; across the reading column it is a faint glass so text stays crisp.
+Each chat gets a stable backdrop: snowy peaks, a beach, jungle, a city skyline, dunes, or the open sea. The welcome screen previews the next room's landscape. Nearby scenery pans faster than distant scenery as you scroll; the reading column stays subdued so text remains crisp.
 
-- **Parallax:** scrolling the transcript pans the near ridge fastest and the far one barely.
-- **Alive while agents work:** the ridges drift and the horizon warms toward kiln orange while the focused room is working; it cools when the turn ends.
-- **Free at rest:** rendered pixels are cached and only re-rendered when the camera moves, so idle CPU stays at 0%.
-- **Five built-in landscapes:** dusk, peaks (snow caps), dunes, aurora, sea. Every new room gets its own, picked from the room, so each chat looks different and keeps its look after a relaunch. The welcome screen previews the one your next room will get.
-- On by default. `/scene` hides or shows it, `/scene peaks` uses one everywhere, `/scene mix` goes back to one per room. `KILN_SCENE=off` or `KILN_SCENE=<name>` at launch.
+- **Live sky:** local day and night, clouds, fog, rain, snow, and thunderstorms are shared across chats. Location is estimated from your public IP; use `/scene weather <city>` (or set `KILN_WEATHER_LOC` to a city or coordinates) if the estimate is wrong. Weather refreshes about every ten minutes, even while idle. If the service is unavailable, Kiln uses the last known conditions or the scene's default sky.
+- **Scene controls:** `/scene off` hides the backdrop, `/scene on` shows it, `/scene beach` pins one landscape with live weather, and `/scene mix` restores variety. Sky presets like `/scene aurora` remain manual overrides. Use `KILN_SCENE=off` or `KILN_SCENE=<name>` at launch.

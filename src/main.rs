@@ -33,6 +33,7 @@ mod menu;
 mod perf;
 mod prompts;
 mod provider;
+mod research;
 mod standing;
 mod store;
 mod theme;
@@ -157,6 +158,9 @@ async fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
             "gate" if is_named_subcommand("gate", &args, None, is_dir) => return gate(),
+            "mcp" if args.as_slice().get(1).is_some_and(|a| a == "--research") => {
+                return research::serve();
+            }
             "mcp" if is_named_subcommand("mcp", &args, Some("--project"), is_dir) => {
                 let a: Vec<String> = std::env::args().collect();
                 let project = a.iter().position(|x| x == "--project").and_then(|i| a.get(i + 1)).cloned();
@@ -246,8 +250,12 @@ async fn run() -> anyhow::Result<()> {
             if app.quit {
                 break;
             }
-            if let Some(name) = app.login_request.take() {
-                if let Some((program, args)) = app.login_cmd(&name) {
+            if let Some(request) = app.login_request.take() {
+                let (name, account, login) = match &request {
+                    app::LoginRequest::Provider(name) => (name.as_str(), false, app.login_cmd(name)),
+                    app::LoginRequest::AgyAccount => ("agy", true, Some(("agy".into(), &[][..]))),
+                };
+                if let Some((program, args)) = login {
                     // The provider owns browser auth and credentials. Give its login
                     // process the real terminal, then rebuild our input stream.
                     app.save_sessions();
@@ -255,7 +263,12 @@ async fn run() -> anyhow::Result<()> {
                     if enhanced { let _ = execute!(stdout(), PopKeyboardEnhancementFlags); }
                     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
                     ratatui::restore();
-                    println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
+                    if account {
+                        println!("Antigravity account · use /logout if signed in, then sign in with the account you want.");
+                        println!("Use /exit to return to Kiln. If /logout exits Antigravity, run /account agy again to sign in.\n");
+                    } else {
+                        println!("Connecting {name}. Complete the provider's sign-in to return to Kiln.\n");
+                    }
                     let child = tokio::process::Command::new(&program).args(args)
                         .stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::inherit())
                         .stderr(std::process::Stdio::inherit()).kill_on_drop(true).spawn();
@@ -284,7 +297,9 @@ async fn run() -> anyhow::Result<()> {
                     }
                     app.refresh_connections();
                     app.refresh_linked();
-                    if name == "github" && ok {
+                    if account && ok && !app.quit {
+                        app.reload_agy_account();
+                    } else if name == "github" && ok {
                         app.flash = Some(("GitHub connected · agents can now file issues and open PRs".into(), Instant::now()));
                     }
                     last_draw = Instant::now() - FRAME;
@@ -298,6 +313,8 @@ async fn run() -> anyhow::Result<()> {
             // One timer for the earliest reminder; nothing ticks while none is due.
             let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing(), app.next_kernel()].into_iter().flatten().min();
             let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
+            let weather_in = app.weather_refresh_in();
+            let weather_due = tokio::time::sleep(weather_in.unwrap_or_default());
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
@@ -328,6 +345,10 @@ async fn run() -> anyhow::Result<()> {
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
                 _ = frame_due, if app.dirty => {}
                 _ = reap_due, if reap_in.is_some() => {}
+                _ = weather_due, if weather_in.is_some() => {
+                    app.refresh_weather(false);
+                    app.dirty = true;
+                }
                 _ = remind_due, if remind_at.is_some() => {
                     app.fire_reminders();
                     app.fire_loops();

@@ -467,6 +467,15 @@ impl Store {
             let _ = db.execute("ALTER TABLE threads ADD COLUMN octopus TEXT", []);
             db.execute_batch("PRAGMA user_version = 13")?;
         }
+        if v < 14 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < 14 {
+                tx.execute_batch("ALTER TABLE threads ADD COLUMN research INTEGER NOT NULL DEFAULT 0;
+                                  PRAGMA user_version = 14;")?;
+            }
+            tx.commit()?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
@@ -688,8 +697,8 @@ impl Store {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
         };
         tx.execute(
-            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26),?27)",
+            "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus,research)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26),?27,?28)",
             params![
                 m.id as i64,
                 m.title,
@@ -717,7 +726,8 @@ impl Store {
                 m.standing.as_ref().and_then(|d| serde_json::to_string(d).ok()),
                 m.helper as i64,
                 m.folder,
-                if m.octopus.is_blank() { None } else { serde_json::to_string(&m.octopus).ok() }
+                if m.octopus.is_blank() { None } else { serde_json::to_string(&m.octopus).ok() },
+                m.research as i64,
             ],
         )?;
         if let Some(from) = from {
@@ -825,7 +835,7 @@ impl Store {
     fn load_where<P: rusqlite::Params>(&self, top: &str, p: P) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         let mut q = self.db.prepare(&format!(
             "WITH top AS ({top})
-             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus
+             SELECT id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus,research
              FROM threads WHERE (id IN top OR parent IN top)
                AND NOT (parent IS NOT NULL AND COALESCE(archived,0)=1)
              ORDER BY updated DESC, id DESC"
@@ -864,6 +874,7 @@ impl Store {
                     standing: r.get::<_, Option<String>>(23)?.and_then(|j| serde_json::from_str(&j).ok()),
                     helper: r.get::<_, Option<i64>>(24)?.is_some_and(|a| a != 0),
                     folder: r.get(25)?,
+                    research: r.get::<_, i64>(27)? != 0,
                     octopus: r.get::<_, Option<String>>(26)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
                 }, r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64))
             })?
@@ -1264,7 +1275,7 @@ mod tests {
         assert_eq!(obj.tool_guidance, "");
         assert_eq!(store.load_harness("missing").unwrap(), None);
         let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 13);
+        assert_eq!(v, 14);
     }
 
     #[test]
@@ -1443,6 +1454,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -1487,6 +1499,7 @@ mod tests {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -1529,6 +1542,7 @@ mod tests {
             orchestrate: true,
             python: true,
             native: false,
+            research: false,
             standing: Some(crate::standing::Standing::new("watch CI".into(), 1800, 5)),
             helper: true,
             folder: None,
@@ -1616,6 +1630,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -1737,13 +1752,14 @@ mod tests {
         store.save_at(&meta, &[Block::User("keep this".into())], Some(0), 100).unwrap();
         store.db.execute_batch(
             "DROP INDEX threads_folder; ALTER TABLE threads DROP COLUMN folder;
-             DROP TABLE folders; PRAGMA user_version = 11;",
+             DROP TABLE folders; ALTER TABLE threads DROP COLUMN research; PRAGMA user_version = 11;",
         ).unwrap();
         drop(store);
 
         let store = Store::at(path.clone()).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded[0].0.folder, None);
+        assert!(!loaded[0].0.research);
         assert_eq!(loaded[0].1, 100);
         let id = store.add_folder("Final project", Some(&meta.cwd)).unwrap();
         let mut folder = store.folders().unwrap().pop().unwrap();

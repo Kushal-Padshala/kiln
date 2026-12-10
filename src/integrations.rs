@@ -480,13 +480,13 @@ fn quote(s: &str) -> String {
 }
 
 /// POST JSON with curl; the whole request (url, headers, body) goes in on stdin.
-fn post(url: &str, headers: &[String], body: &Value) -> Result<String, String> {
+pub(crate) fn post(url: &str, headers: &[String], body: &Value) -> Result<String, String> {
     let mut cfg = format!("url = {}\nsilent\nshow-error\nmax-time = 20\nheader = \"Content-Type: application/json\"\n", quote(url));
     for h in headers {
         cfg.push_str(&format!("header = {}\n", quote(h)));
     }
     cfg.push_str(&format!("data = {}\n", quote(&body.to_string())));
-    let mut child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut child = Command::new("curl").args(["-q", "--max-filesize", "4194304", "--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     {
         use std::io::Write;
         child.stdin.take().ok_or("no stdin")?.write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
