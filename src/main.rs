@@ -33,6 +33,7 @@ mod menu;
 mod perf;
 mod prompts;
 mod provider;
+mod research;
 mod standing;
 mod store;
 mod theme;
@@ -157,6 +158,9 @@ async fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
             "gate" if is_named_subcommand("gate", &args, None, is_dir) => return gate(),
+            "mcp" if args.as_slice().get(1).is_some_and(|a| a == "--research") => {
+                return research::serve();
+            }
             "mcp" if is_named_subcommand("mcp", &args, Some("--project"), is_dir) => {
                 let a: Vec<String> = std::env::args().collect();
                 let project = a.iter().position(|x| x == "--project").and_then(|i| a.get(i + 1)).cloned();

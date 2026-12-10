@@ -222,14 +222,28 @@ pub struct Spec {
     pub python: bool,
     /// Use the CLI's built-in tools and system prompt instead of kiln's own.
     pub native: bool,
+    pub research: bool,
     pub discover: bool,
 }
 
 /// Start a provider task. Returns the command sender for it.
-pub fn spawn(id: ThreadId, spec: Spec, out: UnboundedSender<Msg>) -> UnboundedSender<Cmd> {
+pub fn spawn(id: ThreadId, mut spec: Spec, out: UnboundedSender<Msg>) -> UnboundedSender<Cmd> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let emit = Emitter { id, out: out.clone() };
+        if spec.research && !matches!(spec.kind, Kind::Claude | Kind::Codex) {
+            emit.send(AgentEvent::Exited("Research requires Claude Code or Codex".into()));
+            return;
+        }
+        if spec.research {
+            match crate::research::work_dir() {
+                Ok(dir) => spec.cwd = dir,
+                Err(e) => {
+                    emit.send(AgentEvent::Exited(format!("Could not open the research workspace: {e}")));
+                    return;
+                }
+            }
+        }
         let res = match spec.kind {
             Kind::Claude => claude::run(spec, rx, emit.clone()).await,
             Kind::Codex => codex::run(spec, rx, emit.clone()).await,
@@ -267,6 +281,11 @@ pub(crate) fn command(client: &str, program: &str, args: &[String], spec: &Spec)
         c.args(args);
         c
     };
+    if spec.research {
+        for key in ["KILN_SOCK", "KILN_ROOM", "KILN_TOOLS", "KILN_AGENTS", "KILN_OCTOPUS", "KILN_PY"] {
+            c.env_remove(key);
+        }
+    }
     c.current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

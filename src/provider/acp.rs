@@ -752,6 +752,7 @@ mod own_tool_tests {
             orchestrate: false,
             python: false,
             native: true,
+            research: false,
             discover: false,
         };
         let (out, mut events) = tokio::sync::mpsc::unbounded_channel();

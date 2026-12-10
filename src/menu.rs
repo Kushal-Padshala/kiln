@@ -17,6 +17,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("folder", "", "[new|move]", "organize chats or open a chat in a project"),
     ("model", "m", "[name]", "pick a model and reasoning level"),
     ("effort", "", "[level|default]", "set reasoning effort for this room"),
+    ("research", "", "<question> · or --agent claude|codex <question>", "research the public web in a read-only room, with citations"),
     ("side", "", "[agent] [title]", "open a side chat, on this agent or another"),
     ("fork", "", "[agent] [title]", "branch this conversation, on this agent or another"),
     ("handoff", "h", "<agent> [note]", "pass this conversation to another agent"),

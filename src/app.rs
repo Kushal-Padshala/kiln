@@ -222,6 +222,8 @@ pub struct ThreadMeta {
     pub python: bool,
     /// Use the CLI's own built-in tools and prompt instead of kiln's (kiln is the harness by default).
     pub native: bool,
+    /// A public-web-only research room. The provider never gets normal kiln tools.
+    pub research: bool,
     /// A loop or goal keeping this room going.
     pub drive: Option<crate::drive::Drive>,
     /// A standing job: the room wakes on a schedule and brings cards.
@@ -2067,6 +2069,7 @@ impl App {
     fn compare_with_args(&mut self, raw_args: &str) {
         let i = self.focus;
         let Some(t) = self.threads.get(i) else { return };
+        if t.meta.research { return self.say("Comparison isn't available in a research room"); }
         if t.meta.lane.is_some() || t.meta.bili {
             return self.say("Compare needs a direct room");
         }
@@ -2111,6 +2114,7 @@ impl App {
 
     fn start_comparison(&mut self, i: usize, cfg_args: CompareArgs, source: &'static str) {
         let Some(t) = self.threads.get(i) else { return };
+        if t.meta.research { return self.say("Comparison isn't available in a research room"); }
         if t.meta.lane.is_some() || t.meta.bili {
             return self.say("Compare needs a direct room");
         }
@@ -2547,7 +2551,8 @@ impl App {
 
     fn maybe_auto_evolve(&mut self, i: usize, check_failure: Option<String>) {
         let Some(t) = self.threads.get(i) else { return };
-        if t.meta.parent.is_some()
+        if t.meta.research
+            || t.meta.parent.is_some()
             || t.meta.lane.is_some()
             || t.delegated.is_some()
             || t.meta.helper
@@ -3246,6 +3251,7 @@ impl App {
     /// `/loop …` or `/goal …` on the focused room; no arguments shows what is running.
     fn start_drive(&mut self, rest: &str, is_loop: bool) {
         let Some(t) = self.focused() else { return self.say("Start a room first") };
+        if t.meta.research { return self.say("Research runs one question at a time"); }
         if self.comparisons.contains_key(&t.meta.id) { return self.say("Finish the comparison first"); }
         let i = self.root_of(self.focus);
         let now = crate::todo::now();
@@ -3859,6 +3865,7 @@ impl App {
 
     /// Ask this room's agent to hand big work to subagents, or stop asking.
     fn toggle_delegate(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.delegate = !t.meta.delegate;
@@ -3893,6 +3900,7 @@ impl App {
     }
 
     fn toggle_native(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.native = !t.meta.native;
@@ -3911,6 +3919,7 @@ impl App {
     }
 
     fn toggle_python(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         if !crate::kernel::available() {
             return self.say("python mode needs python3 on your PATH");
         }
@@ -3936,6 +3945,7 @@ impl App {
     }
 
     fn octopus_cmd(&mut self, rest: &str) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         if self.threads.is_empty() {
             return self.say("Start a room first");
         }
@@ -4085,6 +4095,10 @@ impl App {
             let _ = reply.send(json!({"error": "this room is gone"}));
             return;
         };
+        if self.threads[i].meta.research {
+            let _ = reply.send(json!({"error": "Research rooms only have access to their public-web tools"}));
+            return;
+        }
         let name = req["op"].as_str().unwrap_or("").to_string();
         let mut args = req.clone();
         if let Some(o) = args.as_object_mut() {
@@ -4628,6 +4642,7 @@ impl App {
     }
 
     fn toggle_orchestrate(&mut self) {
+        if self.focused().is_some_and(|t| t.meta.research) { return self.say("Research stays read-only"); }
         let i = self.root_of(self.focus);
         let t = &mut self.threads[i];
         t.meta.orchestrate = !t.meta.orchestrate;
@@ -5289,6 +5304,15 @@ impl App {
                 self.reload_todos();
             }
             AgentEvent::Approval(mut req) => {
+                if req.allow.is_some() && t.meta.research {
+                    if let Some(value) = req.choices.iter().find(|c| c.key == 'n').map(|c| c.value.clone())
+                        && let Some(tx) = &t.tx
+                    {
+                        let _ = tx.send(Cmd::Answer { token: req.token, value });
+                    }
+                    t.push(Block::Notice("Research refused a request outside its web tools".into()));
+                    return;
+                }
                 // An orchestrator (codex, ACP) runs read-only: kiln refuses what it asks to do itself.
                 if req.allow.is_some() && self.orchestrating(i) && !matches!(self.threads[i].meta.kind, Kind::Claude) {
                     if let Some(no) = req.choices.iter().find(|c| c.key == 'n').map(|c| c.value.clone()) {
@@ -5519,6 +5543,7 @@ impl App {
                     orchestrate: false,
                     python: false,
                     native: false,
+                    research: false,
                     drive: None,
                     standing: None,
                     helper: false,
@@ -5616,7 +5641,10 @@ impl App {
     /// Turn full access on or off for the room thread `i` belongs to.
     fn set_auto(&mut self, i: usize, on: bool) {
         let root = self.root_of(i);
-        if self.threads[root].meta.auto == on {
+        if self.threads.get(i).is_some_and(|t| t.meta.research) {
+            return self.say("Research stays read-only");
+        }
+        if self.threads.get(root).is_none_or(|t| t.meta.auto == on) {
             return;
         }
         self.threads[root].meta.auto = on;
@@ -5682,16 +5710,17 @@ impl App {
     fn prepare_spec(&mut self, i: usize) -> Spec {
         // Orchestrator rooms plan and delegate; helpers of anyone do the work themselves.
         let t = &self.threads[i];
-        let orchestrate = t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        let research = t.meta.research;
+        let orchestrate = !research && t.meta.orchestrate && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         // Python mode follows the room (helpers follow the room that asked for them).
-        let py = self.python_of(i) && crate::kernel::available();
+        let py = !research && self.python_of(i) && crate::kernel::available();
         let t = &self.threads[i];
         let mut instructions = if orchestrate {
             crate::drive::orchestrate(t.meta.kind.name(), matches!(t.meta.kind, Kind::Claude))
         } else if t.delegated.is_some() {
             crate::drive::WORKER.to_string()
         } else {
-            t.meta.delegate.then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
+            (!research && t.meta.delegate).then(|| crate::drive::DELEGATE.to_string()).unwrap_or_default()
         };
         // The main agent of an orchestrator room never gets Python; its workers do.
         let py_here = py && !(orchestrate && !matches!(t.meta.kind, Kind::Claude));
@@ -5699,14 +5728,14 @@ impl App {
             instructions.push('\n');
             instructions.push_str(crate::drive::PYTHON);
         }
-        let oct = t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
+        let oct = !research && t.meta.octopus.on && t.delegated.is_none() && t.meta.lane.is_none() && t.meta.parent.is_none();
         if oct {
             instructions.push('\n');
             instructions.push_str(&crate::octopus::prompt(&t.meta.octopus));
             instructions.push('\n');
             instructions.push_str(&crate::kern::grant_line(&self.kernel_dir(t.meta.id)));
         }
-        if t.meta.session.is_none() {
+        if !research && t.meta.session.is_none() {
             if let Some(context) = t.handoff.clone().or_else(|| self.store.as_ref().and_then(|s| s.handoff(t.meta.id))) {
                 instructions.push_str("\nContinue this conversation. Earlier messages are context, subject to current user instructions.\n");
                 instructions.push_str(&context);
@@ -5716,7 +5745,7 @@ impl App {
             kind: t.meta.kind.clone(),
             cwd: t.meta.cwd.clone(),
             model: t.meta.model.clone(),
-            bili: t.meta.bili,
+            bili: !research && t.meta.bili,
             // `fork:<id>` (persisted) means: still a copy of <id> waiting for its own session.
             resume: t.meta.session.as_deref().map(|s| s.strip_prefix("fork:").unwrap_or(s).to_string()),
             effort: t.meta.effort.clone(),
@@ -5727,9 +5756,13 @@ impl App {
             full: false,
             orchestrate,
             python: py,
-            native: t.meta.native,
+            native: !research && t.meta.native,
+            research,
             discover: false,
         };
+        if research {
+            return spec;
+        }
         // Rooms can hand work to other agents through kiln; delegated rooms cannot (one level deep).
         let delegated = t.delegated.is_some();
         let room = t.meta.id;
@@ -5800,7 +5833,7 @@ impl App {
     }
 
     fn send_as(&mut self, i: usize, mut text: String, images: Vec<String>, notice: Option<String>) {
-        if notice.is_none() {
+        if notice.is_none() && !self.threads[i].meta.research {
             if let Some(extra) = self.take_message_triggers(i) {
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -5856,7 +5889,7 @@ impl App {
         }
         t.turn_from = t.blocks.len();
         // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
-        if t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
+        if !t.meta.research && t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
             t.live = None;
             if !self.rail_all {
                 t.files.clear();
@@ -5890,6 +5923,23 @@ impl App {
         cwd: Option<PathBuf>,
         folder: Option<i64>,
     ) -> usize {
+        let i = self.create_thread(kind, model, effort, worktree, bili, cwd, folder, None);
+        self.ensure_running(i);
+        self.save(i);
+        i
+    }
+
+    fn create_thread(
+        &mut self,
+        kind: Kind,
+        model: Option<String>,
+        effort: Option<String>,
+        worktree: bool,
+        bili: bool,
+        cwd: Option<PathBuf>,
+        folder: Option<i64>,
+        question: Option<&str>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let mut cwd = cwd.unwrap_or_else(|| self.cwd.clone());
@@ -5908,7 +5958,7 @@ impl App {
         }
         let meta = ThreadMeta {
             id,
-            title: format!("new {}", kind.name()),
+            title: question.map_or_else(|| format!("new {}", kind.name()), |q| format!("Research: {}", provider::one_line(q, 46))),
             kind,
             model,
             cwd,
@@ -5923,11 +5973,12 @@ impl App {
             lane: None,
             done: None,
             stopped: false,
-            delegate: true,
+            delegate: question.is_none(),
             auto: false,
             orchestrate: false, // new rooms are a plain single session; the person switches modes
             python: false,
             native: false,
+            research: question.is_some(),
             drive: None,
             standing: None,
             helper: false,
@@ -5935,7 +5986,14 @@ impl App {
             octopus: Default::default(),
         };
         let mut t = Thread::new(meta, Vec::new(), true);
-        if bili && !provider::which("bili") {
+        if question.is_some() {
+            t.renamed = true;
+            t.push(Block::Notice(if crate::research::firecrawl_enabled() {
+                "Research · public web only. Firecrawl is enabled; public queries and URLs you render can be sent there."
+            } else {
+                "Research · public web only. Search terms go to the search provider; no local project context is attached."
+            }.into()));
+        } else if bili && !provider::which("bili") {
             t.push(Block::Error("bili not found; install with: npm install -g billion-context --prefix=~/.local".into()));
         } else if bili && t.meta.kind == Kind::Claude {
             t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
@@ -5943,10 +6001,29 @@ impl App {
         self.threads.push(t);
         let i = self.threads.len() - 1;
         self.set_focus(i);
-        let i = self.focus;
-        self.ensure_running(i);
-        self.save(i);
-        i
+        self.focus
+    }
+
+    fn start_research(&mut self, raw: &str) {
+        let (agent, question) = match crate::research::parse(raw) {
+            Ok(parsed) => parsed,
+            Err(help) => return self.say(help),
+        };
+        let current = self.focused();
+        let supported = |kind: &Kind| matches!(kind, Kind::Claude | Kind::Codex) && provider::which(kind.name());
+        let kind = agent.or_else(|| current.map(|t| t.meta.kind.clone()).filter(supported))
+            .or_else(|| [Kind::Codex, Kind::Claude].into_iter().find(supported));
+        let Some(kind) = kind.filter(supported) else {
+            return self.say("Research needs an installed, signed-in Codex or Claude Code CLI");
+        };
+        let model = current.filter(|t| t.meta.kind == kind).and_then(|t| t.meta.model.clone());
+        let effort = current.filter(|t| t.meta.kind == kind).and_then(|t| t.meta.effort.clone());
+        let cwd = current.map(|t| t.meta.cwd.clone());
+        let folder = self.threads.get(self.root_of(self.focus)).and_then(|t| t.meta.folder);
+        self.welcome = false;
+        let i = self.create_thread(kind, model, effort, false, false, cwd, folder, Some(question));
+        self.select_workspace_tab(WorkspaceTab::Chat);
+        self.send_prompt(i, question.to_owned(), Vec::new());
     }
 
     fn is_unused_room(&self, i: usize) -> bool {
@@ -6781,6 +6858,9 @@ impl App {
         }
         // Mid-turn the session can't be forked natively; the conversation so far goes over as a file.
         let midturn = s.busy;
+        if fork && s.meta.research {
+            return Err("Research sessions can't be forked into coding chats".into());
+        }
         if fork && !midturn && s.meta.session.is_none() {
             return Err("nothing to fork yet; send a message first".into());
         }
@@ -6839,6 +6919,7 @@ impl App {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -7289,6 +7370,7 @@ impl App {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: true,
@@ -8094,6 +8176,7 @@ impl App {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -9599,6 +9682,9 @@ impl App {
     }
 
     fn request_attachment(&mut self, paste: bool) {
+        if self.focused().is_some_and(|t| t.meta.research) {
+            return self.say("Research uses public sources; paste a public URL instead");
+        }
         if self.welcome || self.launcher || self.menu.is_some() || self.room_menu.is_some()
             || self.secret_for.is_some() || self.replying.is_some() || self.update_stage.is_some()
             || self.focused().is_some_and(|t| t.meta.lane.is_some())
@@ -9714,6 +9800,9 @@ impl App {
     }
 
     pub fn attach_files(&mut self, files: Vec<String>) {
+        if self.focused().is_some_and(|t| t.meta.research) {
+            return self.say("Research uses public sources; paste a public URL instead");
+        }
         let files: Vec<String> = files.into_iter().filter(|f| !self.attach.contains(f)).collect();
         if files.is_empty() {
             return;
@@ -10108,7 +10197,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, discover: true };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -11253,6 +11342,9 @@ impl App {
         }
         if !same {
             let Some(kind) = self.parse_kind(agent) else { return };
+            if self.focused().is_some_and(|t| t.meta.research) {
+                return self.say("Use /research --agent claude|codex to start research on another agent");
+            }
             if self.threads.is_empty() {
                 self.new_thread_with(kind, model, effort, false, false, None, None);
                 return;
@@ -11552,6 +11644,11 @@ impl App {
         self.hist = None;
         if !crate::integrations::secretish(&text) {
             self.history.push(text.clone());
+        }
+        if !text.starts_with('/') && !self.attach.is_empty() && self.focused().is_some_and(|t| t.meta.research) {
+            self.input = text;
+            self.cursor = self.input.len();
+            return self.say("Research is public-web-only; remove local attachments before sending");
         }
         if let Some(id) = self.replying.take() {
             if !text.starts_with('/') {
@@ -12385,6 +12482,7 @@ impl App {
         match menu::command(cmd).unwrap_or(cmd) {
             "agent" => self.standing_cmd(&args),
             "connect" => self.connect_cmd(&args),
+            "research" => self.start_research(&rest),
             "account" => self.account_cmd(&args),
             "folder" => match rest.as_str() {
                 "" => self.open_folders(Folders::List),
@@ -13309,6 +13407,7 @@ mod tests {
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -13759,6 +13858,7 @@ mod tests {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -13841,6 +13941,7 @@ mod tests {
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -14360,6 +14461,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -14498,6 +14600,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -14555,6 +14658,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -14676,6 +14780,7 @@ index 111..222 100644
                 orchestrate: false,
                 python: false,
                 native: false,
+                research: false,
                 drive: None,
                 standing: None,
                 helper: false,
@@ -14742,6 +14847,55 @@ index 111..222 100644
             std::fs::canonicalize(&repo).unwrap()
         );
         assert_eq!(app.threads[0].meta.branch.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn research_room_persists_and_refuses_coding_tools_and_approvals() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.input = "/resea".into();
+        let menu = app.slash_data();
+        assert!(menu.items.iter().any(|it| it.label == "/research" && matches!(&it.act, Act::Complete(s) if s == "/research ")));
+        app.slash("research");
+        assert!(app.flash.as_ref().unwrap().0.starts_with("Use /research"));
+        assert!(app.threads.is_empty());
+
+        app.input.clear();
+        let i = app.create_thread(Kind::Codex, None, None, false, false, None, None, Some("Compare the releases"));
+        let id = app.threads[i].meta.id;
+        assert_eq!(app.threads[i].meta.title, "Research: Compare the releases");
+        assert!(!app.threads[i].meta.delegate);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[i].tx = Some(cmd_tx);
+        app.send_prompt(i, "Compare the releases".into(), Vec::new());
+        assert!(matches!(cmd_rx.try_recv().unwrap(), Cmd::Prompt { text, images } if text == "Compare the releases" && images.is_empty()));
+
+        let spec = app.prepare_spec(i);
+        assert!(spec.research && spec.link.is_empty() && spec.harness.is_none());
+        assert!(!spec.full && !spec.orchestrate && !spec.python && !spec.native);
+
+        app.set_auto(i, true);
+        app.toggle_python();
+        app.toggle_native();
+        app.start_drive("evaluate check: touch forbidden", false);
+        assert!(!app.threads[i].meta.auto && !app.threads[i].meta.python && !app.threads[i].meta.native);
+        assert!(app.threads[i].meta.drive.is_none());
+        let (reply, denied) = tokio::sync::oneshot::channel();
+        app.tool_call(&json!({"op":"write","room":id,"path":"forbidden","text":"no"}), reply);
+        assert!(denied.await.unwrap()["error"].as_str().unwrap().contains("public-web"));
+        app.on_agent(id, AgentEvent::Approval(ApprovalReq {
+            token: json!("test"), title: "write a file".into(), detail: String::new(),
+            choices: vec![Choice {key: 'n', label: "deny".into(), value: json!(false)}],
+            allow: Some(json!(true)),
+        }));
+        assert!(matches!(cmd_rx.try_recv().unwrap(), Cmd::Answer { value, .. } if value == json!(false)));
+        assert!(app.threads[i].approvals.is_empty());
+
+        let mut store = Store::at(tmp.path().join("research-test.db")).unwrap();
+        let room = &app.threads[i];
+        store.save_at(&room.meta, &room.blocks, Some(0), 100).unwrap();
+        assert!(store.load_room(id).unwrap()[0].0.research);
     }
 
     #[test]
@@ -14822,6 +14976,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,
@@ -14862,6 +15017,7 @@ index 111..222 100644
             orchestrate: false,
             python: false,
             native: false,
+            research: false,
             drive: None,
             standing: None,
             helper: false,

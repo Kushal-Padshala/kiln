@@ -43,7 +43,25 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     }
     // kiln is the harness: its own system prompt replaces claude's, and its own tools replace the built-ins.
     let own_tools = !spec.native && !spec.python && !spec.orchestrate;
-    if spec.native {
+    if spec.research {
+        let (exe, mcp_args) = crate::research::server()?;
+        let mut server = json!({"type":"stdio","command":exe,"args":mcp_args});
+        if crate::research::firecrawl_enabled() {
+            server["env"] = json!({(crate::research::FIRECRAWL_KEY_ENV): "${FIRECRAWL_API_KEY}"});
+        }
+        args.extend([
+            "--system-prompt".into(), crate::research::INSTRUCTIONS.into(),
+            "--disable-slash-commands".into(),
+            "--restricted".into(),
+            "--setting-sources".into(), String::new(),
+            "--permission-mode".into(), "dontAsk".into(),
+            "--tools".into(), "WebSearch".into(),
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            json!({"mcpServers":{"kiln_research":server}}).to_string(),
+            "--allowedTools".into(), "WebSearch,mcp__kiln_research__research_search,mcp__kiln_research__research_read,mcp__kiln_research__research_render".into(),
+        ]);
+    } else if spec.native {
         if let Some(x) = &spec.instructions {
             args.push("--append-system-prompt".into());
             args.push(x.clone());
@@ -61,12 +79,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         args.push("--disable-slash-commands".into());
         args.push("--strict-mcp-config".into());
     }
-    if own_tools && !spec.link.is_empty() {
+    if own_tools && !spec.research && !spec.link.is_empty() {
         args.push("--tools".into());
         args.push(String::new());
     }
     // kiln's todo/reminder tools, added beside the user's own MCP servers and pre-allowed.
-    if let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
+    if !spec.research && let Some((exe, a, env)) = crate::todo::server(&spec.cwd, &spec.link) {
         let env: serde_json::Map<String, Value> = env.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
         args.push("--mcp-config".into());
         let mut servers = serde_json::Map::new();
@@ -79,12 +97,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         args.push("--allowedTools".into());
         args.push(crate::todo::allowed().map(|t| format!("mcp__kiln__{t}")).collect::<Vec<_>>().join(","));
     }
-    if spec.python {
+    if spec.python && !spec.research {
         // One tool: kiln's Python kernel (an MCP tool). An orchestrator keeps only what it plans with.
         args.push("--tools".into());
         args.push(if spec.orchestrate { "Agent,TodoWrite".into() } else { String::new() });
     }
-    if spec.orchestrate {
+    if spec.orchestrate && !spec.research {
         // A PreToolUse hook (`kiln gate`) refuses every tool the main agent calls itself
         // except planning and delegation; subagents (which carry an agent_id) pass.
         if let Ok(exe) = std::env::current_exe() {

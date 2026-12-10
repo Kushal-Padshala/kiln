@@ -447,6 +447,22 @@ and × on attachments and queued messages (a queued message comes back to the
 composer for editing). Still keyboard-only: composer editing keys and history
 (↑), and the todo view's space/del (the row's ☐ and × do the same).
 
+## Research
+
+Type `/research <question>` to open a separate, read-only public-web research chat.
+It searches several angles, reads sources, and reports findings with inline
+citations and any gaps in the evidence. Follow up in the same chat, or use the
+normal Stop control to interrupt a run. The chat uses Codex or Claude Code from
+your existing login; choose one with `/research --agent claude|codex <question>`.
+
+Research does not attach project files or grant the agent coding tools or your
+other MCP integrations. Search terms go to the search provider. By default Kiln
+offers DuckDuckGo search and direct page reading alongside the agent's built-in
+search. To opt into Firecrawl, launch Kiln with `FIRECRAWL_API_KEY` in its
+environment. Firecrawl handles Kiln's batched searches and can render public
+pages that need JavaScript; those queries and URLs are sent to Firecrawl and may
+use Firecrawl credits. Without a key, the built-in research tools still work.
+
 ## Commands
 
 ```
@@ -461,6 +477,7 @@ composer for editing). Still keyboard-only: composer editing keys and history
 /import                resume a claude or codex session from this project as a room
 /export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
+/research <question>   public-web research with citations
 /side [agent]          a side chat (or just ask: "open a codex side chat")
 /fork [agent]          a copy of this conversation (or: "fork this to agy")
 /todo [add text @10m]  your todo list for this project (tab: all projects)
