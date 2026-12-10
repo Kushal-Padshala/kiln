@@ -1199,8 +1199,10 @@ pub struct App {
     pub quit: bool,
     quit_armed: Option<Instant>,
     pub view: View,
-    parked_diff: Option<View>,
-    parked_graph: Option<Box<GitGraphState>>,
+    /// One parked Changes view per room.
+    parked_diff: Vec<View>,
+    /// One parked Git Graph per repository.
+    parked_graph: Vec<Box<GitGraphState>>,
     pub deferred: bool,
     pub flash: Option<(String, Instant)>,
     /// Todos and reminders for every project (small; reloaded after agents touch them).
@@ -1391,8 +1393,8 @@ impl App {
             quit: false,
             quit_armed: None,
             view: View::Chat,
-            parked_diff: None,
-            parked_graph: None,
+            parked_diff: Vec::new(),
+            parked_graph: Vec::new(),
             deferred: false,
             flash: folders.as_ref().err().map(|e| (format!("couldn't load folders: {e}"), Instant::now())),
             next_id,
@@ -2764,13 +2766,16 @@ impl App {
         match std::mem::replace(&mut self.view, view) {
             View::GitGraph(mut st) => {
                 st.searching = false;
-                self.parked_graph = Some(st);
+                self.parked_graph.retain(|p| p.repo != st.repo);
+                self.parked_graph.push(st);
             }
             mut diff @ View::Diff { .. } => {
-                if let View::Diff { confirm, .. } = &mut diff {
+                if let View::Diff { confirm, tid, .. } = &mut diff {
                     *confirm = false;
+                    let tid = *tid;
+                    self.parked_diff.retain(|view| !matches!(view, View::Diff { tid: parked, .. } if *parked == tid));
                 }
-                self.parked_diff = Some(diff);
+                self.parked_diff.push(diff);
             }
             _ => {}
         }
@@ -4938,15 +4943,22 @@ impl App {
                         st.busy = false;
                         match res {
                             Ok((commits, rows, available_refs)) => {
-                                let prev_hash = st.commits.get(st.sel).map(|c| c.hash.clone());
+                                let prev_hash = {
+                                    let filtered = st.filtered_commits();
+                                    filtered.get(st.sel).and_then(|&i| st.commits.get(i)).map(|c| c.hash.clone())
+                                };
                                 st.commits = commits;
                                 st.rows = rows;
                                 st.available_refs = available_refs;
                                 st.error = None;
+                                let filtered = st.filtered_commits();
                                 st.sel = prev_hash
                                     .and_then(|h| st.commits.iter().position(|c| c.hash == h))
-                                    .unwrap_or(0)
-                                    .min(st.commits.len().saturating_sub(1));
+                                    .and_then(|at| filtered.iter().position(|&i| i == at))
+                                    .unwrap_or(0);
+                                if !filtered.is_empty() {
+                                    st.sel = st.sel.min(filtered.len() - 1);
+                                }
                                 st.detail = None;
                                 st.detail_loading = None;
                                 st.detail_open && !st.commits.is_empty()
@@ -4978,7 +4990,7 @@ impl App {
                             if let View::GitGraph(st) = &mut self.view {
                                 update_hidden(st);
                             }
-                            if let Some(st) = &mut self.parked_graph {
+                            for st in &mut self.parked_graph {
                                 update_hidden(st);
                             }
                             for t in &mut self.threads {
@@ -7568,11 +7580,14 @@ impl App {
             self.refresh_live(tid);
             return;
         }
-        let Some(room) = self.threads.get(self.root_of(self.focus)) else { return };
-        let id = room.meta.id;
-        if let Some(view) = self.parked_diff.take().filter(|view| matches!(view,
-            View::Diff { tid, mode, .. } if *tid == id && (*mode != DiffMode::Turn || room.base.is_some() && !self.rail_all)
+        let (id, keep_turn) = {
+            let Some(room) = self.threads.get(self.root_of(self.focus)) else { return };
+            (room.meta.id, room.base.is_some() && !self.rail_all)
+        };
+        if let Some(pos) = self.parked_diff.iter().position(|view| matches!(view,
+            View::Diff { tid, mode, .. } if *tid == id && (*mode != DiffMode::Turn || keep_turn)
         )) {
+            let view = self.parked_diff.remove(pos);
             self.replace_workspace_view(view);
             self.refresh_live(id);
         } else {
@@ -8609,17 +8624,17 @@ impl App {
     pub fn open_git_graph(&mut self) {
         self.welcome = false;
         let repo = git::root(self.workspace_dir());
-        let mut state = match &self.view {
-            View::GitGraph(st) => {
-                if st.repo == repo {
-                    return;
-                }
-                let mut state = GitGraphState::new(repo);
-                state.all_branches = st.all_branches;
-                Box::new(state)
-            }
-            _ => self.parked_graph.take().filter(|st| st.repo == repo)
-                .unwrap_or_else(|| Box::new(GitGraphState::new(repo))),
+        if matches!(&self.view, View::GitGraph(st) if st.repo == repo) {
+            return;
+        }
+        let mut state = if let Some(pos) = self.parked_graph.iter().position(|st| st.repo == repo) {
+            self.parked_graph.remove(pos)
+        } else if let View::GitGraph(current) = &self.view {
+            let mut state = GitGraphState::new(repo);
+            state.all_branches = current.all_branches;
+            Box::new(state)
+        } else {
+            Box::new(GitGraphState::new(repo))
         };
         let refresh = state.busy || state.repo.is_none();
         let load_detail = state.detail_loading.take().is_some();
@@ -13554,8 +13569,8 @@ mod tests {
             quit: false,
             quit_armed: None,
             view: View::Chat,
-            parked_diff: None,
-            parked_graph: None,
+            parked_diff: Vec::new(),
+            parked_graph: Vec::new(),
             deferred: false,
             flash: None,
             next_id: 1,
@@ -16323,6 +16338,84 @@ index 111..222 100644
         app.on_key(forward);
         assert!(matches!(app.view, View::Chat));
         assert!(app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn git_graph_keeps_each_room_and_a_filtered_refresh_keeps_the_row() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"])
+            .current_dir(project.path()).status().unwrap().success());
+        let (mut app, _rx) = test_app(project.path().to_path_buf());
+        let mut first = test_meta(1, "First room", None, None);
+        first.cwd = project.path().to_path_buf();
+        let mut second = test_meta(2, "Other room", None, None);
+        second.cwd = other.path().to_path_buf();
+        app.threads.push(Thread::new(first, vec![Block::User("first".into())], true));
+        app.threads.push(Thread::new(second, vec![Block::User("second".into())], true));
+        app.welcome = false;
+
+        app.open_git_graph();
+        let repo = match &app.view {
+            View::GitGraph(st) => st.repo.clone().unwrap(),
+            _ => panic!("expected Git Graph"),
+        };
+        if let View::GitGraph(st) = &mut app.view {
+            st.query = "keep this filter".into();
+            st.detail_open = false;
+        }
+        app.set_focus(1);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.repo.is_none() && st.query.is_empty()));
+        app.set_focus(0);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.query == "keep this filter" && st.repo.as_ref() == Some(&repo)));
+
+        app.select_workspace_tab(WorkspaceTab::Chat);
+        app.set_focus(1);
+        app.open_git_graph();
+        assert!(matches!(&app.view, View::GitGraph(st) if st.repo.is_none() && st.query.is_empty()));
+        app.set_focus(0);
+        assert!(matches!(&app.view, View::GitGraph(st) if st.query == "keep this filter"));
+
+        let commit = |hash: &str, subject: &str| crate::git::GraphCommit {
+            hash: hash.into(),
+            short: hash.chars().take(7).collect(),
+            parents: Vec::new(),
+            refs: Vec::new(),
+            author: "Ada".into(),
+            email: String::new(),
+            time: 1,
+            subject: subject.into(),
+            uncommitted: 0,
+        };
+        if let View::GitGraph(st) = &mut app.view {
+            st.query = "keep".into();
+            st.detail_open = false;
+            st.commits = vec![
+                commit("aaa1111", "other"),
+                commit("bbb2222", "keep first"),
+                commit("ccc3333", "else"),
+                commit("ddd4444", "keep second"),
+            ];
+            st.sel = 1;
+            assert_eq!(st.filtered_commits(), vec![1, 3]);
+        }
+        let mut refreshed = vec![commit("www0000", "working tree")];
+        refreshed.extend([
+            commit("aaa1111", "other"),
+            commit("bbb2222", "keep first"),
+            commit("ccc3333", "else"),
+            commit("ddd4444", "keep second"),
+        ]);
+        app.on_msg(Msg::GitGraph {
+            repo,
+            all_branches: true,
+            hidden: std::collections::BTreeSet::new(),
+            res: Ok((refreshed, Vec::new(), Vec::new())),
+        });
+        let View::GitGraph(st) = &app.view else { panic!("graph") };
+        assert_eq!(st.filtered_commits(), vec![2, 4]);
+        assert_eq!(st.sel, 1);
+        assert_eq!(st.commits[st.filtered_commits()[st.sel]].hash, "ddd4444");
     }
 
     #[test]
