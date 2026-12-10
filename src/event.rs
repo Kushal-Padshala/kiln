@@ -186,4 +186,5 @@ pub enum Msg {
     /// In-app upgrade progress stage update.
     UpdateStage(crate::update::Stage),
     Weather { query: Option<String>, result: Result<crate::weather::LiveWeather, String> },
+    SideFile(u64, Result<crate::explorer::Preview, String>),
 }

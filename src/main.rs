@@ -7,6 +7,7 @@
 mod app;
 mod attachment;
 mod connect;
+mod csv;
 mod doc;
 mod docpdf;
 mod docfmt;

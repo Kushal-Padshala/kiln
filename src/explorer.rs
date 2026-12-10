@@ -270,20 +270,24 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
 }
 
 fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     let path = contained(root, path).map_err(|e| e.to_string())?;
+    read_file_preview(&path, page, under)
+}
+
+pub fn read_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     if !path.is_file() {
         return Err("Not a regular file".into());
     }
     match ext.as_str() {
-        "pdf" => match crate::docpdf::preview_page(&path, page) {
+        "pdf" => match crate::docpdf::preview_page(path, page) {
             Ok((index, pages, pic)) => Ok(Preview::Pdf { index, pages, picture: Picture::new(pic) }),
             Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
             Err(e) => Err(e),
         },
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(&path, under).map(Preview::Image),
-        e if crate::video::is_video_ext(e) => crate::video::Play::open(&path).map(Preview::Video),
-        _ => read_text(&path).map(Preview::Text).map_err(|e| e.to_string()),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(path, under).map(Preview::Image),
+        e if crate::video::is_video_ext(e) => crate::video::Play::open(path).map(Preview::Video),
+        _ => read_text(path).map(Preview::Text).map_err(|e| e.to_string()),
     }
 }
 

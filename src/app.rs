@@ -61,6 +61,23 @@ pub enum Hit {
     FileVideoToggle,
     FileVideoLoop,
     FileVideoSeek { x: u16, w: u16, duration: f64 },
+    ChatLink { room: usize, block: usize, line: usize, width: u16, col: u16 },
+    ChatFile { room: usize, text: String },
+    FileSideOpen(PathBuf),
+    FileSideOpenFull(PathBuf),
+    FileSideToggleRaw,
+    FileSideToggleWrap,
+    FileSideToggleFull,
+    FileSideClose,
+    FileSideEdit,
+    FileSideSave,
+    FileSideCancelEdit,
+    FileSideAddRow,
+    FileSideDelRow,
+    FileSideExternal,
+    FileSideCsvCell { row: usize, col: usize },
+    FileSideTextClick { row: usize, offset: usize, col: u16 },
+    FileSideFocus,
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -811,6 +828,7 @@ pub enum View {
         error: Option<String>,
     },
     GitGraph(Box<GitGraphState>),
+    File,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -905,6 +923,7 @@ pub enum WorkspaceTab {
     GitGraph,
     Changes,
     Files,
+    File,
 }
 
 impl WorkspaceTab {
@@ -917,6 +936,7 @@ pub enum DockTab {
     Lane(ThreadId),
     Todo,
     Docs,
+    File,
     Usage,
     Worktrees,
 }
@@ -1078,6 +1098,73 @@ impl Drop for OpenDoc {
     }
 }
 
+pub struct SideFile {
+    pub path: PathBuf,
+    pub rel: String,
+    pub preview: Option<Result<crate::explorer::Preview, String>>,
+    pub layout: Option<crate::explorer::PreviewLayout>,
+    pub scroll: usize,
+    pub area: Option<Rect>,
+    pub caret: Option<(u16, u16)>,
+    pub target_line: Option<usize>,
+    pub csv: Option<CsvView>,
+    pub csv_wrap: bool,
+    pub raw_mode: bool,
+    pub full: bool,
+    pub edit: Option<TextEdit>,
+    pub dirty: bool,
+    pub discard_armed: bool,
+    pub focus: bool,
+    pub serial: u64,
+}
+
+impl SideFile {
+    pub fn video_playing(&self) -> bool {
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Video(play))) if play.is_active())
+    }
+
+    pub fn video_mut(&mut self) -> Option<&mut crate::video::Play> {
+        match &mut self.preview {
+            Some(Ok(crate::explorer::Preview::Video(play))) => Some(play),
+            _ => None,
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.edit.is_some() || self.csv.as_ref().is_some_and(|c| c.editing.is_some())
+    }
+
+    pub fn preview_is_pdf(&self) -> bool {
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Pdf { .. })))
+    }
+}
+
+pub struct CsvView {
+    pub sheet: crate::csv::Sheet,
+    pub sel_row: usize,
+    pub sel_col: usize,
+    pub col_offset: usize,
+    pub col_widths: Vec<usize>,
+    pub editing: Option<CellEdit>,
+    pub confirm_del: Option<usize>,
+}
+
+pub struct CellEdit {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub cursor: usize,
+}
+
+pub struct TextEdit {
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+    pub scroll: usize,
+    pub crlf: bool,
+    pub trailing_nl: bool,
+}
+
 pub struct Comparison {
     pub stage: usize,
     serial: u64,
@@ -1228,6 +1315,8 @@ pub struct App {
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
     pub explorer: crate::explorer::Explorer,
+    pub side_file: Option<SideFile>,
+    side_file_serial: u64,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -1467,6 +1556,8 @@ impl App {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            side_file: None,
+            side_file_serial: 0,
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -1979,6 +2070,7 @@ impl App {
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
             || self.video.as_ref().is_some_and(|v| v.is_active())
             || (matches!(self.view, View::Files) && self.explorer.video_playing())
+            || (matches!(self.view, View::File) && self.side_file.as_ref().is_some_and(SideFile::video_playing))
     }
 
     /// Restarting into your rooms: the fire is rekindled while the room comes up.
@@ -2795,6 +2887,7 @@ impl App {
             View::GitGraph(_) => Some(WorkspaceTab::GitGraph),
             View::Diff { .. } => Some(WorkspaceTab::Changes),
             View::Files => Some(WorkspaceTab::Files),
+            View::File if self.side_file.as_ref().is_some_and(|sf| sf.full) => Some(WorkspaceTab::File),
             _ => None,
         }
     }
@@ -2844,6 +2937,15 @@ impl App {
             WorkspaceTab::GitGraph => self.open_git_graph(),
             WorkspaceTab::Changes => self.open_changes(),
             WorkspaceTab::Files => self.open_files(),
+            WorkspaceTab::File => self.open_file_fullscreen(),
+        }
+    }
+
+    fn open_file_fullscreen(&mut self) {
+        if let Some(sf) = &mut self.side_file {
+            sf.full = true;
+            sf.focus = true;
+            self.replace_workspace_view(View::File);
         }
     }
 
@@ -2864,6 +2966,698 @@ impl App {
             _ => [0; 3],
         };
         self.explorer.activate(path, under, &self.out);
+    }
+
+    pub fn open_file_side(&mut self, path: PathBuf, line: Option<usize>) {
+        self.open_file_mode(path, line, false);
+    }
+
+    pub fn open_file_mode(&mut self, path: PathBuf, line: Option<usize>, full: bool) {
+        self.launcher = false;
+        self.split = None;
+        if full {
+            self.replace_workspace_view(View::File);
+        } else {
+            self.view = View::File;
+            self.note_dock(DockTab::File);
+        }
+        let root = self.workspace_dir().to_path_buf();
+        let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+        self.side_file_serial += 1;
+        let serial = self.side_file_serial;
+        self.side_file = Some(SideFile {
+            path: path.clone(),
+            rel,
+            preview: None,
+            layout: None,
+            scroll: 0,
+            area: None,
+            caret: None,
+            target_line: line,
+            csv: None,
+            csv_wrap: true,
+            raw_mode: false,
+            full,
+            edit: None,
+            dirty: false,
+            discard_armed: false,
+            focus: true,
+            serial,
+        });
+        self.spawn_side_file_load(serial, path, 0);
+    }
+
+    fn spawn_side_file_load(&self, serial: u64, path: PathBuf, page: usize) {
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0; 3],
+        };
+        let out = self.out.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || {
+                let result = crate::explorer::read_file_preview(&path, page, under);
+                let _ = out.send(Msg::SideFile(serial, result));
+            });
+        } else {
+            let result = crate::explorer::read_file_preview(&path, page, under);
+            let _ = out.send(Msg::SideFile(serial, result));
+        }
+    }
+
+    fn resolve_file_ref(&self, room: usize, raw: &str) -> Option<(PathBuf, Option<usize>)> {
+        let (rel, line) = parse_file_ref(raw)?;
+        let p = Path::new(&rel);
+        if p.is_absolute() {
+            return p.is_file().then(|| (p.to_path_buf(), line));
+        }
+        if let Some(t) = self.threads.get(room) {
+            let cand = t.meta.cwd.join(p);
+            if cand.is_file() {
+                return Some((cand, line));
+            }
+        }
+        let cand = self.cwd.join(p);
+        cand.is_file().then_some((cand, line))
+    }
+
+    fn open_chat_link(&mut self, room: usize, block: usize, line: usize, width: u16, col: u16) {
+        let url = self.threads.get(room).and_then(|t| match t.blocks.get(block) {
+            Some(Block::Assistant(s)) | Some(Block::User(s)) | Some(Block::Notice(s)) => {
+                crate::md::link_at(s, width as usize, &self.pal, line, col)
+            }
+            _ => None,
+        });
+        let Some(url) = url else { return };
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(opener)
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            return;
+        }
+        if let Some((path, target_line)) = self.resolve_file_ref(room, &url) {
+            self.open_file_side(path, target_line);
+        } else {
+            self.say(format!("file not found: {url}"));
+        }
+    }
+
+    fn open_chat_file(&mut self, room: usize, text: &str) {
+        if let Some((path, target_line)) = self.resolve_file_ref(room, text) {
+            self.open_file_side(path, target_line);
+        }
+    }
+
+    fn side_file_enter_edit(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        sf.focus = true;
+        sf.discard_armed = false;
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            self.say("file is over 256 KB preview limit · read-only");
+            return;
+        }
+        if !sf.raw_mode && let Some(csv) = &mut sf.csv {
+            if csv.sheet.rows.is_empty() {
+                csv.sheet.rows.push(vec![String::new()]);
+                csv.sel_row = 0;
+                csv.sel_col = 0;
+            }
+            let r = csv.sel_row.min(csv.sheet.rows.len() - 1);
+            let cols = csv.sheet.col_count().max(1);
+            let c = csv.sel_col.min(cols - 1);
+            let val = csv.sheet.rows[r].get(c).cloned().unwrap_or_default();
+            let cursor = val.len();
+            csv.editing = Some(CellEdit { row: r, col: c, text: val, cursor });
+            csv.confirm_del = None;
+            return;
+        }
+        if sf.edit.is_some() {
+            return;
+        }
+        let Some(Ok(crate::explorer::Preview::Text(text))) = &sf.preview else { return };
+        let crlf = text.contents.contains("\r\n");
+        let trailing_nl = text.contents.ends_with('\n');
+        let normalized = text.contents.replace("\r\n", "\n");
+        let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+        if trailing_nl && lines.last().is_some_and(String::is_empty) && lines.len() > 1 {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        let row = sf.scroll.min(lines.len().saturating_sub(1));
+        sf.edit = Some(TextEdit { lines, row, col: 0, scroll: sf.scroll, crlf, trailing_nl });
+        sf.dirty = false;
+    }
+
+    fn side_file_save_text(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(edit) = &sf.edit else { return };
+        let sep = if edit.crlf { "\r\n" } else { "\n" };
+        let mut out = edit.lines.join(sep);
+        if edit.trailing_nl && !out.is_empty() {
+            out.push_str(sep);
+        }
+        if let Err(e) = std::fs::write(&sf.path, &out) {
+            self.say(format!("save failed: {e}"));
+            return;
+        }
+        let delim = crate::csv::delim_of(&sf.path);
+        sf.csv = delim.map(|d| {
+            let sheet = crate::csv::Sheet::parse(&out, d);
+            let sel_row = usize::from(sheet.rows.len() > 1);
+            CsvView {
+                sheet,
+                sel_row,
+                sel_col: 0,
+                col_offset: 0,
+                col_widths: Vec::new(),
+                editing: None,
+                confirm_del: None,
+            }
+        });
+        sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
+            contents: out,
+            truncated: false,
+        })));
+        sf.layout = None;
+        sf.scroll = edit.scroll;
+        sf.edit = None;
+        sf.dirty = false;
+        sf.discard_armed = false;
+        let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(format!("saved {name}"));
+    }
+
+    fn side_file_write_csv(&mut self, msg: &str) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(csv) = &sf.csv else { return };
+        let out = csv.sheet.serialize();
+        if let Err(e) = std::fs::write(&sf.path, &out) {
+            self.say(format!("save failed: {e}"));
+            return;
+        }
+        sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
+            contents: out,
+            truncated: false,
+        })));
+        sf.layout = None;
+        self.say(msg.to_string());
+    }
+
+    fn side_file_csv_commit(&mut self, step: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(csv) = &mut sf.csv else { return };
+        let Some(ed) = csv.editing.take() else { return };
+        if let Some(row) = csv.sheet.rows.get_mut(ed.row) && ed.col < row.len() {
+            row[ed.col] = ed.text;
+        }
+        let rows = csv.sheet.rows.len();
+        let cols = csv.sheet.col_count();
+        let mut next_open = None;
+        if step != 0 && rows > 0 && cols > 0 {
+            let total = rows * cols;
+            let cur = ed.row * cols + ed.col;
+            let next = if step > 0 { (cur + 1) % total } else { (cur + total - 1) % total };
+            let nr = next / cols;
+            let nc = next % cols;
+            csv.sel_row = nr;
+            csv.sel_col = nc;
+            let val = csv.sheet.rows[nr][nc].clone();
+            let cursor = val.len();
+            next_open = Some(CellEdit { row: nr, col: nc, text: val, cursor });
+        }
+        let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("csv").to_string();
+        self.side_file_write_csv(&format!("saved {name}"));
+        if let Some(sf) = self.side_file.as_mut() && let Some(csv) = &mut sf.csv {
+            csv.editing = next_open;
+        }
+    }
+
+    fn side_file_add_row(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            return self.say("file is over 256 KB preview limit · read-only");
+        }
+        let Some(csv) = &mut sf.csv else { return };
+        let cols = csv.sheet.col_count().max(1);
+        csv.sheet.rows.push(vec![String::new(); cols]);
+        let r = csv.sheet.rows.len() - 1;
+        csv.sel_row = r;
+        csv.sel_col = 0;
+        csv.confirm_del = None;
+        csv.editing = Some(CellEdit { row: r, col: 0, text: String::new(), cursor: 0 });
+        self.side_file_write_csv("added row");
+    }
+
+    fn side_file_del_row(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            return self.say("file is over 256 KB preview limit · read-only");
+        }
+        let Some(csv) = &mut sf.csv else { return };
+        if csv.sheet.rows.len() <= 1 || csv.sel_row == 0 {
+            return self.say("cannot delete header row");
+        }
+        if csv.confirm_del != Some(csv.sel_row) {
+            let row_num = csv.sel_row;
+            csv.confirm_del = Some(row_num);
+            return self.say(format!("press − row again to delete row {row_num}"));
+        }
+        let r = csv.sel_row;
+        csv.confirm_del = None;
+        csv.editing = None;
+        csv.sheet.rows.remove(r);
+        csv.sel_row = r.min(csv.sheet.rows.len().saturating_sub(1));
+        self.side_file_write_csv(&format!("deleted row {r}"));
+    }
+
+    fn side_file_paste(&mut self, s: &str) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        if let Some(csv) = &mut sf.csv && let Some(ed) = &mut csv.editing {
+            let clean = s.replace(['\r', '\n'], " ");
+            let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+            ed.text.insert_str(at, &clean);
+            ed.cursor = at + clean.len();
+            return;
+        }
+        if let Some(edit) = &mut sf.edit {
+            let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+            let mut parts = normalized.split('\n');
+            if let Some(first) = parts.next() {
+                let at = floor_char(&edit.lines[edit.row], edit.col);
+                let tail = edit.lines[edit.row][at..].to_string();
+                edit.lines[edit.row].truncate(at);
+                edit.lines[edit.row].push_str(first);
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    edit.col = edit.lines[edit.row].len();
+                    edit.lines[edit.row].push_str(&tail);
+                } else {
+                    for (idx, part) in rest.iter().enumerate() {
+                        edit.row += 1;
+                        let mut line = (*part).to_string();
+                        let col = line.len();
+                        if idx + 1 == rest.len() {
+                            line.push_str(&tail);
+                            edit.col = col;
+                        }
+                        edit.lines.insert(edit.row, line);
+                    }
+                }
+                sf.dirty = true;
+                sf.discard_armed = false;
+            }
+        }
+    }
+
+    fn side_file_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::File) {
+            return false;
+        }
+        let Some(sf) = self.side_file.as_mut() else { return false };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let sup = k.modifiers.contains(KeyModifiers::SUPER);
+
+        if let Some(csv) = &mut sf.csv && !sf.raw_mode && csv.editing.is_some() {
+            if ctrl || alt || sup {
+                return false;
+            }
+            match k.code {
+                KeyCode::Esc => {
+                    csv.editing = None;
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.side_file_csv_commit(0);
+                    return true;
+                }
+                KeyCode::Tab => {
+                    self.side_file_csv_commit(1);
+                    return true;
+                }
+                KeyCode::BackTab => {
+                    self.side_file_csv_commit(-1);
+                    return true;
+                }
+                KeyCode::Left => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(prev) = ed.text[..at].chars().next_back() {
+                        ed.cursor = at - prev.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Right => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(next) = ed.text[at..].chars().next() {
+                        ed.cursor = at + next.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    csv.editing.as_mut().unwrap().cursor = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    ed.cursor = ed.text.len();
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(prev) = ed.text[..at].chars().next_back() {
+                        let from = at - prev.len_utf8();
+                        ed.text.replace_range(from..at, "");
+                        ed.cursor = from;
+                    }
+                    return true;
+                }
+                KeyCode::Delete => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(next) = ed.text[at..].chars().next() {
+                        ed.text.replace_range(at..at + next.len_utf8(), "");
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    ed.text.insert(at, c);
+                    ed.cursor = at + c.len_utf8();
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
+        if let Some(edit) = &mut sf.edit {
+            if (ctrl || sup) && matches!(k.code, KeyCode::Char('s' | 'S')) {
+                self.side_file_save_text();
+                return true;
+            }
+            if ctrl || alt || sup {
+                return false;
+            }
+            match k.code {
+                KeyCode::Esc => {
+                    if !sf.dirty || sf.discard_armed {
+                        sf.edit = None;
+                        sf.dirty = false;
+                        sf.discard_armed = false;
+                    } else {
+                        sf.discard_armed = true;
+                        self.say("unsaved changes · ctrl-s saves · esc again discards");
+                    }
+                    return true;
+                }
+                KeyCode::Up => {
+                    edit.row = edit.row.saturating_sub(1);
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Down => {
+                    edit.row = (edit.row + 1).min(edit.lines.len().saturating_sub(1));
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Left => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(prev) = edit.lines[edit.row][..at].chars().next_back() {
+                        edit.col = at - prev.len_utf8();
+                    } else if edit.row > 0 {
+                        edit.row -= 1;
+                        edit.col = edit.lines[edit.row].len();
+                    }
+                    return true;
+                }
+                KeyCode::Right => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(next) = edit.lines[edit.row][at..].chars().next() {
+                        edit.col = at + next.len_utf8();
+                    } else if edit.row + 1 < edit.lines.len() {
+                        edit.row += 1;
+                        edit.col = 0;
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    edit.col = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    edit.col = edit.lines[edit.row].len();
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    let page = sf.area.map_or(10, |r| r.height.saturating_sub(2).max(1)) as usize;
+                    edit.row = edit.row.saturating_sub(page);
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    let page = sf.area.map_or(10, |r| r.height.saturating_sub(2).max(1)) as usize;
+                    edit.row = (edit.row + page).min(edit.lines.len().saturating_sub(1));
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Enter => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    let tail = edit.lines[edit.row].split_off(at);
+                    edit.row += 1;
+                    edit.lines.insert(edit.row, tail);
+                    edit.col = 0;
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                KeyCode::Tab => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    edit.lines[edit.row].insert_str(at, "  ");
+                    edit.col = at + 2;
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(prev) = edit.lines[edit.row][..at].chars().next_back() {
+                        let from = at - prev.len_utf8();
+                        edit.lines[edit.row].replace_range(from..at, "");
+                        edit.col = from;
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    } else if edit.row > 0 {
+                        let cur = edit.lines.remove(edit.row);
+                        edit.row -= 1;
+                        edit.col = edit.lines[edit.row].len();
+                        edit.lines[edit.row].push_str(&cur);
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    }
+                    return true;
+                }
+                KeyCode::Delete => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(next) = edit.lines[edit.row][at..].chars().next() {
+                        edit.lines[edit.row].replace_range(at..at + next.len_utf8(), "");
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    } else if edit.row + 1 < edit.lines.len() {
+                        let next = edit.lines.remove(edit.row + 1);
+                        edit.lines[edit.row].push_str(&next);
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    edit.lines[edit.row].insert(at, c);
+                    edit.col = at + c.len_utf8();
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
+        if ctrl && !alt && !sup {
+            match k.code {
+                KeyCode::Char('e' | 'E') => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Char('r' | 'R') if sf.csv.is_some() => {
+                    sf.raw_mode = !sf.raw_mode;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if !self.input.is_empty() && !sf.full || ctrl || alt || sup {
+            return false;
+        }
+        let page = sf.area.map_or(self.body_h, |r| r.height).saturating_sub(3).max(1) as usize;
+        let full = sf.full;
+        if let Some(play) = sf.video_mut() {
+            match k.code {
+                KeyCode::Char(' ') => {
+                    play.toggle_pause();
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    play.seek_by(if k.code == KeyCode::Left { -5.0 } else { 5.0 });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if sf.preview_is_pdf() && matches!(k.code, KeyCode::Left | KeyCode::Right) {
+            self.side_file_pdf_page(if k.code == KeyCode::Left { -1 } else { 1 });
+            return true;
+        }
+        if !sf.raw_mode && let Some(csv) = &mut sf.csv {
+            let rows = csv.sheet.rows.len();
+            let cols = csv.sheet.col_count().max(1);
+            match k.code {
+                KeyCode::Up => {
+                    csv.confirm_del = None;
+                    csv.sel_row = csv.sel_row.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Down => {
+                    csv.confirm_del = None;
+                    if rows > 0 {
+                        csv.sel_row = (csv.sel_row + 1).min(rows - 1);
+                    }
+                    return true;
+                }
+                KeyCode::Left | KeyCode::BackTab => {
+                    csv.confirm_del = None;
+                    csv.sel_col = csv.sel_col.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    csv.confirm_del = None;
+                    csv.sel_col = (csv.sel_col + 1).min(cols - 1);
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    csv.confirm_del = None;
+                    csv.sel_row = csv.sel_row.saturating_sub(page);
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    csv.confirm_del = None;
+                    if rows > 0 {
+                        csv.sel_row = (csv.sel_row + page).min(rows - 1);
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    csv.confirm_del = None;
+                    csv.sel_row = usize::from(rows > 1);
+                    csv.sel_col = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    csv.confirm_del = None;
+                    csv.sel_row = rows.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Delete => {
+                    self.side_file_del_row();
+                    return true;
+                }
+                KeyCode::Char('e') if full => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Char('w') if full => {
+                    sf.csv_wrap = !sf.csv_wrap;
+                    return true;
+                }
+                KeyCode::Char('r') if full => {
+                    sf.raw_mode = !sf.raw_mode;
+                    return true;
+                }
+                KeyCode::Char('+') if full => {
+                    self.side_file_add_row();
+                    return true;
+                }
+                KeyCode::Esc => {
+                    if csv.confirm_del.take().is_none() {
+                        self.toggle_dock();
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match k.code {
+            KeyCode::Up => sf.scroll = sf.scroll.saturating_sub(1),
+            KeyCode::Down => sf.scroll += 1,
+            KeyCode::PageUp => sf.scroll = sf.scroll.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => sf.scroll += page,
+            KeyCode::Home => sf.scroll = 0,
+            KeyCode::End => sf.scroll = usize::MAX / 2,
+            KeyCode::Enter => self.side_file_enter_edit(),
+            KeyCode::Char('e') if full => self.side_file_enter_edit(),
+            KeyCode::Char('r') if full && sf.csv.is_some() => sf.raw_mode = !sf.raw_mode,
+            KeyCode::Char('w') if full && sf.csv.is_some() => sf.csv_wrap = !sf.csv_wrap,
+            KeyCode::Esc => self.toggle_dock(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn side_file_pdf_page(&mut self, delta: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::Pdf { index, pages, .. })) = &sf.preview else { return };
+        let page = index.saturating_add_signed(delta).min(pages.saturating_sub(1));
+        if page != *index {
+            let path = sf.path.clone();
+            sf.preview = None;
+            sf.scroll = 0;
+            self.side_file_serial += 1;
+            let serial = self.side_file_serial;
+            sf.serial = serial;
+            self.spawn_side_file_load(serial, path, page);
+        }
+    }
+
+    fn side_file_install_pdf(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })) = sf.preview else { return };
+        sf.preview = Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: true }));
+        let path = sf.path.clone();
+        let serial = sf.serial;
+        let out = self.out.clone();
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [255; 3],
+        };
+        tokio::task::spawn_blocking(move || {
+            let result = crate::pdfium::install().and_then(|_| crate::explorer::read_file_preview(&path, 0, under));
+            let _ = out.send(Msg::SideFile(serial, result));
+        });
     }
 
     fn files_key(&mut self, k: KeyEvent) -> bool {
@@ -5373,6 +6167,42 @@ impl App {
                     }
                 }
             }
+            Msg::SideFile(serial, result) => {
+                if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.serial == serial) {
+                    sf.layout = None;
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                    sf.csv = match (&result, crate::csv::delim_of(&sf.path)) {
+                        (Ok(crate::explorer::Preview::Text(text)), Some(delim)) => {
+                            let sheet = crate::csv::Sheet::parse(&text.contents, delim);
+                            let sel_row = usize::from(sheet.rows.len() > 1);
+                            Some(CsvView {
+                                sheet,
+                                sel_row,
+                                sel_col: 0,
+                                col_offset: 0,
+                                col_widths: Vec::new(),
+                                editing: None,
+                                confirm_del: None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let (Ok(crate::explorer::Preview::Text(text)), Some(line)) = (&result, sf.target_line) {
+                        if let Some(csv) = &mut sf.csv {
+                            let max_r = csv.sheet.rows.len().saturating_sub(1);
+                            csv.sel_row = line.saturating_sub(1).min(max_r);
+                            sf.scroll = csv.sel_row.saturating_sub(2);
+                        } else {
+                            let total = text.contents.lines().count();
+                            sf.scroll = line.saturating_sub(1).min(total.saturating_sub(1));
+                        }
+                    }
+                    sf.preview = Some(result);
+                    self.dirty = true;
+                }
+            }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
                     Ok(s) => s.lines().next().unwrap_or("done").to_string(),
@@ -6437,6 +7267,7 @@ impl App {
                 }
                 Action::None
             }
+            View::File => Action::None,
         };
         match action {
             Action::None => {}
@@ -6861,6 +7692,7 @@ impl App {
             DockTab::Lane(id) => matches!(self.view, View::Chat) && self.split == Some(*id),
             DockTab::Todo => matches!(self.view, View::Todo { .. }),
             DockTab::Docs => matches!(self.view, View::Docs { .. }),
+            DockTab::File => matches!(self.view, View::File),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
         }
@@ -6884,6 +7716,14 @@ impl App {
             }
             DockTab::Todo => self.open_todo(),
             DockTab::Docs => self.open_docs(),
+            DockTab::File => {
+                self.launcher = false;
+                if self.side_file.is_some() {
+                    self.view = View::File;
+                } else {
+                    self.open_files();
+                }
+            }
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
         }
@@ -9541,6 +10381,9 @@ impl App {
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
             }
+            Event::Paste(s) if matches!(self.view, View::File) && self.side_file.as_ref().is_some_and(SideFile::is_editing) => {
+                self.side_file_paste(&s);
+            }
             Event::Paste(s) if self.branch_menu.as_ref().is_some_and(|m| matches!(m.mode, BranchMenuMode::Rename { .. } | BranchMenuMode::Archive { .. })) => {
                 let clean = s.trim().replace(['\r', '\n'], "");
                 if let Some(m) = self.branch_menu.as_mut() {
@@ -9694,8 +10537,14 @@ impl App {
                                 return;
                             }
                         }
+                        if matches!(self.view, View::File)
+                            && self.side_file.as_ref().and_then(|sf| sf.area).is_some_and(|r| hit(&r))
+                        {
+                            self.scroll(d);
+                            return;
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files)
+                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files | View::File)
                                 || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
@@ -9838,7 +10687,7 @@ impl App {
                         if matches!(target, Some(Hit::TodoBox)) {
                             self.todo_box = true;
                         }
-                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_)));
+                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_) | Hit::ChatLink { .. } | Hit::ChatFile { .. }));
                         let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
                         if selecting {
                             let pos = ratatui::layout::Position::new(m.column, m.row);
@@ -10056,6 +10905,15 @@ impl App {
                 }
             }
             View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
+            View::File => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(edit) = &mut sf.edit {
+                        edit.scroll = edit.scroll.saturating_add_signed(-d);
+                    } else {
+                        sf.scroll = sf.scroll.saturating_add_signed(-d);
+                    }
+                }
+            }
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
@@ -10178,7 +11036,10 @@ impl App {
         if self.menu.is_none() && ctrl && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
             && !self.threads.is_empty()
         {
-            let tabs = WorkspaceTab::ALL;
+            let mut tabs = WorkspaceTab::ALL.to_vec();
+            if self.side_file.is_some() {
+                tabs.push(WorkspaceTab::File);
+            }
             let current = self.workspace_tab().and_then(|tab| tabs.iter().position(|&t| t == tab));
             let back = k.code == KeyCode::BackTab || k.modifiers.contains(KeyModifiers::SHIFT);
             let next = current.map_or(0, |i| (i + if back { tabs.len() - 1 } else { 1 }) % tabs.len());
@@ -10188,7 +11049,7 @@ impl App {
         if self.workspace_view_open() {
             if self.menu.is_some() {
                 self.menu_key(k);
-            } else if !(self.files_key(k) || self.diff_key(k) || self.graph_key(k)) && ctrl {
+            } else if !(self.files_key(k) || self.diff_key(k) || self.graph_key(k) || self.side_file_key(k)) && ctrl {
                 match k.code {
                     KeyCode::Char('k') => self.open_menu(MenuKind::Palette),
                     KeyCode::Char('f') => self.open_search(None),
@@ -10225,6 +11086,9 @@ impl App {
                 return;
             }
             if self.docs_key(k) {
+                return;
+            }
+            if self.side_file_key(k) {
                 return;
             }
             if self.worktrees_key(k) {
@@ -12247,24 +13111,167 @@ impl App {
             Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
             Hit::FileClosePreview => self.explorer.close_preview(),
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
+            Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
             Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
-            Hit::FileVideoToggle if matches!(self.view, View::Files) => {
-                if let Some(play) = self.explorer.video_mut() {
+            Hit::FilePdfInstall if matches!(self.view, View::File) => self.side_file_install_pdf(),
+            Hit::FileVideoToggle if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
                     play.toggle_pause();
                 }
             }
-            Hit::FileVideoLoop if matches!(self.view, View::Files) => {
-                if let Some(play) = self.explorer.video_mut() {
+            Hit::FileVideoLoop if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
                     play.toggle_loop();
                 }
             }
-            Hit::FileVideoSeek { x, w, duration } if matches!(self.view, View::Files) => {
-                if let Some(play) = self.explorer.video_mut() {
+            Hit::FileVideoSeek { x, w, duration } if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
                     let frac = (f64::from(col.saturating_sub(x)) / f64::from(w.saturating_sub(1).max(1))).clamp(0.0, 1.0);
                     play.seek_to(frac * duration);
                 }
             }
             Hit::FilePdfPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
+            Hit::ChatLink { room, block, line, width, col: span_col } => {
+                self.open_chat_link(room, block, line, width, span_col);
+            }
+            Hit::ChatFile { room, text } => self.open_chat_file(room, &text),
+            Hit::FileSideOpen(path) => self.open_file_side(path, None),
+            Hit::FileSideOpenFull(path) => self.open_file_mode(path, None, true),
+            Hit::FileSideToggleRaw => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(csv) = &mut sf.csv {
+                        csv.editing = None;
+                        csv.confirm_del = None;
+                    }
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                    sf.raw_mode = !sf.raw_mode;
+                    sf.focus = true;
+                }
+            }
+            Hit::FileSideToggleWrap => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.csv_wrap = !sf.csv_wrap;
+                    sf.focus = true;
+                }
+            }
+            Hit::FileSideToggleFull => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.full = !sf.full;
+                    sf.focus = true;
+                    if sf.full {
+                        self.replace_workspace_view(View::File);
+                    } else {
+                        self.view = View::File;
+                        self.note_dock(DockTab::File);
+                    }
+                }
+            }
+            Hit::FileSideClose => {
+                self.side_file = None;
+                self.dock_tabs.retain(|t| *t != DockTab::File);
+                if matches!(self.view, View::File) {
+                    self.view = View::Chat;
+                }
+            }
+            Hit::FileSideEdit => self.side_file_enter_edit(),
+            Hit::FileSideSave => {
+                if self.side_file.as_ref().is_some_and(|sf| sf.edit.is_some()) {
+                    self.side_file_save_text();
+                } else {
+                    self.side_file_csv_commit(0);
+                }
+            }
+            Hit::FileSideCancelEdit => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(csv) = &mut sf.csv {
+                        csv.editing = None;
+                    }
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                }
+            }
+            Hit::FileSideAddRow => self.side_file_add_row(),
+            Hit::FileSideDelRow => self.side_file_del_row(),
+            Hit::FileSideExternal => {
+                if let Some(sf) = &self.side_file {
+                    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                    let ok = std::process::Command::new(opener)
+                        .arg(&sf.path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok();
+                    let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+                    self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
+                }
+            }
+            Hit::FileSideCsvCell { row: r, col: c } => {
+                let commit_prev = self.side_file.as_ref().is_some_and(|sf| {
+                    sf.csv.as_ref().and_then(|csv| csv.editing.as_ref()).is_some_and(|ed| ed.row != r || ed.col != c)
+                });
+                if commit_prev {
+                    self.side_file_csv_commit(0);
+                }
+                let enter_edit = self.side_file.as_ref().is_some_and(|sf| {
+                    sf.csv.as_ref().is_some_and(|csv| csv.sel_row == r && csv.sel_col == c && csv.editing.is_none())
+                });
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                    if let Some(csv) = &mut sf.csv {
+                        csv.confirm_del = None;
+                        csv.sel_row = r.min(csv.sheet.rows.len().saturating_sub(1));
+                        csv.sel_col = c.min(csv.sheet.col_count().saturating_sub(1));
+                    }
+                }
+                if enter_edit {
+                    self.side_file_enter_edit();
+                }
+            }
+            Hit::FileSideTextClick { row: ln, offset, col: cx } => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                    if let Some(edit) = &mut sf.edit && !edit.lines.is_empty() {
+                        let r = ln.min(edit.lines.len() - 1);
+                        let target_col = col.saturating_sub(cx);
+                        let mut w = 0u16;
+                        let tail = edit.lines[r].get(offset..).unwrap_or("");
+                        let mut byte_at = edit.lines[r].len();
+                        for (bi, ch) in tail.char_indices() {
+                            if w >= target_col {
+                                byte_at = offset + bi;
+                                break;
+                            }
+                            w += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                        }
+                        edit.row = r;
+                        edit.col = byte_at;
+                    }
+                }
+            }
+            Hit::FileSideFocus => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                }
+            }
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -12566,6 +13573,9 @@ impl App {
                 }
             }
             Hit::Composer { room, x, y } => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = false;
+                }
                 if let View::Diff { nav, confirm, .. } = &mut self.view {
                     *nav = false;
                     *confirm = false;
@@ -13925,6 +14935,8 @@ mod tests {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            side_file: None,
+            side_file_serial: 0,
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -17294,6 +18306,47 @@ fn set_archive_extension(input: &mut String, cursor: &mut usize, format_idx: usi
     let ext = if format_idx == 1 { ".tar.gz" } else { ".zip" };
     *input = format!("{stem}{ext}");
     *cursor = (*cursor).min(input.len());
+}
+
+fn parse_file_ref(raw: &str) -> Option<(String, Option<usize>)> {
+    let s = raw.trim().trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+    if s.is_empty()
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("mailto:")
+        || s.starts_with("javascript:")
+    {
+        return None;
+    }
+    let s = if let Some(rest) = s.strip_prefix("file://localhost") {
+        rest
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        rest
+    } else {
+        s
+    };
+    let decoded = percent_decode_path(s);
+    if let Some((path, frag)) = decoded.split_once('#') {
+        let digits: String = frag
+            .strip_prefix('L')
+            .or_else(|| frag.strip_prefix('l'))
+            .unwrap_or(frag)
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let line = digits.parse::<usize>().ok().filter(|&n| n > 0);
+        return (!path.is_empty()).then(|| (path.to_string(), line));
+    }
+    if let Some((path, rest)) = decoded.rsplit_once(':')
+        && !path.is_empty()
+    {
+        let first = rest.split(':').next().unwrap_or("");
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            let line = first.parse::<usize>().ok().filter(|&n| n > 0);
+            return Some((path.to_string(), line));
+        }
+    }
+    Some((decoded, None))
 }
 
 /// Byte index at or before `at` that starts a character.

@@ -44,6 +44,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.sel_regions.clear();
     app.todo_caret = None;
+    if let Some(sf) = &mut app.side_file {
+        sf.caret = None;
+        sf.area = None;
+    }
 
     app.menu_rows.clear();
     if app.welcome {
@@ -95,6 +99,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(WorkspaceTab::GitGraph) => Some(Body::GitGraph),
         Some(WorkspaceTab::Changes) => Some(Body::Diff),
         Some(WorkspaceTab::Files) => Some(Body::Files),
+        Some(WorkspaceTab::File) => Some(Body::File),
         _ => None,
     };
     let wide = area.width >= WIDE;
@@ -198,6 +203,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let right = match (side_view, panel.and_then(|p| p.1)) {
             (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
             (true, _) if matches!(app.view, View::Docs { .. }) => column(f, b, app, &pal, None, Body::Docs, true),
+            (true, _) if matches!(app.view, View::File) => column(f, b, app, &pal, None, Body::File, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
@@ -210,6 +216,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         let body = match app.view {
             View::Files => Body::Files,
+            View::File => Body::File,
             View::Usage { .. } => Body::Usage,
             View::Todo { .. } => Body::Todo,
             View::Docs { .. } => Body::Docs,
@@ -313,6 +320,7 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             WorkspaceTab::GitGraph => ("⎇", if r.width < 28 { "Graph" } else { "Git Graph" }),
             WorkspaceTab::Changes => ("Δ", "Changes"),
             WorkspaceTab::Files => ("▤", "Files"),
+            WorkspaceTab::File => ("▤", "File"),
         };
         let label = if icons { format!(" {icon} {name} ") }
             else if padding { format!(" {name} ") }
@@ -327,6 +335,28 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x, r.y, label, style);
         app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(tab)));
         x += w + 1;
+    }
+    if let Some(sf) = &app.side_file
+        && x + 10 < r.right()
+    {
+        let fname = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+        let shown = fit(fname, (r.right().saturating_sub(x) as usize).saturating_sub(8).min(20));
+        let label = if icons { format!(" ▤ {shown} ") } else { format!(" {shown} ") };
+        let style = if active == Some(WorkspaceTab::File) {
+            Style::new().bg(mix(pal.wall, pal.beacon, 0.18)).fg(pal.ink)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            rail.fg(pal.ink)
+        };
+        let w = label.width() as u16;
+        buf.set_string(x, r.y, label, style);
+        app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(WorkspaceTab::File)));
+        x += w;
+        if x + 3 < r.right() {
+            buf.set_string(x, r.y, " × ", style.fg(pal.dim));
+            app.hits.push((Rect::new(x, r.y, 3, 1), Hit::FileSideClose));
+            x += 4;
+        }
     }
     if !app.threads.is_empty() {
         let i = app.focus.min(app.threads.len() - 1);
@@ -428,6 +458,10 @@ fn present(f: &mut Frame, app: &mut App, area: Rect) {
         if let Some(c) = app.todo_caret {
             f.set_cursor_position(c);
         }
+    } else if matches!(app.view, View::File)
+        && let Some(c) = app.side_file.as_ref().and_then(|sf| sf.caret)
+    {
+        f.set_cursor_position(c);
     }
 }
 
@@ -1227,6 +1261,7 @@ enum Body {
     Room(usize, Tabs),
     Diff,
     Files,
+    File,
     Usage,
     Todo,
     Docs,
@@ -1339,6 +1374,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             }
         }
         Body::Files => draw_files(buf, body_r, app, pal),
+        Body::File => {
+            app.body_h = body_r.height;
+            draw_side_file(buf, body_r, app, pal);
+        }
         Body::Diff => {
             app.body_h = body_r.height;
             draw_diff(buf, body_r, app, pal);
@@ -1415,7 +1454,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         app.hits.extend(ah);
     }
     if let Some(scene) = scene {
-        let (x0, x1) = if rd.gutter > 0 { (rd.x, rd.x + rd.gutter + rd.text) } else { (r.x + 2, r.right().saturating_sub(2)) };
+        let (x0, x1) = margin_bounds(r, rd);
         paint_margins(buf, r, body_r.y + 1, x0, x1, scene, pal, open);
     }
     if !live {
@@ -1447,22 +1486,34 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The landscape behind the room. Slabs, code and the composer float over it;
 /// across the reading column it is a faint glass so text stays crisp, and it
 /// comes up to full strength toward the window edges.
+fn margin_bounds(r: Rect, rd: Reading) -> (u16, u16) {
+    if rd.gutter > 0 {
+        let text_x = rd.x + rd.gutter;
+        (text_x.saturating_sub(3).max(rd.x), (text_x + rd.text + 3).min(r.right()))
+    } else {
+        (r.x + 2, r.right().saturating_sub(2))
+    }
+}
+
+fn margin_alpha(top: u16, x0: u16, x1: u16, x: u16, y: u16, open: f32, strength: f32) -> f32 {
+    let glass = 0.34 + 0.66 * open;
+    let fade = 12.0f32;
+    let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 1) as f32 } else { 0.0 };
+    let v = ((y - top) as f32 / 3.0).min(1.0);
+    let t = (d / fade).clamp(0.0, 1.0);
+    (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v * strength
+}
+
 fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, scene: crate::app::ScenePaint, pal: &Pal, open: f32) {
     if r.height < 8 || scene.strength <= 0.01 {
         return;
     }
-    // A fresh room shows the whole sky; it settles to glass as the talk starts.
-    let glass = 0.34 + 0.66 * open;
-    let fade = 12.0f32;
     let region = Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top));
     let prose = (open < 0.5).then(|| Rect::new(x0, top, x1.saturating_sub(x0), region.height));
     let blend = scene.from.map(|from| (from, scene.mix));
     let strength = scene.strength;
     crate::scene::paint_prose(buf, r, pal, scene.look, 0.5, region, prose, blend, |x, y| {
-        let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
-        let v = ((y - top) as f32 / 3.0).min(1.0);
-        let t = (d / fade).clamp(0.0, 1.0);
-        (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v * strength
+        margin_alpha(top, x0, x1, x, y, open, strength)
     });
 }
 
@@ -2350,6 +2401,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             _ => None,
         };
         let label = if spine { spine_label(&t.blocks, k, &who, hue, pal) } else { None };
+        let has_md = matches!(t.blocks[k], Block::Assistant(_) | Block::User(_) | Block::Notice(_));
         let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
         let (j0, j1) = (start.saturating_sub(line_no).min(h), (end - line_no).min(h));
@@ -2372,6 +2424,23 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
+            }
+            if j >= gap && has_md && let Some(l) = lines.get(j - gap) {
+                let mut cx = body.x + margin;
+                let max_x = body.x + margin + width;
+                for s in &l.spans {
+                    let sw = s.content.width() as u16;
+                    if sw > 0 && cx < max_x {
+                        let rect = Rect::new(cx, y, sw.min(max_x - cx), 1);
+                        if s.style.add_modifier.contains(Modifier::UNDERLINED) {
+                            let rel_col = cx.saturating_sub(body.x + margin);
+                            app.hits.push((rect, Hit::ChatLink { room: i, block: k, line: j - gap, width, col: rel_col }));
+                        } else if s.style.bg == Some(pal.code_bg) && looks_like_file_span(&s.content) {
+                            app.hits.push((rect, Hit::ChatFile { room: i, text: s.content.to_string() }));
+                        }
+                    }
+                    cx = cx.saturating_add(sw);
+                }
             }
             if let Some(path) = &image_path
                 && j == gap
@@ -3567,6 +3636,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
         match app.view {
             View::Todo { .. } => ("☐", "Todos".to_string()),
             View::Docs { .. } => ("▤", app.docs.open.as_ref().map(|o| if o.title.is_empty() { o.rel.clone() } else { o.title.clone() }).unwrap_or_else(|| "Docs".to_string())),
+            View::File => ("▤", app.side_file.as_ref().and_then(|sf| sf.path.file_name()).and_then(|n| n.to_str()).unwrap_or("File").to_string()),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
             _ => ("$", "Usage".to_string()),
         }
@@ -3644,6 +3714,15 @@ fn dock_tab_label<'a>(app: &'a App, tab: &crate::app::DockTab) -> (&'a str, Stri
         }
         DockTab::Todo => ("☐", "Todos".into()),
         DockTab::Docs => ("▤", "Docs".into()),
+        DockTab::File => (
+            "▤",
+            app.side_file
+                .as_ref()
+                .and_then(|sf| sf.path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("File")
+                .into(),
+        ),
         DockTab::Usage => ("$", "Usage".into()),
         DockTab::Worktrees => ("⎇", "Worktrees".into()),
     }
@@ -4635,8 +4714,28 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let truncated = matches!(&files.preview, Some(Ok(Preview::Text(t))) if t.truncated);
     let title = if truncated { format!("{} · preview", one_line(&workspace_line(&rel), 160)) } else { one_line(&workspace_line(&rel), 160) };
     buf.set_style(Rect::new(preview.x, preview.y, preview.width, 1), header);
-    buf.set_string(preview.x + 1, preview.y, fit(&title, preview.width as usize - 5), header);
+    let full_lbl = " ⤢ Full ";
+    let fw = full_lbl.width() as u16;
+    let beside_lbl = " ◫ Beside ";
+    let bw = beside_lbl.width() as u16;
     let close = Rect::new(preview.right() - 4, preview.y, 3, 1);
+    let title_max = if preview.width > fw + bw + 16 {
+        let fx = close.x.saturating_sub(fw + 1);
+        buf.set_string(fx, preview.y, full_lbl, header.fg(pal.ink));
+        app.hits.push((Rect::new(fx, preview.y, fw, 1), Hit::FileSideOpenFull(path.clone())));
+        let bx = fx.saturating_sub(bw + 1);
+        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
+        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
+        (bx - preview.x).saturating_sub(2) as usize
+    } else if preview.width > bw + 14 {
+        let bx = close.x.saturating_sub(bw + 1);
+        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
+        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
+        (bx - preview.x).saturating_sub(2) as usize
+    } else {
+        preview.width.saturating_sub(5) as usize
+    };
+    buf.set_string(preview.x + 1, preview.y, fit(&title, title_max), header);
     buf.set_string(close.x, close.y, " × ", header.fg(pal.dim));
     app.hits.push((close, Hit::FileClosePreview));
 
@@ -4651,7 +4750,11 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             if files.preview_layout.as_ref().is_none_or(|layout| layout.width != view.width) {
                 let anchor = files.preview_layout.as_ref().and_then(|layout| layout.rows.get(files.preview_top)).map(|row| row.origin);
                 let path_name = path.to_string_lossy();
-                let layout = file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal);
+                let layout = if let Some(delim) = crate::csv::delim_of(path) {
+                    csv_preview_layout(&text.contents, delim, view.width, pal)
+                } else {
+                    file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal)
+                };
                 if let Some(anchor) = anchor {
                     files.preview_top = layout.rows.partition_point(|row| row.origin <= anchor).saturating_sub(1);
                 }
@@ -4861,6 +4964,510 @@ fn draw_file_video(buf: &mut Buffer, view: Rect, play: &mut crate::video::Play, 
         hits,
         pal,
     );
+}
+
+fn looks_like_file_span(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && !t.contains(char::is_whitespace)
+        && (t.contains('/') || t.contains('.'))
+        && !t.starts_with("http://")
+        && !t.starts_with("https://")
+}
+
+fn csv_preview_layout(contents: &str, delim: char, width: u16, pal: &Pal) -> crate::explorer::PreviewLayout {
+    use crate::explorer::{PreviewLayout, PreviewRow};
+
+    let sheet = crate::csv::Sheet::parse(contents, delim);
+    if sheet.rows.is_empty() {
+        return PreviewLayout { width, gutter: 0, rows: Vec::new() };
+    }
+    let natural = crate::csv::col_widths(&sheet.rows);
+    let cols = natural.len();
+    let num_w = sheet.rows.len().to_string().len().max(2) + 2;
+    let sep_w = cols.saturating_sub(1) * 3;
+    let budget = (width as usize).saturating_sub(num_w + sep_w + 1).max(cols * 3);
+    let widths = crate::csv::fit_widths(&natural, budget);
+    let base = Style::new().bg(pal.ground).fg(pal.ink);
+    let alt = Style::new().bg(mix(pal.ground, pal.wall, 0.45)).fg(pal.ink);
+    let head = Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let rule_fg = base.fg(pal.haze);
+    let mut rows = Vec::with_capacity(sheet.rows.len() * 2);
+    for (r_idx, row) in sheet.rows.iter().enumerate() {
+        let st = if r_idx == 0 { head } else if r_idx % 2 == 0 { alt } else { base };
+        let wrapped: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(c_idx, &w)| crate::csv::wrap_cell(row.get(c_idx).map_or("", String::as_str), w))
+            .collect();
+        let row_h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for sub_y in 0..row_h {
+            let label = if sub_y > 0 {
+                " ".repeat(num_w)
+            } else if r_idx == 0 {
+                format!(" {:>w$} ", "#", w = num_w - 2)
+            } else {
+                format!(" {:>w$} ", r_idx, w = num_w - 2)
+            };
+            let mut spans = vec![Span::styled(label, st.fg(pal.dim))];
+            for (c_idx, &w) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    spans.push(Span::styled(" │ ", st.fg(pal.haze)));
+                }
+                let cell_line = wrapped[c_idx].get(sub_y).map_or("", String::as_str);
+                spans.push(Span::styled(crate::csv::pad_line(cell_line, w), st));
+            }
+            rows.push(PreviewRow { origin: (r_idx, sub_y), line: Line::from(spans) });
+        }
+        if r_idx == 0 {
+            let mut div = vec![Span::styled("─".repeat(num_w), rule_fg)];
+            for (c_idx, &w) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    div.push(Span::styled("─┼─", rule_fg));
+                }
+                div.push(Span::styled("─".repeat(w), rule_fg));
+            }
+            rows.push(PreviewRow { origin: (0, row_h), line: Line::from(div) });
+        }
+    }
+    PreviewLayout { width, gutter: num_w as u16, rows }
+}
+
+fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::explorer::Preview;
+
+    if r.height < 3 || r.width < 14 {
+        return;
+    }
+    let header = Style::new().bg(pal.wall).fg(pal.ink);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    buf.set_style(r, plain);
+    buf.set_style(Rect::new(r.x, r.y, r.width, 1), header);
+    let Some(sf) = app.side_file.as_mut() else {
+        buf.set_string(r.x + 2, r.y + 1, "No file open", plain.fg(pal.dim));
+        return;
+    };
+
+    let truncated = matches!(&sf.preview, Some(Ok(Preview::Text(t))) if t.truncated);
+    let is_text = matches!(&sf.preview, Some(Ok(Preview::Text(_))));
+    let is_csv = sf.csv.is_some();
+    let is_editing = sf.is_editing();
+    let confirm_del = sf.csv.as_ref().and_then(|c| c.confirm_del).is_some();
+
+    let mut buttons: Vec<(&str, Style, Hit)> = vec![
+        (" ↗ ", header.fg(pal.dim), Hit::FileSideExternal),
+        (if sf.full { " ◫ Split " } else { " ⤢ Full " }, header.fg(pal.ink), Hit::FileSideToggleFull),
+    ];
+    if is_editing {
+        buttons.push((" × Cancel ", header.fg(pal.dim), Hit::FileSideCancelEdit));
+        buttons.push((" ✓ Save ", header.fg(pal.ok).add_modifier(Modifier::BOLD), Hit::FileSideSave));
+    } else if is_csv {
+        if !truncated {
+            buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
+            if !sf.raw_mode {
+                buttons.push((" + Row ", header.fg(pal.ink), Hit::FileSideAddRow));
+                let del_st = if confirm_del { header.fg(pal.ember).add_modifier(Modifier::BOLD) } else { header.fg(pal.dim) };
+                buttons.push((" − Row ", del_st, Hit::FileSideDelRow));
+            }
+        }
+        if !sf.raw_mode {
+            buttons.push((if sf.csv_wrap { " ≡ Clip " } else { " ↩ Wrap " }, header.fg(pal.dim), Hit::FileSideToggleWrap));
+        }
+        buttons.push((if sf.raw_mode { " ▦ Table " } else { " ≡ Raw " }, header.fg(pal.dim), Hit::FileSideToggleRaw));
+    } else if is_text && !truncated {
+        buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
+    }
+
+    let mut right_x = r.right();
+    for (label, st, hit) in buttons {
+        let w = label.width() as u16;
+        if right_x.saturating_sub(w) > r.x + 12 {
+            right_x -= w;
+            buf.set_string(right_x, r.y, label, st);
+            app.hits.push((Rect::new(right_x, r.y, w, 1), hit));
+        }
+    }
+
+    let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or(&sf.rel);
+    let mut title = one_line(&workspace_line(name), 120);
+    if sf.dirty {
+        title.push_str(" •");
+    }
+    if truncated {
+        title.push_str(" (read-only)");
+    } else if let Some(csv) = &sf.csv && !sf.raw_mode {
+        let data_rows = csv.sheet.rows.len().saturating_sub(1);
+        title.push_str(&format!(" · {data_rows}×{}", csv.sheet.col_count()));
+    }
+    let title_w = right_x.saturating_sub(r.x + 2) as usize;
+    buf.set_string(r.x + 1, r.y, fit(&title, title_w), header.add_modifier(Modifier::BOLD));
+
+    let view = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    sf.area = Some(view);
+    app.hits.push((view, Hit::FileSideFocus));
+
+    if let Some(edit) = &mut sf.edit {
+        draw_side_text_edit(buf, view, edit, sf.dirty, &sf.path, &mut sf.caret, &mut app.hits, pal);
+        return;
+    }
+
+    if !sf.raw_mode && sf.csv.is_some() {
+        draw_side_csv(buf, view, sf, &mut app.hits, pal);
+        return;
+    }
+
+    match &mut sf.preview {
+        Some(Ok(Preview::Text(text))) => {
+            app.sel_regions.push(view);
+            if sf.layout.as_ref().is_none_or(|l| l.width != view.width) {
+                let anchor = sf.layout.as_ref().and_then(|l| l.rows.get(sf.scroll)).map(|row| row.origin);
+                let path_name = sf.path.to_string_lossy();
+                let layout = file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal);
+                if let Some(anchor) = anchor {
+                    sf.scroll = layout.rows.partition_point(|row| row.origin <= anchor).saturating_sub(1);
+                }
+                sf.layout = Some(layout);
+            }
+            let layout = sf.layout.as_ref().unwrap();
+            let gutter = layout.gutter;
+            let rows = &layout.rows;
+            let h = view.height as usize;
+            sf.scroll = sf.scroll.min(rows.len().saturating_sub(h));
+            for (k, row) in rows.iter().skip(sf.scroll).take(h).enumerate() {
+                let y = view.y + k as u16;
+                if sf.target_line.is_some_and(|t| row.origin.0 + 1 == t) {
+                    buf.set_style(Rect::new(view.x, y, view.width, 1), Style::new().bg(pal.wall));
+                }
+                buf.set_line(view.x, y, &row.line, view.width);
+            }
+            if rows.is_empty() {
+                buf.set_string(view.x + 1, view.y, "Empty file", plain.fg(pal.dim));
+            }
+            app.sel_regions.push(Rect::new(view.x + gutter, view.y, view.width.saturating_sub(gutter), view.height));
+        }
+        Some(Ok(Preview::Image(picture))) => {
+            draw_file_picture(buf, view, picture, &mut sf.scroll);
+        }
+        Some(Ok(Preview::Video(play))) => {
+            draw_file_video(buf, view, play, &mut app.hits, pal);
+        }
+        Some(Ok(Preview::Pdf { index, pages, picture })) => {
+            let label = format!("Page {}/{}", *index + 1, *pages);
+            buf.set_style(Rect::new(view.x, view.y, view.width, 1), header);
+            buf.set_string(view.x + 4, view.y, fit(&label, view.width as usize - 8), header);
+            for (enabled, x, arrow, delta) in [
+                (*index > 0, view.x, " ‹ ", -1),
+                (*index + 1 < *pages, view.right() - 3, " › ", 1),
+            ] {
+                buf.set_string(x, view.y, arrow, header.fg(if enabled { pal.beacon } else { pal.dim }));
+                if enabled {
+                    app.hits.push((Rect::new(x, view.y, 3, 1), Hit::FilePdfPage(delta)));
+                }
+            }
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height - 1);
+            sf.area = Some(page);
+            draw_file_picture(buf, page, picture, &mut sf.scroll);
+        }
+        Some(Ok(Preview::PdfNeedsEngine { installing })) => {
+            let label = if *installing { "Installing PDFium…" } else { "Install PDFium (~4 MB)" };
+            buf.set_string(view.x + 1, view.y, fit(label, view.width as usize - 2), plain.fg(pal.beacon));
+            if !*installing {
+                app.hits.push((Rect::new(view.x + 1, view.y, (label.width() as u16).min(view.width - 2), 1), Hit::FilePdfInstall));
+                if view.height > 1 {
+                    buf.set_string(view.x + 1, view.y + 1, fit("One-time download to view PDFs", view.width as usize - 2), plain.fg(pal.dim));
+                }
+            }
+        }
+        Some(Err(error)) => {
+            buf.set_string(view.x + 1, view.y, fit(&one_line(error, 160), view.width as usize - 2), plain.fg(pal.ember));
+        }
+        None => {
+            buf.set_string(view.x + 1, view.y, "Opening…", plain.fg(pal.dim));
+        }
+    }
+}
+
+fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
+    let wrap = sf.csv_wrap;
+    let Some(csv) = &mut sf.csv else { return };
+    if csv.sheet.rows.is_empty() {
+        buf.set_string(view.x + 1, view.y, "Empty CSV", Style::new().bg(pal.ground).fg(pal.dim));
+        return;
+    }
+    let bar_h = if view.height >= 6 { 2 } else { 0 };
+    let table_r = Rect::new(view.x, view.y, view.width, view.height.saturating_sub(bar_h));
+    let total_rows = csv.sheet.rows.len();
+    let total_cols = csv.sheet.col_count().max(1);
+    csv.sel_row = csv.sel_row.min(total_rows - 1);
+    csv.sel_col = csv.sel_col.min(total_cols - 1);
+
+    let natural = crate::csv::col_widths(&csv.sheet.rows);
+    let num_w = total_rows.to_string().len().max(2) + 2;
+    let avail = (table_r.width as usize).saturating_sub(num_w + 1);
+    if csv.sel_col < csv.col_offset {
+        csv.col_offset = csv.sel_col;
+    }
+    let mut end_col = (csv.col_offset + 1).min(total_cols);
+    while end_col < total_cols {
+        let next = end_col + 1;
+        let span = next - csv.col_offset;
+        let min_need: usize = natural[csv.col_offset..next].iter().map(|&w| w.min(10).max(4)).sum::<usize>()
+            + span.saturating_sub(1) * 3;
+        if min_need > avail {
+            break;
+        }
+        end_col = next;
+    }
+    while csv.sel_col >= end_col && csv.col_offset < csv.sel_col {
+        csv.col_offset += 1;
+        end_col = (csv.col_offset + 1).min(total_cols);
+        while end_col <= csv.sel_col && end_col < total_cols {
+            end_col += 1;
+        }
+    }
+    let vis_slice = &natural[csv.col_offset..end_col];
+    let sep_w = vis_slice.len().saturating_sub(1) * 3;
+    let col_budget = avail.saturating_sub(sep_w).max(vis_slice.len() * 3);
+    let widths = crate::csv::fit_widths(vis_slice, col_budget);
+    csv.col_widths = widths.clone();
+
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    let alt_st = Style::new().bg(mix(pal.ground, pal.wall, 0.45)).fg(pal.ink);
+    let head_st = Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let sel_row_bg = Style::new().bg(pal.wall).fg(pal.ink);
+    let sel_cell_bg = mix(pal.wall, pal.beacon, 0.30);
+    let sel_cell_st = Style::new().bg(sel_cell_bg).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let rule_fg = plain.fg(pal.haze);
+
+    let row_cells = |r_idx: usize| -> (Vec<Vec<String>>, usize) {
+        let cells: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(k, &w)| {
+                let val = csv.sheet.rows[r_idx].get(csv.col_offset + k).map_or("", String::as_str);
+                if wrap {
+                    crate::csv::wrap_cell(val, w)
+                } else {
+                    vec![crate::csv::format_cell(val, w)]
+                }
+            })
+            .collect();
+        let h = cells.iter().map(Vec::len).max().unwrap_or(1);
+        (cells, h)
+    };
+
+    let (head_cells, head_lines) = row_cells(0);
+    let header_h = if table_r.height as usize >= head_lines + 2 { head_lines + 1 } else { 0 };
+    if header_h > 0 {
+        for sub_y in 0..head_lines {
+            let hy = table_r.y + sub_y as u16;
+            buf.set_style(Rect::new(table_r.x, hy, table_r.width, 1), head_st);
+            if sub_y == 0 {
+                buf.set_string(table_r.x, hy, format!(" {:>w$} ", "#", w = num_w - 2), head_st.fg(pal.dim));
+            }
+            let mut cx = table_r.x + num_w as u16;
+            for (k, &w) in widths.iter().enumerate() {
+                let c_idx = csv.col_offset + k;
+                if k > 0 && cx + 3 <= table_r.right() {
+                    buf.set_string(cx, hy, " │ ", head_st.fg(pal.haze));
+                    cx += 3;
+                }
+                let cw = (w as u16).min(table_r.right().saturating_sub(cx));
+                if cw == 0 {
+                    break;
+                }
+                let text = head_cells[k].get(sub_y).map_or("", String::as_str);
+                let st = if csv.sel_row == 0 && csv.sel_col == c_idx { sel_cell_st } else { head_st };
+                buf.set_string(cx, hy, crate::csv::pad_line(text, cw as usize), st);
+                hits.push((Rect::new(cx, hy, cw, 1), Hit::FileSideCsvCell { row: 0, col: c_idx }));
+                cx += cw;
+            }
+        }
+        let dy = table_r.y + head_lines as u16;
+        buf.set_string(table_r.x, dy, "─".repeat(num_w), rule_fg);
+        let mut dx = table_r.x + num_w as u16;
+        for (k, &w) in widths.iter().enumerate() {
+            if k > 0 && dx + 3 <= table_r.right() {
+                buf.set_string(dx, dy, "─┼─", rule_fg);
+                dx += 3;
+            }
+            let cw = (w as u16).min(table_r.right().saturating_sub(dx));
+            if cw == 0 {
+                break;
+            }
+            buf.set_string(dx, dy, "─".repeat(cw as usize), rule_fg);
+            dx += cw;
+        }
+    }
+
+    let data_h = (table_r.height as usize).saturating_sub(header_h);
+    let max_scroll = total_rows.saturating_sub(2);
+    sf.scroll = sf.scroll.min(max_scroll);
+    if csv.sel_row >= 1 && data_h > 0 {
+        if csv.sel_row < 1 + sf.scroll {
+            sf.scroll = csv.sel_row - 1;
+        } else {
+            while 1 + sf.scroll < csv.sel_row {
+                let used: usize = (1 + sf.scroll..=csv.sel_row).map(|r| row_cells(r).1).sum();
+                if used <= data_h {
+                    break;
+                }
+                sf.scroll += 1;
+            }
+        }
+    }
+
+    let mut dy = 0usize;
+    let mut r_idx = 1 + sf.scroll;
+    while r_idx < total_rows && dy < data_h {
+        let (cells, r_h) = row_cells(r_idx);
+        let is_row = csv.sel_row == r_idx;
+        let row_st = if is_row {
+            sel_row_bg
+        } else if r_idx % 2 == 0 {
+            alt_st
+        } else {
+            plain
+        };
+        for sub_y in 0..r_h {
+            if dy >= data_h {
+                break;
+            }
+            let y = table_r.y + header_h as u16 + dy as u16;
+            buf.set_style(Rect::new(table_r.x, y, table_r.width, 1), row_st);
+            if sub_y == 0 {
+                buf.set_string(table_r.x, y, format!(" {:>w$} ", r_idx, w = num_w - 2), row_st.fg(pal.dim));
+            }
+            let mut cx = table_r.x + num_w as u16;
+            for (k, &w) in widths.iter().enumerate() {
+                let c_idx = csv.col_offset + k;
+                if k > 0 && cx + 3 <= table_r.right() {
+                    buf.set_string(cx, y, " │ ", row_st.fg(pal.haze));
+                    cx += 3;
+                }
+                let cw = (w as u16).min(table_r.right().saturating_sub(cx));
+                if cw == 0 {
+                    break;
+                }
+                let text = cells[k].get(sub_y).map_or("", String::as_str);
+                let st = if is_row && csv.sel_col == c_idx { sel_cell_st } else { row_st };
+                buf.set_string(cx, y, crate::csv::pad_line(text, cw as usize), st);
+                hits.push((Rect::new(cx, y, cw, 1), Hit::FileSideCsvCell { row: r_idx, col: c_idx }));
+                cx += cw;
+            }
+            dy += 1;
+        }
+        r_idx += 1;
+    }
+
+    if bar_h == 2 {
+        let by = view.bottom() - 2;
+        buf.set_style(Rect::new(view.x, by, view.width, 2), Style::new().bg(pal.wall));
+        let col_name = csv.sheet.rows[0].get(csv.sel_col).map_or("col", String::as_str);
+        if let Some(ed) = &csv.editing {
+            let tag = format!(" edit [{}] › ", fit(col_name, 16));
+            let tag_w = tag.width() as u16;
+            buf.set_string(view.x, by, &tag, Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD));
+            let text_x = view.x + tag_w;
+            let avail = view.width.saturating_sub(tag_w + 1) as usize;
+            let caret = unicode_width::UnicodeWidthStr::width(&ed.text[..floor_at(&ed.text, ed.cursor)]);
+            let start = caret.saturating_sub(avail.saturating_sub(1));
+            let shown = crate::app::slice_cols(&ed.text, start, start + avail);
+            buf.set_string(text_x, by, &shown, Style::new().bg(pal.wall).fg(pal.ink));
+            sf.caret = Some((text_x + (caret - start) as u16, by));
+            buf.set_string(view.x + 1, by + 1, fit("↵ save cell · tab next cell · esc cancel", view.width.saturating_sub(2) as usize), Style::new().bg(pal.wall).fg(pal.dim));
+        } else {
+            let val = csv.sheet.rows[csv.sel_row].get(csv.sel_col).map_or("", String::as_str);
+            let row_tag = if csv.sel_row == 0 { "H".to_string() } else { format!("R{}", csv.sel_row) };
+            let prefix = format!(" {row_tag} · {}: ", fit(col_name, 18));
+            let pw = prefix.width();
+            buf.set_string(view.x, by, &prefix, Style::new().bg(pal.wall).fg(pal.beacon));
+            let shown = if val.is_empty() { "(empty)".to_string() } else { crate::csv::display_cell(val) };
+            let vst = Style::new().bg(pal.wall).fg(if val.is_empty() { pal.dim } else { pal.ink });
+            buf.set_string(view.x + pw as u16, by, fit(&shown, (view.width as usize).saturating_sub(pw + 1)), vst);
+            let hint = if csv.confirm_del.is_some() {
+                "click − Row again to delete · esc cancel"
+            } else {
+                "click cell twice or ↵ to edit · ↑↓←→ move · ⤢ Full / ≡ Clip"
+            };
+            buf.set_string(view.x + 1, by + 1, fit(hint, view.width.saturating_sub(2) as usize), Style::new().bg(pal.wall).fg(pal.dim));
+        }
+    }
+}
+
+fn draw_side_text_edit(
+    buf: &mut Buffer,
+    view: Rect,
+    edit: &mut crate::app::TextEdit,
+    dirty: bool,
+    path: &std::path::Path,
+    caret_out: &mut Option<(u16, u16)>,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    if view.height < 2 {
+        return;
+    }
+    let body = Rect::new(view.x, view.y, view.width, view.height - 1);
+    let foot = Rect::new(view.x, view.bottom() - 1, view.width, 1);
+    let total = edit.lines.len().max(1);
+    edit.row = edit.row.min(total - 1);
+    let numbers = total.to_string().len().max(2);
+    let gutter = numbers + 2;
+    let text_x = body.x + gutter as u16;
+    let text_w = body.width.saturating_sub(gutter as u16 + 1).max(4) as usize;
+    let h = body.height as usize;
+
+    let mut vrows: Vec<(usize, std::ops::Range<usize>, bool)> = Vec::new();
+    let mut cur_vrow = 0usize;
+    let cur_col_byte = floor_at(&edit.lines[edit.row], edit.col);
+    for (ln, line_str) in edit.lines.iter().enumerate() {
+        let segs = preview_wrap(line_str, text_w);
+        let seg_count = segs.len();
+        for (si, range) in segs.into_iter().enumerate() {
+            let is_last = si + 1 == seg_count;
+            if ln == edit.row && cur_col_byte >= range.start && (cur_col_byte < range.end || is_last) {
+                cur_vrow = vrows.len();
+            }
+            vrows.push((ln, range, si == 0));
+        }
+    }
+    if cur_vrow < edit.scroll {
+        edit.scroll = cur_vrow;
+    } else if cur_vrow >= edit.scroll + h {
+        edit.scroll = cur_vrow + 1 - h;
+    }
+    edit.scroll = edit.scroll.min(vrows.len().saturating_sub(h));
+
+    let cur_line = &edit.lines[edit.row];
+    let cur_col_px = unicode_width::UnicodeWidthStr::width(&cur_line[..cur_col_byte]);
+    let path_name = path.to_string_lossy();
+    let lang = crate::hl::lang_of(&path_name);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    let cur_bg = Style::new().bg(pal.wall).fg(pal.ink);
+
+    for (k, &(ln, ref range, first_seg)) in vrows.iter().skip(edit.scroll).take(h).enumerate() {
+        let y = body.y + k as u16;
+        let is_cur_line = ln == edit.row;
+        let base = if is_cur_line { cur_bg } else { plain };
+        buf.set_style(Rect::new(body.x, y, body.width, 1), base);
+        let label = if first_seg { format!(" {:>numbers$} ", ln + 1) } else { " ".repeat(gutter) };
+        buf.set_string(body.x, y, label, base.fg(if is_cur_line { pal.beacon } else { pal.dim }));
+        let slice = &edit.lines[ln][range.clone()];
+        let spans = crate::hl::line(slice, lang, &pal.syn, base);
+        buf.set_line(text_x, y, &Line::from(spans), text_w as u16);
+        hits.push((Rect::new(body.x, y, body.width, 1), Hit::FileSideTextClick { row: ln, offset: range.start, col: text_x }));
+        if is_cur_line && cur_col_byte >= range.start && (cur_col_byte < range.end || range.end == edit.lines[ln].len()) && caret_out.is_none() {
+            let rel_px = unicode_width::UnicodeWidthStr::width(&edit.lines[ln][range.start..cur_col_byte]);
+            *caret_out = Some(((text_x + rel_px as u16).min(body.right().saturating_sub(1)), y));
+        }
+    }
+
+    let foot_st = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_style(foot, foot_st);
+    let mark = if dirty { " • unsaved" } else { "" };
+    let msg = format!(" line {}/{} · col {}{} · ctrl-s save · esc done", edit.row + 1, total, cur_col_px + 1, mark);
+    buf.set_string(foot.x, foot.y, fit(&msg, foot.width as usize), foot_st);
 }
 
 fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -6491,6 +7098,12 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
             format!("ask {who} about this document · ←/→ pages · esc back to the list")
         } else if matches!(app.view, View::Docs { .. }) && live {
             format!("↑↓ enter to read · or ask {who}: “open the attention paper”, “summarize the spec”")
+        } else if matches!(app.view, View::File) && live {
+            if let Some(sf) = &app.side_file && sf.is_editing() {
+                "editing on the right · esc finishes editing".to_string()
+            } else {
+                format!("ask {who} about this file · ↑↓←→ move · ↵ edit · esc close")
+            }
         } else if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
@@ -6568,6 +7181,13 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
             left = vec![
                 ("←", "Back", key(KeyCode::Esc, none)),
                 ("↵", "Read", key(KeyCode::Enter, none)),
+            ];
+        }
+        View::File => {
+            left = vec![
+                ("←", "Back", key(KeyCode::Esc, none)),
+                ("✎", "Edit", Hit::FileSideEdit),
+                ("↗", "Open", Hit::FileSideExternal),
             ];
         }
         View::Usage { .. } => {
@@ -6935,6 +7555,38 @@ mod tests {
         let n = reading(Rect::new(0, 0, 50, 10));
         assert_eq!(n.gutter, 0);
         assert_eq!(n.text, 46);
+    }
+
+    #[test]
+    fn chat_backdrop_is_symmetric_around_text_column() {
+        let pane = Rect::new(0, 0, 180, 40);
+        let rd = reading(pane);
+        let text_x = rd.x + rd.gutter;
+        let text_end = text_x + rd.text;
+        let (x0, x1) = margin_bounds(pane, rd);
+        assert_eq!(text_x - x0, 3);
+        assert_eq!(x1 - text_end, 3);
+        let top = 1u16;
+        let y = 10u16;
+        for k in 1..=20u16 {
+            let left = margin_alpha(top, x0, x1, text_x - k, y, 0.0, 1.0);
+            let right = margin_alpha(top, x0, x1, text_end - 1 + k, y, 0.0, 1.0);
+            assert!((left - right).abs() < 1e-6, "asymmetric at k={k}: {left} vs {right}");
+        }
+        assert!((margin_alpha(top, x0, x1, text_x - 5, y, 0.0, 1.0) - 0.34).abs() < 1e-6);
+        assert!(margin_alpha(top, x0, x1, text_x - 6, y, 0.0, 1.0) > 0.34);
+
+        let mut buf = Buffer::empty(pane);
+        let pal = Pal::night();
+        let scene = crate::app::ScenePaint {
+            look: crate::scene::Look::default(),
+            from: None,
+            mix: 1.0,
+            strength: 1.0,
+        };
+        paint_margins(&mut buf, pane, top, x0, x1, scene, &pal, 0.0);
+        assert_eq!(buf[(x0, y)].symbol(), " ");
+        assert_eq!(buf[(x1 - 1, y)].symbol(), " ");
     }
 
     #[test]
@@ -9380,6 +10032,199 @@ index 111..222 100644
         let sub_row = app.menu_rows.first().expect("rename submenu rows").0;
         assert!(sub_row.x >= ellipsis.right(), "submenu should stay anchored next to button, got x={}", sub_row.x);
         assert!(sub_row.y <= ellipsis.y + 5 && sub_row.y >= ellipsis.y, "submenu should stay near button y={}, got {}", ellipsis.y, sub_row.y);
+    }
+
+    #[tokio::test]
+    async fn clicking_chat_file_link_opens_side_panel_formats_csv_and_edits_cleanly() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("dinings.csv");
+        std::fs::write(
+            &csv_path,
+            "Name,Location,Phone\n205 Dry,\"205 State St, Binghamton\",607-760-2103\nAiello,Main St,607-692-4114\n",
+        )
+        .unwrap();
+        let md_path = dir.path().join("notes.md");
+        std::fs::write(&md_path, "first line\nsecond line\n").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Dinings".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        let blocks = vec![
+            Block::User("make csv".into()),
+            Block::Assistant("Created [dinings.csv](dinings.csv) from `https://example.com` and saved `notes.md`.".into()),
+        ];
+        app.threads.push(Thread::new(meta, blocks, true));
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let link_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatLink { .. }).then_some(*r))
+            .expect("chat markdown file link hit");
+        let click = |app: &mut App, r: Rect| {
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        click(&mut app, link_rect);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("side file load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        assert!(matches!(app.view, View::File));
+        assert_eq!(app.panes.len(), 1);
+        let chat_pane = app.panes[0].0;
+        let sf_area = app.side_file.as_ref().and_then(|sf| sf.area).expect("right panel area");
+        assert!(sf_area.x > chat_pane.right(), "file should open on right side: sf={sf_area:?}, chat={chat_pane:?}");
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = (sf_area.y..sf_area.bottom())
+            .map(|y| (sf_area.x..sf_area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Name") && rendered.contains("Location") && rendered.contains("Phone"), "{rendered}");
+        assert!(rendered.contains("205 State St") && rendered.contains("Binghamton"), "{rendered}");
+        assert!(!rendered.contains("\"205 State St"), "CSV quotes should be parsed cleanly:\n{rendered}");
+
+        let wrap_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleWrap).then_some(*r)).expect("wrap toggle hit");
+        click(&mut app, wrap_btn);
+        assert!(!app.side_file.as_ref().unwrap().csv_wrap);
+        click(&mut app, wrap_btn);
+        assert!(app.side_file.as_ref().unwrap().csv_wrap);
+
+        let file_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::File)).then_some(*r)).expect("workspace file tab hit");
+        click(&mut app, file_tab);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::File));
+        assert!(app.panes.is_empty());
+        let full_w = app.side_file.as_ref().unwrap().area.unwrap().width;
+        assert!(full_w > sf_area.width && full_w >= 120, "full_w={full_w}, sf_w={}", sf_area.width);
+
+        let split_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleFull).then_some(*r)).expect("split toggle hit");
+        click(&mut app, split_btn);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.workspace_tab(), None);
+        assert_eq!(app.panes.len(), 1);
+        assert!(!app.side_file.as_ref().unwrap().full);
+
+        let cell_rect = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::FileSideCsvCell { row: 1, col: 0 }).then_some(*r))
+            .expect("csv cell (1,0) hit");
+        click(&mut app, cell_rect);
+        assert!(app.side_file.as_ref().is_some_and(crate::app::SideFile::is_editing));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.side_file.as_ref().and_then(|sf| sf.caret).is_some());
+
+        for c in " Bar".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(saved.contains("205 Dry Bar,\"205 State St, Binghamton\",607-760-2103"), "{saved}");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let add_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideAddRow).then_some(*r)).unwrap();
+        click(&mut app, add_btn);
+        for c in "New Spot".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(saved.contains("New Spot,,"), "{saved}");
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let del_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideDelRow).then_some(*r)).unwrap();
+        click(&mut app, del_btn);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let del_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideDelRow).then_some(*r)).unwrap();
+        click(&mut app, del_btn);
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(!saved.contains("New Spot"), "{saved}");
+
+        let md_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatFile { text, .. } if text == "notes.md").then_some(*r))
+            .expect("inline code file hit");
+        click(&mut app, md_rect);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("md side file load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let edit_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideEdit).then_some(*r)).unwrap();
+        click(&mut app, edit_btn);
+        for c in "edited ".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+        let md_saved = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md_saved.starts_with("edited first line\n"), "{md_saved}");
+
+        let composer = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::Composer { room: Some(0), .. }).then_some(*r))
+            .unwrap();
+        click(&mut app, composer);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)));
+        assert_eq!(app.input, "hi");
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideClose).then_some(*r)).expect("file tab close hit");
+        click(&mut app, close_btn);
+        assert!(app.side_file.is_none());
+        assert!(matches!(app.view, View::Chat));
     }
 }
 

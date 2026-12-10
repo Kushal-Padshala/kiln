@@ -8,25 +8,36 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Pal;
 
-/// Word-wrap styled spans into lines of at most `width` columns.
-/// `first` / `rest` are prefixes for the first and following lines.
 pub fn wrap(spans: &[Span<'static>], width: usize, first: Span<'static>, rest: Span<'static>) -> Vec<Line<'static>> {
+    let tagged: Vec<(Span<'static>, Option<usize>)> = spans.iter().cloned().map(|s| (s, None)).collect();
+    wrap_tagged(&tagged, width, first, rest).into_iter().map(|(l, _)| l).collect()
+}
+
+fn wrap_tagged(
+    spans: &[(Span<'static>, Option<usize>)],
+    width: usize,
+    first: Span<'static>,
+    rest: Span<'static>,
+) -> Vec<(Line<'static>, Vec<(u16, u16, usize)>)> {
     let mut out = Vec::new();
     let mut cur: Vec<Span<'static>> = vec![first.clone()];
+    let mut cur_links: Vec<(u16, u16, usize)> = Vec::new();
     let mut col = first.content.width();
     let rest_w = rest.content.width();
     let width = width.max(rest_w + 4).max(first.content.width() + 4);
     let mut line_has_text = false;
 
-    let flush = |cur: &mut Vec<Span<'static>>, col: &mut usize, out: &mut Vec<Line<'static>>| {
-        out.push(Line::from(std::mem::take(cur)));
+    let flush = |cur: &mut Vec<Span<'static>>,
+                 cur_links: &mut Vec<(u16, u16, usize)>,
+                 col: &mut usize,
+                 out: &mut Vec<(Line<'static>, Vec<(u16, u16, usize)>)>| {
+        out.push((Line::from(std::mem::take(cur)), std::mem::take(cur_links)));
         cur.push(rest.clone());
         *col = rest_w;
     };
 
-    for span in spans {
+    for (span, link) in spans {
         let style = span.style;
-        // Split into words keeping their trailing whitespace.
         let mut word = String::new();
         let mut pieces: Vec<String> = Vec::new();
         for ch in span.content.chars() {
@@ -42,23 +53,34 @@ pub fn wrap(spans: &[Span<'static>], width: usize, first: Span<'static>, rest: S
             let trimmed = piece.trim_end_matches(' ');
             let w = trimmed.width();
             if col + w > width && line_has_text {
-                flush(&mut cur, &mut col, &mut out);
+                flush(&mut cur, &mut cur_links, &mut col, &mut out);
                 line_has_text = false;
                 if trimmed.is_empty() {
                     continue;
                 }
             }
             if col + w > width {
-                // A single word longer than the line: hard-break it.
                 let mut chunk = String::new();
+                let mut start_col = col;
                 for ch in trimmed.chars() {
                     let cw = ch.width().unwrap_or(0);
                     if col + cw > width {
+                        if let Some(id) = *link
+                            && col > start_col
+                        {
+                            cur_links.push((start_col as u16, col as u16, id));
+                        }
                         cur.push(Span::styled(std::mem::take(&mut chunk), style));
-                        flush(&mut cur, &mut col, &mut out);
+                        flush(&mut cur, &mut cur_links, &mut col, &mut out);
+                        start_col = col;
                     }
                     chunk.push(ch);
                     col += cw;
+                }
+                if let Some(id) = *link
+                    && col > start_col
+                {
+                    cur_links.push((start_col as u16, col as u16, id));
                 }
                 let tail = (piece.len() - trimmed.len()).min(width - col);
                 chunk.push_str(&piece[trimmed.len()..trimmed.len() + tail]);
@@ -67,18 +89,24 @@ pub fn wrap(spans: &[Span<'static>], width: usize, first: Span<'static>, rest: S
                 line_has_text = true;
                 continue;
             }
+            let start_col = col;
             let tail = (piece.len() - trimmed.len()).min(width - col - w);
             col += w + tail;
+            if let Some(id) = *link
+                && w > 0
+            {
+                cur_links.push((start_col as u16, (start_col + w) as u16, id));
+            }
             piece.truncate(trimmed.len() + tail);
             cur.push(Span::styled(piece, style));
             line_has_text = true;
         }
     }
-    out.push(Line::from(cur));
+    out.push((Line::from(cur), cur_links));
     out
 }
 
-type Cell = Vec<Span<'static>>;
+type Cell = Vec<(Span<'static>, Option<usize>)>;
 
 struct Table {
     align: Vec<Alignment>,
@@ -105,7 +133,7 @@ impl Table {
         let n = self.align.len();
         let ideal: Vec<usize> = (0..n).map(|i| {
             self.rows.iter().filter_map(|row| row.get(i))
-                .map(|cell| cell.iter().map(|span| span.content.width()).sum())
+                .map(|cell| cell.iter().map(|(span, _)| span.content.width()).sum())
                 .max().unwrap_or(0).max(4)
         }).collect();
         let weights: Vec<usize> = ideal.iter().map(|w| w.isqrt()).collect();
@@ -121,7 +149,7 @@ impl Table {
         widths
     }
 
-    fn render(self, width: usize, indent: &str, pal: &Pal, out: &mut Vec<Line<'static>>) {
+    fn render(self, width: usize, indent: &str, pal: &Pal, out: &mut Vec<Line<'static>>, out_links: &mut Vec<(usize, u16, u16, usize)>) {
         if self.align.is_empty() || self.rows.is_empty() {
             return;
         }
@@ -131,7 +159,7 @@ impl Table {
         let border = Style::new().fg(pal.dim);
         let n = self.align.len();
         if available < n * 8 + 1 {
-            self.render_stacked(width, &prefix, pal, out);
+            self.render_stacked(width, &prefix, pal, out, out_links);
         } else {
             let widths = self.widths(available - 3 * n - 1);
             let rule = |left: &str, middle: &str, right: &str| {
@@ -145,8 +173,8 @@ impl Table {
                 }
                 let cells: Vec<_> = widths.iter().enumerate().map(|(j, &w)| {
                     let cell = row.get(j).map_or(&[][..], Vec::as_slice);
-                    let mut lines = wrap(cell, w, Span::raw(""), Span::raw(""));
-                    for line in &mut lines {
+                    let mut lines = wrap_tagged(cell, w, Span::raw(""), Span::raw(""));
+                    for (line, _) in &mut lines {
                         while let Some(span) = line.spans.last_mut() {
                             let end = span.content.trim_end_matches(' ').len();
                             if end == 0 {
@@ -163,21 +191,29 @@ impl Table {
                 }).collect();
                 let height = cells.iter().map(Vec::len).max().unwrap_or(0);
                 for y in 0..height {
+                    let line_idx = out.len();
+                    let mut col_x = prefix.content.width() + 1;
                     let mut spans = vec![prefix.clone(), Span::styled("│", border)];
                     for (j, col) in cells.iter().enumerate() {
-                        let line = col.get(y);
+                        let cell_line = col.get(y);
+                        let line = cell_line.map(|(l, _)| l);
                         let pad = widths[j].saturating_sub(line.map_or(0, Line::width));
                         let left = match self.align[j] {
                             Alignment::Right => pad,
                             Alignment::Center => pad / 2,
                             _ => 0,
                         };
+                        let text_x = col_x + left + 1;
                         spans.push(Span::raw(" ".repeat(left + 1)));
-                        if let Some(line) = line {
+                        if let Some((line, cell_links)) = cell_line {
                             spans.extend(line.spans.iter().cloned());
+                            for &(s, e, id) in cell_links {
+                                out_links.push((line_idx, text_x as u16 + s, text_x as u16 + e, id));
+                            }
                         }
                         spans.push(Span::raw(" ".repeat(pad - left + 1)));
                         spans.push(Span::styled("│", border));
+                        col_x += widths[j] + 3;
                     }
                     out.push(Line::from(spans));
                 }
@@ -192,19 +228,29 @@ impl Table {
                 let (first, rest) = if label.width() + prefix.content.width() + 4 <= width {
                     (Span::styled(format!("{}{label}", prefix.content), dim), Span::raw(format!("{}{}", prefix.content, " ".repeat(label.len()))))
                 } else {
-                    out.extend(wrap(&[Span::styled(label, dim)], width, prefix.clone(), prefix.clone()));
+                    for (l, _) in wrap_tagged(&[(Span::styled(label, dim), None)], width, prefix.clone(), prefix.clone()) {
+                        out.push(l);
+                    }
                     (prefix.clone(), prefix.clone())
                 };
-                out.extend(wrap(&[Span::styled(url, dim)], width, first, rest));
+                for (l, _) in wrap_tagged(&[(Span::styled(url, dim), None)], width, first, rest) {
+                    out.push(l);
+                }
             }
         }
     }
 
-    fn render_stacked(&self, width: usize, prefix: &Span<'static>, pal: &Pal, out: &mut Vec<Line<'static>>) {
+    fn render_stacked(&self, width: usize, prefix: &Span<'static>, pal: &Pal, out: &mut Vec<Line<'static>>, out_links: &mut Vec<(usize, u16, u16, usize)>) {
         let (header, rows) = self.rows.split_first().unwrap();
         if rows.is_empty() {
             for label in header {
-                out.extend(wrap(label, width, prefix.clone(), prefix.clone()));
+                for (l, links) in wrap_tagged(label, width, prefix.clone(), prefix.clone()) {
+                    let idx = out.len();
+                    for (s, e, id) in links {
+                        out_links.push((idx, s, e, id));
+                    }
+                    out.push(l);
+                }
             }
         }
         for (i, row) in rows.iter().enumerate() {
@@ -213,11 +259,17 @@ impl Table {
             }
             for (j, cell) in row.iter().enumerate() {
                 let mut spans = header.get(j).cloned().unwrap_or_default();
-                if spans.iter().any(|s| !s.content.is_empty()) {
-                    spans.push(Span::styled(": ", Style::new().fg(pal.dim)));
+                if spans.iter().any(|(s, _)| !s.content.is_empty()) {
+                    spans.push((Span::styled(": ", Style::new().fg(pal.dim)), None));
                 }
                 spans.extend(cell.iter().cloned());
-                out.extend(wrap(&spans, width, prefix.clone(), prefix.clone()));
+                for (l, links) in wrap_tagged(&spans, width, prefix.clone(), prefix.clone()) {
+                    let idx = out.len();
+                    for (s, e, id) in links {
+                        out_links.push((idx, s, e, id));
+                    }
+                    out.push(l);
+                }
             }
         }
     }
@@ -227,7 +279,7 @@ struct Ctx<'a> {
     pal: &'a Pal,
     width: usize,
     out: Vec<Line<'static>>,
-    spans: Vec<Span<'static>>,
+    spans: Vec<(Span<'static>, Option<usize>)>,
     styles: Vec<Style>,
     lists: Vec<Option<u64>>,
     quote: usize,
@@ -236,7 +288,9 @@ struct Ctx<'a> {
     code_lang: String,
     code_buf: String,
     heading: Option<HeadingLevel>,
-    link: Option<String>,
+    cur_link: Option<usize>,
+    links: Vec<String>,
+    out_links: Vec<(usize, u16, u16, usize)>,
     table: Option<Table>,
 }
 
@@ -282,8 +336,13 @@ impl Ctx<'_> {
             let q = Style::default().fg(self.pal.haze);
             (Span::styled(format!("{ind}{extra}"), q), Span::styled(format!("{ind}{extra}"), q))
         };
-        let lines = wrap(&spans, self.width, first, rest);
-        self.out.extend(lines);
+        for (l, links) in wrap_tagged(&spans, self.width, first, rest) {
+            let idx = self.out.len();
+            for (s, e, id) in links {
+                self.out_links.push((idx, s, e, id));
+            }
+            self.out.push(l);
+        }
     }
     fn gap(&mut self) {
         if self.out.last().is_some_and(|l| !l.spans.iter().all(|s| s.content.trim().is_empty())) {
@@ -314,6 +373,17 @@ pub fn is_code(l: &Line, pal: &Pal) -> bool {
 }
 
 pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
+    render_inner(src, width, pal).0
+}
+
+pub fn link_at(src: &str, width: usize, pal: &Pal, line: usize, col: u16) -> Option<String> {
+    let (_, links, hits) = render_inner(src, width, pal);
+    hits.into_iter()
+        .find(|&(l, s, e, _)| l == line && col >= s && col < e)
+        .and_then(|(_, _, _, id)| links.get(id).cloned())
+}
+
+fn render_inner(src: &str, width: usize, pal: &Pal) -> (Vec<Line<'static>>, Vec<String>, Vec<(usize, u16, u16, usize)>) {
     let mut c = Ctx {
         pal,
         width,
@@ -327,7 +397,9 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
         code_lang: String::new(),
         code_buf: String::new(),
         heading: None,
-        link: None,
+        cur_link: None,
+        links: Vec::new(),
+        out_links: Vec::new(),
         table: None,
     };
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
@@ -371,7 +443,9 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                 Tag::Strong => c.push_style(|s| s.add_modifier(Modifier::BOLD)),
                 Tag::Strikethrough => c.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
                 Tag::Link { dest_url, .. } => {
-                    c.link = Some(dest_url.to_string());
+                    let id = c.links.len();
+                    c.links.push(dest_url.to_string());
+                    c.cur_link = Some(id);
                     c.push_style(|s| s.add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::Table(align) => {
@@ -423,13 +497,15 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                 }
                 TagEnd::Link => {
                     c.styles.pop();
-                    if let Some(url) = c.link.take() {
+                    if let Some(id) = c.cur_link.take() {
+                        let url = &c.links[id];
                         if url.starts_with("http") {
+                            let url_owned = url.clone();
                             let label = match &mut c.table {
-                                Some(table) => format!(" [{}]", table.link(url)),
-                                None => format!(" ‹{url}›"),
+                                Some(table) => format!(" [{}]", table.link(url_owned)),
+                                None => format!(" ‹{url_owned}›"),
                             };
-                            c.spans.push(Span::styled(label, Style::default().fg(pal.dim)));
+                            c.spans.push((Span::styled(label, Style::default().fg(pal.dim)), None));
                         }
                     }
                 }
@@ -448,7 +524,7 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                 }
                 TagEnd::Table => {
                     if let Some(table) = c.table.take() {
-                        table.render(width, &c.indent(), pal, &mut c.out);
+                        table.render(width, &c.indent(), pal, &mut c.out, &mut c.out_links);
                         c.gap();
                     }
                 }
@@ -459,17 +535,22 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                     c.code_buf.push_str(&t);
                 } else {
                     let s = c.style();
-                    c.spans.push(Span::styled(t.to_string(), s));
+                    c.spans.push((Span::styled(t.to_string(), s), c.cur_link));
                 }
             }
             Event::Code(t) => {
-                let style = Style::default().fg(pal.code_fg);
-                let style = if c.table.is_some() { style } else { style.bg(pal.code_bg) };
-                c.spans.push(Span::styled(t.to_string(), style));
+                let mut style = Style::default().fg(pal.code_fg);
+                if c.cur_link.is_some() {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                if c.table.is_none() {
+                    style = style.bg(pal.code_bg);
+                }
+                c.spans.push((Span::styled(t.to_string(), style), c.cur_link));
             }
             Event::SoftBreak => {
                 let s = c.style();
-                c.spans.push(Span::styled(" ", s));
+                c.spans.push((Span::styled(" ", s), c.cur_link));
             }
             Event::HardBreak => c.flush_para(),
             Event::Rule => {
@@ -477,7 +558,7 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
                 c.out.push(Line::styled("─".repeat(width.min(48)), Style::default().fg(pal.haze)));
             }
             Event::TaskListMarker(done) => {
-                c.spans.push(Span::styled(if done { "☑ " } else { "☐ " }, Style::default().fg(pal.dim)));
+                c.spans.push((Span::styled(if done { "☑ " } else { "☐ " }, Style::default().fg(pal.dim)), None));
             }
             _ => {}
         }
@@ -493,7 +574,7 @@ pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
     while c.out.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
         c.out.pop();
     }
-    c.out
+    (c.out, c.links, c.out_links)
 }
 
 #[cfg(test)]
@@ -576,6 +657,32 @@ mod tests {
         let spans = vec![Span::raw("a".repeat(50))];
         let out = wrap(&spans, 10, Span::raw(""), Span::raw(""));
         assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn link_at_resolves_local_wrapped_and_table_links() {
+        let pal = Pal::night();
+        let src = "Created [stir_local_dinings.csv](stir_local_dinings.csv) and [`main.rs`](src/main.rs#L10).\n\n| File |\n|---|\n| [notes.md](docs/notes.md) |";
+        let lines = render(src, 34, &pal);
+        let find_word = |needle: &str| {
+            lines.iter().enumerate().find_map(|(li, l)| {
+                let mut col = 0u16;
+                for s in &l.spans {
+                    if s.style.add_modifier.contains(Modifier::UNDERLINED) && s.content.contains(needle) {
+                        return Some((li, col));
+                    }
+                    col += s.content.width() as u16;
+                }
+                None
+            })
+        };
+        let (l0, c0) = find_word("stir_local").unwrap();
+        assert_eq!(link_at(src, 34, &pal, l0, c0).as_deref(), Some("stir_local_dinings.csv"));
+        let (l1, c1) = find_word("main.rs").unwrap();
+        assert_eq!(link_at(src, 34, &pal, l1, c1).as_deref(), Some("src/main.rs#L10"));
+        let (l2, c2) = find_word("notes.md").unwrap();
+        assert_eq!(link_at(src, 34, &pal, l2, c2).as_deref(), Some("docs/notes.md"));
+        assert_eq!(link_at(src, 34, &pal, 0, 0), None);
     }
 }
 
