@@ -79,6 +79,7 @@ pub enum Hit {
     FileSideCsvCell { row: usize, col: usize },
     FileSideTextClick { row: usize, offset: usize, col: u16 },
     FileSideFocus,
+    FileAct(usize),
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -952,6 +953,48 @@ pub struct RoomMenu {
     pub confirm: bool,
 }
 
+pub struct FileMenu {
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+}
+
+pub fn file_menu_actions(is_dir: bool) -> &'static [(&'static str, char, &'static str)] {
+    const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in Explorer"
+    } else {
+        "Show in folder"
+    };
+    const FILE_ACTS: [(&str, char, &str); 5] = [
+        (REVEAL_LABEL, 'r', "reveal"),
+        ("Open in side panel", 's', "side"),
+        ("Open full screen", 'f', "full"),
+        ("Open externally", 'o', "open"),
+        ("Copy path", 'c', "copy"),
+    ];
+    const DIR_ACTS: [(&str, char, &str); 3] = [
+        (REVEAL_LABEL, 'r', "reveal"),
+        ("Open folder", 'o', "open"),
+        ("Copy path", 'c', "copy"),
+    ];
+    if is_dir { &DIR_ACTS } else { &FILE_ACTS }
+}
+
+pub fn reveal_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
+    if cfg!(target_os = "macos") {
+        ("open", vec!["-R".into(), path.as_os_str().to_owned()])
+    } else if cfg!(target_os = "windows") {
+        ("explorer", vec![format!("/select,{}", path.display()).into()])
+    } else {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        ("xdg-open", vec![dir.as_os_str().to_owned()])
+    }
+}
+
 /// What the room menu offers: label, key, action.
 pub const ROOM_ACTIONS: [(&str, char, &str); 7] = [
     ("Open beside", 'b', "beside"),
@@ -1261,6 +1304,7 @@ pub struct App {
     pub sheet_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
+    pub file_menu: Option<FileMenu>,
     pub branch_menu: Option<BranchMenu>,
     pub branches_dropdown: Option<BranchesDropdown>,
     pub image_popup: Option<ImagePopup>,
@@ -1581,6 +1625,7 @@ impl App {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
@@ -7892,6 +7937,165 @@ impl App {
         }
     }
 
+    fn open_external_path(&mut self, path: &Path) {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let ok = std::process::Command::new(opener)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
+    }
+
+    pub fn reveal_in_finder(&mut self, path: &Path) {
+        let (prog, args) = reveal_command(path);
+        let ok = std::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(if ok { format!("revealed {name} in Finder") } else { format!("couldn't reveal {name}: no {prog}") });
+    }
+
+    fn file_target_at(&self, col: u16, row: u16) -> Option<(PathBuf, Option<usize>)> {
+        let hit = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
+        for (r, h) in self.hits.iter().rev() {
+            if !hit(r) {
+                continue;
+            }
+            match h {
+                Hit::FileEntry(p) | Hit::FileSideOpen(p) | Hit::FileSideOpenFull(p) => {
+                    return Some((p.clone(), None));
+                }
+                Hit::ChatFile { room, text } => {
+                    if let Some(res) = self.resolve_file_ref(*room, text) {
+                        return Some(res);
+                    }
+                }
+                Hit::ChatLink { room, block, line, width, col: span_col } => {
+                    let url = self.threads.get(*room).and_then(|t| match t.blocks.get(*block) {
+                        Some(Block::Assistant(s)) | Some(Block::User(s)) | Some(Block::Notice(s)) => {
+                            crate::md::link_at(s, *width as usize, &self.pal, *line, *span_col)
+                        }
+                        _ => None,
+                    });
+                    if let Some(url) = url.filter(|u| !u.starts_with("http://") && !u.starts_with("https://"))
+                        && let Some(res) = self.resolve_file_ref(*room, &url)
+                    {
+                        return Some(res);
+                    }
+                }
+                Hit::Run(cmd) if cmd.starts_with("file ") => {
+                    let rel = cmd.trim_start_matches("file ");
+                    let cand = self.workspace_dir().join(rel);
+                    if cand.exists() {
+                        return Some((cand, None));
+                    }
+                }
+                Hit::DiffFile(k) => {
+                    if let View::Diff { text, .. } = &self.view {
+                        let targets = diff_targets(text);
+                        if let Some(f) = targets.get(*k).filter(|t| t.kind == DiffKind::File) {
+                            return Some((self.workspace_dir().join(&f.path), None));
+                        }
+                    }
+                }
+                Hit::GraphFile(idx) => {
+                    if let View::GitGraph(st) = &self.view
+                        && let Some(f) = st.detail.as_ref().and_then(|d| d.files.get(*idx))
+                        && let Some(repo) = &st.repo
+                    {
+                        return Some((repo.join(&f.path), None));
+                    }
+                }
+                Hit::Doc(k) => {
+                    if let Some(e) = self.docs.entries.as_ref().and_then(|e| e.get(*k)) {
+                        return Some((e.path.clone(), None));
+                    }
+                }
+                Hit::PreviewImage(p) => {
+                    let path = PathBuf::from(p);
+                    if path.exists() {
+                        return Some((path, None));
+                    }
+                }
+                Hit::WorkspaceTab(WorkspaceTab::File)
+                | Hit::FileSideFocus
+                | Hit::FileSideCsvCell { .. }
+                | Hit::FileSideTextClick { .. }
+                | Hit::FilePdfPage(_)
+                | Hit::FilePdfZoom(_)
+                | Hit::FileSideExternal => {
+                    if let Some(sf) = &self.side_file {
+                        return Some((sf.path.clone(), None));
+                    }
+                }
+                Hit::DockTab(i) => {
+                    if self.dock_tabs.get(*i).is_some_and(|t| matches!(t, DockTab::File))
+                        && let Some(sf) = &self.side_file
+                    {
+                        return Some((sf.path.clone(), None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(self.view, View::Files)
+            && self.explorer.preview_area.is_some_and(|r| hit(&r))
+            && let Some(p) = &self.explorer.preview_path
+        {
+            return Some((p.clone(), None));
+        }
+        None
+    }
+
+    pub fn file_act(&mut self, k: usize) {
+        let Some(m) = self.file_menu.take() else { return };
+        let acts = file_menu_actions(m.path.is_dir());
+        let Some(&(_, _, what)) = acts.get(k) else { return };
+        match what {
+            "reveal" => self.reveal_in_finder(&m.path),
+            "side" => self.open_file_side(m.path, m.line),
+            "full" => self.open_file_mode(m.path, m.line, true),
+            "open" => self.open_external_path(&m.path),
+            "copy" => {
+                copy_text(&m.path.display().to_string());
+                let name = m.path.file_name().and_then(|n| n.to_str()).unwrap_or("path");
+                self.say(format!("copied path ({name})"));
+            }
+            _ => {}
+        }
+    }
+
+    fn file_menu_key(&mut self, k: KeyEvent) {
+        let Some(is_dir) = self.file_menu.as_ref().map(|m| m.path.is_dir()) else { return };
+        let acts = file_menu_actions(is_dir);
+        let n = acts.len();
+        let Some(m) = self.file_menu.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.file_menu = None,
+            KeyCode::Up | KeyCode::BackTab => m.sel = (m.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => m.sel = (m.sel + 1) % n,
+            KeyCode::Enter => {
+                let s = m.sel;
+                self.file_act(s);
+            }
+            KeyCode::Char(c) => {
+                let c = c.to_ascii_lowercase();
+                if let Some(p) = acts.iter().position(|a| a.1 == c) {
+                    self.file_act(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn open_archived(&mut self) {
         self.archived = self.store.as_ref().and_then(|s| s.archived().ok()).unwrap_or_default();
         self.welcome = false;
@@ -10922,6 +11126,15 @@ impl App {
                         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
                             return;
                         }
+                        if let Some((path, line)) = self.file_target_at(m.column, m.row) {
+                            self.room_menu = None;
+                            self.branch_menu = None;
+                            self.branches_dropdown = None;
+                            self.file_menu = Some(FileMenu { path, line, x: m.column, y: m.row, sel: 0 });
+                            self.dirty = true;
+                            return;
+                        }
+                        self.file_menu = None;
                         if matches!(self.view, View::GitGraph(_))
                             && let Some(gref) = self.hits.iter().rev().find_map(|(r, h)| match h {
                                 Hit::GraphRef(gref) if hit(r) => Some(gref.clone()),
@@ -10945,6 +11158,15 @@ impl App {
                             }
                             _ => None,
                         };
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.file_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(Hit::FileAct(k)) => {
+                                self.file_act(k);
+                                return;
+                            }
+                            _ => self.file_menu = None,
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Left) if self.branch_menu.is_some() => {
                         match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
@@ -11303,6 +11525,9 @@ impl App {
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.file_menu.is_some() {
+            return self.file_menu_key(k);
         }
         if self.branch_menu.is_some() {
             return self.branch_menu_key(k);
@@ -13533,19 +13758,11 @@ impl App {
             Hit::FileSideAddRow => self.side_file_add_row(),
             Hit::FileSideDelRow => self.side_file_del_row(),
             Hit::FileSideExternal => {
-                if let Some(sf) = &self.side_file {
-                    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                    let ok = std::process::Command::new(opener)
-                        .arg(&sf.path)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .is_ok();
-                    let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-                    self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
+                if let Some(path) = self.side_file.as_ref().map(|sf| sf.path.clone()) {
+                    self.open_external_path(&path);
                 }
             }
+            Hit::FileAct(k) => self.file_act(k),
             Hit::FileSideCsvCell { row: r, col: c } => {
                 let commit_prev = self.side_file.as_ref().is_some_and(|sf| {
                     sf.csv.as_ref().and_then(|csv| csv.editing.as_ref()).is_some_and(|ed| ed.row != r || ed.col != c)
@@ -15174,6 +15391,18 @@ mod tests {
         assert_eq!(app.resolve_model(&Kind::Claude, "Sonnet 5.5").unwrap(), "claude-sonnet-5-5");
     }
 
+    #[test]
+    fn reveal_command_targets_finder_on_macos() {
+        let p = Path::new("/tmp/sample.pdf");
+        let (prog, args) = reveal_command(p);
+        if cfg!(target_os = "macos") {
+            assert_eq!(prog, "open");
+            assert_eq!(args, vec![std::ffi::OsString::from("-R"), std::ffi::OsString::from("/tmp/sample.pdf")]);
+        } else {
+            assert!(!prog.is_empty() && !args.is_empty());
+        }
+    }
+
     fn test_app(cwd: PathBuf) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
         let (out, rx) = tokio::sync::mpsc::unbounded_channel();
         let prompts = crate::prompts::discover_in(&crate::prompts::project_dirs(&cwd), &[]);
@@ -15296,6 +15525,7 @@ mod tests {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
