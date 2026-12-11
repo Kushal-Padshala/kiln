@@ -187,4 +187,5 @@ pub enum Msg {
     UpdateStage(crate::update::Stage),
     Weather { query: Option<String>, result: Result<crate::weather::LiveWeather, String> },
     SideFile(u64, Result<crate::explorer::Preview, String>),
+    SideFilePdfPage { serial: u64, page: usize, result: Result<crate::explorer::Picture, String> },
 }

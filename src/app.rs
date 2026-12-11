@@ -57,6 +57,7 @@ pub enum Hit {
     FileRefresh,
     FileClosePreview,
     FilePdfPage(isize),
+    FilePdfZoom(i8),
     FilePdfInstall,
     FileVideoToggle,
     FileVideoLoop,
@@ -1104,6 +1105,11 @@ pub struct SideFile {
     pub preview: Option<Result<crate::explorer::Preview, String>>,
     pub layout: Option<crate::explorer::PreviewLayout>,
     pub scroll: usize,
+    pub shown_scroll: f32,
+    pub pan_x: usize,
+    pub shown_pan_x: f32,
+    pub pdf_zoom: f32,
+    pub pdf_max_pan: (usize, usize),
     pub area: Option<Rect>,
     pub caret: Option<(u16, u16)>,
     pub target_line: Option<usize>,
@@ -1135,7 +1141,7 @@ impl SideFile {
     }
 
     pub fn preview_is_pdf(&self) -> bool {
-        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Pdf { .. })))
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Pdf { .. } | crate::explorer::Preview::PdfDoc(_))))
     }
 }
 
@@ -1258,6 +1264,7 @@ pub struct App {
     pub branch_menu: Option<BranchMenu>,
     pub branches_dropdown: Option<BranchesDropdown>,
     pub image_popup: Option<ImagePopup>,
+    pub pdf_drag: Option<(u16, u16, usize, usize)>,
     /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
     pub dock_keys: bool,
     pub dock_sel: usize,
@@ -1577,6 +1584,7 @@ impl App {
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            pdf_drag: None,
             video_area: None,
             video_cache: std::cell::RefCell::new(None),
             dock_keys: false,
@@ -2090,8 +2098,18 @@ impl App {
         live.min(rest.max(Duration::from_secs_f32(crate::entrance::DURATION))).as_secs_f32()
     }
 
+    fn side_file_gliding(&self) -> bool {
+        self.side_file.as_ref().is_some_and(|sf| {
+            sf.preview_is_pdf()
+                && ((sf.shown_scroll - sf.scroll as f32).abs() > 0.01
+                    || (sf.shown_pan_x - sf.pan_x as f32).abs() > 0.01)
+        })
+    }
+
     pub fn motion(&self) -> bool {
-        (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+        (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180))
+            || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+            || self.side_file_gliding()
     }
 
     /// Once a second while the run sheet shows them: the newest line each of the focused
@@ -2145,6 +2163,21 @@ impl App {
             }
             if t.scroll == 0 {
                 t.newer = 0;
+            }
+        }
+        if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.preview_is_pdf()) {
+            let kf = 1.0 - (-dt / 0.042).exp();
+            let dy = sf.scroll as f32 - sf.shown_scroll;
+            if dy.abs() > 0.01 {
+                sf.shown_scroll = if dy.abs() < 0.25 { sf.scroll as f32 } else { sf.shown_scroll + dy * kf };
+                self.dirty = true;
+                moving = true;
+            }
+            let dx = sf.pan_x as f32 - sf.shown_pan_x;
+            if dx.abs() > 0.01 {
+                sf.shown_pan_x = if dx.abs() < 0.25 { sf.pan_x as f32 } else { sf.shown_pan_x + dx * kf };
+                self.dirty = true;
+                moving = true;
             }
         }
         self.glide_at = moving.then_some(now);
@@ -2991,6 +3024,11 @@ impl App {
             preview: None,
             layout: None,
             scroll: 0,
+            shown_scroll: 0.0,
+            pan_x: 0,
+            shown_pan_x: 0.0,
+            pdf_zoom: 1.0,
+            pdf_max_pan: (0, 0),
             area: None,
             caret: None,
             target_line: line,
@@ -3015,11 +3053,11 @@ impl App {
         let out = self.out.clone();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::spawn_blocking(move || {
-                let result = crate::explorer::read_file_preview(&path, page, under);
+                let result = crate::explorer::read_side_file_preview(&path, page, under);
                 let _ = out.send(Msg::SideFile(serial, result));
             });
         } else {
-            let result = crate::explorer::read_file_preview(&path, page, under);
+            let result = crate::explorer::read_side_file_preview(&path, page, under);
             let _ = out.send(Msg::SideFile(serial, result));
         }
     }
@@ -3503,6 +3541,18 @@ impl App {
                     sf.raw_mode = !sf.raw_mode;
                     return true;
                 }
+                KeyCode::Char('+' | '=') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(1);
+                    return true;
+                }
+                KeyCode::Char('-' | '_') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(-1);
+                    return true;
+                }
+                KeyCode::Char('0') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(0);
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -3525,9 +3575,80 @@ impl App {
                 _ => {}
             }
         }
-        if sf.preview_is_pdf() && matches!(k.code, KeyCode::Left | KeyCode::Right) {
-            self.side_file_pdf_page(if k.code == KeyCode::Left { -1 } else { 1 });
-            return true;
+        if sf.preview_is_pdf() {
+            let step_y = 2usize;
+            let step_x = 4usize;
+            let zoomed_wide = sf.pdf_zoom > 1.01 || sf.pdf_max_pan.0 > 0;
+            match k.code {
+                KeyCode::Char('+' | '=') => {
+                    self.side_file_zoom(1);
+                    return true;
+                }
+                KeyCode::Char('-' | '_') => {
+                    self.side_file_zoom(-1);
+                    return true;
+                }
+                KeyCode::Char('0') => {
+                    self.side_file_zoom(0);
+                    return true;
+                }
+                KeyCode::Char('[') | KeyCode::Char('p') => {
+                    self.side_file_pdf_page(-1);
+                    return true;
+                }
+                KeyCode::Char(']') | KeyCode::Char('n') => {
+                    self.side_file_pdf_page(1);
+                    return true;
+                }
+                KeyCode::Left if !zoomed_wide => {
+                    self.side_file_pdf_page(-1);
+                    return true;
+                }
+                KeyCode::Right if !zoomed_wide => {
+                    self.side_file_pdf_page(1);
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    sf.pan_x = sf.pan_x.saturating_sub(step_x);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    sf.pan_x = (sf.pan_x + step_x).min(sf.pdf_max_pan.0);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    sf.scroll = sf.scroll.saturating_sub(step_y);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    sf.scroll = (sf.scroll + step_y).min(sf.pdf_max_pan.1);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    sf.scroll = sf.scroll.saturating_sub(page);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    sf.scroll = (sf.scroll + page).min(sf.pdf_max_pan.1);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::Home => {
+                    sf.scroll = 0;
+                    sf.pan_x = 0;
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::End => {
+                    sf.scroll = sf.pdf_max_pan.1;
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                _ => {}
+            }
         }
         if !sf.raw_mode && let Some(csv) = &mut sf.csv {
             let rows = csv.sheet.rows.len();
@@ -3611,6 +3732,8 @@ impl App {
                 _ => return false,
             }
         }
+        let is_pdf = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Pdf { .. })));
+        let needs_pdf_engine = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })));
         match k.code {
             KeyCode::Up => sf.scroll = sf.scroll.saturating_sub(1),
             KeyCode::Down => sf.scroll += 1,
@@ -3618,6 +3741,9 @@ impl App {
             KeyCode::PageDown | KeyCode::Char(' ') => sf.scroll += page,
             KeyCode::Home => sf.scroll = 0,
             KeyCode::End => sf.scroll = usize::MAX / 2,
+            KeyCode::Left | KeyCode::Char('[') | KeyCode::Char('p') if is_pdf => self.side_file_pdf_page(-1),
+            KeyCode::Right | KeyCode::Char(']') | KeyCode::Char('n') if is_pdf => self.side_file_pdf_page(1),
+            KeyCode::Enter if needs_pdf_engine => self.side_file_install_pdf(),
             KeyCode::Enter => self.side_file_enter_edit(),
             KeyCode::Char('e') if full => self.side_file_enter_edit(),
             KeyCode::Char('r') if full && sf.csv.is_some() => sf.raw_mode = !sf.raw_mode,
@@ -3628,14 +3754,120 @@ impl App {
         true
     }
 
+    fn side_file_zoom(&mut self, delta: i8) {
+        const ZOOMS: &[f32] = &[0.25, 0.35, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
+        let Some(sf) = self.side_file.as_mut() else { return };
+        if !sf.preview_is_pdf() {
+            return;
+        }
+        let old = sf.pdf_zoom;
+        let next = if delta == 0 {
+            1.0
+        } else if delta > 0 {
+            ZOOMS.iter().copied().find(|&z| z > old + 0.01).unwrap_or(4.0)
+        } else {
+            ZOOMS.iter().copied().rfind(|&z| z < old - 0.01).unwrap_or(0.25)
+        };
+        if (next - old).abs() < 0.001 {
+            return;
+        }
+        let is_book = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfDoc(_))));
+        sf.pdf_zoom = next;
+        if let Some(area) = sf.area {
+            let ratio = next / old.max(0.1);
+            let vw = area.width as f32;
+            let vh = area.height as f32;
+            if next <= 1.01 {
+                sf.pan_x = 0;
+                if is_book {
+                    let cy = (sf.scroll as f32 + vh * 0.5) * ratio - vh * 0.5;
+                    sf.scroll = cy.max(0.0).round() as usize;
+                } else {
+                    sf.scroll = 0;
+                }
+            } else {
+                let cx = (sf.pan_x as f32 + vw * 0.5) * ratio - vw * 0.5;
+                let cy = (sf.scroll as f32 + vh * 0.5) * ratio - vh * 0.5;
+                sf.pan_x = cx.max(0.0).round() as usize;
+                sf.scroll = cy.max(0.0).round() as usize;
+            }
+            sf.shown_pan_x = sf.pan_x as f32;
+            sf.shown_scroll = sf.scroll as f32;
+        } else if next <= 1.01 {
+            sf.pan_x = 0;
+            sf.shown_pan_x = 0.0;
+            if !is_book {
+                sf.scroll = 0;
+                sf.shown_scroll = 0.0;
+            }
+        }
+    }
+
+    pub fn spawn_side_file_pdf_prefetch(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview else { return };
+        if !book.loading.is_empty() {
+            return;
+        }
+        let pages = book.missing_around(book.current_page, 24);
+        if pages.is_empty() {
+            return;
+        }
+        for &p in &pages {
+            book.loading.insert(p);
+        }
+        let path = sf.path.clone();
+        let serial = sf.serial;
+        let out = self.out.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || {
+                crate::docpdf::render_pages_batch(&path, &pages, |page, res| {
+                    let _ = out.send(Msg::SideFilePdfPage {
+                        serial,
+                        page,
+                        result: res.map(crate::explorer::Picture::new),
+                    });
+                });
+            });
+        } else {
+            crate::docpdf::render_pages_batch(&path, &pages, |page, res| {
+                let _ = out.send(Msg::SideFilePdfPage {
+                    serial,
+                    page,
+                    result: res.map(crate::explorer::Picture::new),
+                });
+            });
+        }
+    }
+
     fn side_file_pdf_page(&mut self, delta: isize) {
         let Some(sf) = self.side_file.as_mut() else { return };
+        if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview {
+            let pages = book.pages();
+            if pages == 0 {
+                return;
+            }
+            let target = book.current_page.saturating_add_signed(delta).min(pages - 1);
+            if let Some(area) = sf.area {
+                let (layout, total_h, _) = book.layout(area.width, area.height, sf.pdf_zoom);
+                if let Some(&(y_start, _, _)) = layout.get(target) {
+                    sf.scroll = y_start.min(total_h.saturating_sub(area.height as usize));
+                }
+            }
+            book.current_page = target;
+            self.spawn_side_file_pdf_prefetch();
+            return;
+        }
         let Some(Ok(crate::explorer::Preview::Pdf { index, pages, .. })) = &sf.preview else { return };
         let page = index.saturating_add_signed(delta).min(pages.saturating_sub(1));
         if page != *index {
             let path = sf.path.clone();
             sf.preview = None;
             sf.scroll = 0;
+            sf.shown_scroll = 0.0;
+            sf.pan_x = 0;
+            sf.shown_pan_x = 0.0;
+            sf.pdf_max_pan = (0, 0);
             self.side_file_serial += 1;
             let serial = self.side_file_serial;
             sf.serial = serial;
@@ -3655,7 +3887,7 @@ impl App {
             _ => [255; 3],
         };
         tokio::task::spawn_blocking(move || {
-            let result = crate::pdfium::install().and_then(|_| crate::explorer::read_file_preview(&path, 0, under));
+            let result = crate::pdfium::install().and_then(|_| crate::explorer::read_side_file_preview(&path, 0, under));
             let _ = out.send(Msg::SideFile(serial, result));
         });
     }
@@ -6200,6 +6432,31 @@ impl App {
                         }
                     }
                     sf.preview = Some(result);
+                    sf.shown_scroll = sf.scroll as f32;
+                    sf.shown_pan_x = sf.pan_x as f32;
+                    self.spawn_side_file_pdf_prefetch();
+                    self.dirty = true;
+                }
+            }
+            Msg::SideFilePdfPage { serial, page, result } => {
+                if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.serial == serial)
+                    && let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview
+                {
+                    book.loading.remove(&page);
+                    match result {
+                        Ok(pic) if page < book.pictures.len() => {
+                            book.pictures[page] = Some(pic);
+                            book.errors.remove(&page);
+                            book.trim_far(book.current_page, 28);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            book.errors.insert(page, e);
+                        }
+                    }
+                    if book.loading.is_empty() {
+                        self.spawn_side_file_pdf_prefetch();
+                    }
                     self.dirty = true;
                 }
             }
@@ -10356,7 +10613,7 @@ impl App {
     }
 
     pub fn on_event(&mut self, ev: Event) {
-        let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown, .. }));
+        let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown | crossterm::event::MouseEventKind::ScrollLeft | crossterm::event::MouseEventKind::ScrollRight, .. }));
         if input {
             // Any key or click lands the entrance at once; nothing waits on art.
             if self.entering() {
@@ -10507,8 +10764,35 @@ impl App {
                     _ => {}
                 }
                 match m.kind {
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight => {
                         self.clear_selection();
+                        if matches!(self.view, View::File)
+                            && self.side_file.as_ref().is_some_and(|sf| sf.preview_is_pdf() && sf.area.is_some_and(|r| hit(&r)))
+                        {
+                            if m.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                                && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                            {
+                                self.side_file_zoom(if m.kind == MouseEventKind::ScrollUp { 1 } else { -1 });
+                            } else if matches!(m.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight)
+                                || m.modifiers.contains(KeyModifiers::SHIFT)
+                            {
+                                let dx = if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft) { -4isize } else { 4 };
+                                if let Some(sf) = self.side_file.as_mut() {
+                                    sf.pan_x = sf.pan_x.saturating_add_signed(dx).min(sf.pdf_max_pan.0);
+                                }
+                            } else if let Some(sf) = self.side_file.as_mut() {
+                                let dy = if m.kind == MouseEventKind::ScrollUp { -2isize } else { 2 };
+                                sf.scroll = sf.scroll.saturating_add_signed(dy).min(sf.pdf_max_pan.1);
+                            }
+                            self.spawn_side_file_pdf_prefetch();
+                            return;
+                        }
+                        if matches!(m.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight) {
+                            return;
+                        }
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
                         if let Some(dd) = self.branches_dropdown.as_mut()
                             && dd.area.as_ref().is_some_and(hit)
@@ -10556,6 +10840,19 @@ impl App {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some((sx, sy, px0, py0)) = self.pdf_drag {
+                            if let Some(sf) = self.side_file.as_mut() {
+                                let dx = sx as isize - m.column as isize;
+                                let dy = sy as isize - m.row as isize;
+                                sf.pan_x = px0.saturating_add_signed(dx).min(sf.pdf_max_pan.0);
+                                sf.scroll = py0.saturating_add_signed(dy).min(sf.pdf_max_pan.1);
+                                sf.shown_pan_x = sf.pan_x as f32;
+                                sf.shown_scroll = sf.scroll as f32;
+                                self.dirty = true;
+                            }
+                            self.spawn_side_file_pdf_prefetch();
+                            return;
+                        }
                         if let Some(d) = self.doc_drag.as_mut() {
                             d.at = (m.column, m.row);
                             d.moved |= d.from.0.abs_diff(m.column) + d.from.1.abs_diff(m.row) * 2 >= 3;
@@ -10591,6 +10888,7 @@ impl App {
                         self.drag = None;
                         self.resizing = None;
                         self.doc_bar = None;
+                        self.pdf_drag = None;
                         if let Some(d) = self.doc_drag.take() {
                             let over = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                             if !d.moved {
@@ -10691,6 +10989,15 @@ impl App {
                             if let Some(sf) = &mut self.side_file {
                                 sf.focus = true;
                             }
+                        }
+                        if matches!(target, Some(Hit::FileSideFocus))
+                            && matches!(self.view, View::File)
+                            && self.side_file.as_ref().is_some_and(|sf| sf.preview_is_pdf() && sf.area.is_some_and(|r| hit(&r)))
+                        {
+                            let sf = self.side_file.as_ref().unwrap();
+                            self.pdf_drag = Some((m.column, m.row, sf.pan_x, sf.scroll));
+                            self.clear_selection();
+                            return;
                         }
                         let defer_click = matches!(target, Some(
                             Hit::Code { .. }
@@ -13126,6 +13433,7 @@ impl App {
             Hit::FileClosePreview => self.explorer.close_preview(),
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
             Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
+            Hit::FilePdfZoom(delta) if matches!(self.view, View::File) => self.side_file_zoom(delta),
             Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
             Hit::FilePdfInstall if matches!(self.view, View::File) => self.side_file_install_pdf(),
             Hit::FileVideoToggle if matches!(self.view, View::Files | View::File) => {
@@ -13159,7 +13467,7 @@ impl App {
                     play.seek_to(frac * duration);
                 }
             }
-            Hit::FilePdfPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
+            Hit::FilePdfPage(_) | Hit::FilePdfZoom(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
             Hit::ChatLink { room, block, line, width, col: span_col } => {
                 self.open_chat_link(room, block, line, width, span_col);
             }
@@ -14991,6 +15299,7 @@ mod tests {
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            pdf_drag: None,
             video_area: None,
             video_cache: std::cell::RefCell::new(None),
             dock_keys: false,

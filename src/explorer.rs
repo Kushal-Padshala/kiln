@@ -46,21 +46,123 @@ pub enum Preview {
     Image(Picture),
     Video(crate::video::Play),
     Pdf { index: usize, pages: usize, picture: Picture },
+    PdfDoc(PdfBook),
     PdfNeedsEngine { installing: bool },
+}
+
+pub struct PdfBook {
+    pub dims: Vec<(u32, u32)>,
+    pub pictures: Vec<Option<Picture>>,
+    pub loading: HashSet<usize>,
+    pub errors: HashMap<usize, String>,
+    pub current_page: usize,
+}
+
+impl PdfBook {
+    pub fn new(dims: Vec<(u32, u32)>, page0: Picture) -> Self {
+        let n = dims.len().max(1);
+        let mut pictures: Vec<Option<Picture>> = (0..n).map(|_| None).collect();
+        pictures[0] = Some(page0);
+        Self {
+            dims,
+            pictures,
+            loading: HashSet::new(),
+            errors: HashMap::new(),
+            current_page: 0,
+        }
+    }
+
+    pub fn pages(&self) -> usize {
+        self.dims.len()
+    }
+
+    pub fn layout(&self, view_w: u16, view_h: u16, zoom: f32) -> (Vec<(usize, usize, usize)>, usize, usize) {
+        let vw = view_w.max(1) as usize;
+        let vh = view_h.max(1) as usize;
+        let mut out = Vec::with_capacity(self.dims.len());
+        let mut y = 0usize;
+        let mut max_c = 0usize;
+        for (i, &(w, h)) in self.dims.iter().enumerate() {
+            let (c, r) = crate::pic::Pic::scaled_dims(w, h, vw, vh, zoom);
+            if i > 0 {
+                y += 1;
+            }
+            out.push((y, c, r));
+            y += r;
+            max_c = max_c.max(c);
+        }
+        (out, y, max_c)
+    }
+
+    pub fn missing_around(&self, focus: usize, limit: usize) -> Vec<usize> {
+        let n = self.dims.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&p| {
+            let d = p.abs_diff(focus);
+            let ahead = usize::from(p < focus);
+            (d, ahead, p)
+        });
+        order
+            .into_iter()
+            .filter(|&p| self.pictures[p].is_none() && !self.loading.contains(&p) && !self.errors.contains_key(&p))
+            .take(limit)
+            .collect()
+    }
+
+    pub fn trim_far(&mut self, focus: usize, keep: usize) {
+        let loaded: Vec<usize> = self
+            .pictures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|_| i))
+            .collect();
+        if loaded.len() <= keep {
+            return;
+        }
+        let mut by_dist = loaded;
+        by_dist.sort_by_key(|&p| std::cmp::Reverse(p.abs_diff(focus)));
+        for p in by_dist.into_iter().take(self.pictures.iter().filter(|p| p.is_some()).count() - keep) {
+            self.pictures[p] = None;
+        }
+    }
 }
 
 pub struct Picture {
     pic: crate::pic::Pic,
     layout: Option<(u16, Vec<Line<'static>>)>,
+    zoom_buf: Option<(usize, usize, Vec<u8>)>,
 }
 
 impl Picture {
-    fn new(pic: crate::pic::Pic) -> Self {
-        Self { pic, layout: None }
+    pub(crate) fn new(pic: crate::pic::Pic) -> Self {
+        Self { pic, layout: None, zoom_buf: None }
     }
 
     pub fn dims(&self) -> (u32, u32) {
         (self.pic.w, self.pic.h)
+    }
+
+    pub fn zoomed_slice(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        pan_x: usize,
+        y0: usize,
+        view_w: u16,
+        slice_h: u16,
+    ) -> Vec<Line<'static>> {
+        self.pic.viewport_slice(cols, rows, pan_x, y0, view_w.max(1) as usize, slice_h as usize, &mut self.zoom_buf)
+    }
+
+    pub fn zoomed_lines(&mut self, view_w: u16, view_h: u16, zoom: f32, pan_x: usize, scroll_y: usize) -> (Vec<Line<'static>>, usize, usize) {
+        let vw = view_w.max(1) as usize;
+        let vh = view_h.max(1) as usize;
+        let (cols, rows) = self.pic.scaled_placement(vw, vh, zoom);
+        let lines = self.pic.viewport_lines(cols, rows, pan_x, scroll_y, vw, vh, &mut self.zoom_buf);
+        (lines, cols, rows)
     }
 
     pub fn lines(&mut self, width: u16) -> &[Line<'static>] {
@@ -272,6 +374,18 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
 fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
     let path = contained(root, path).map_err(|e| e.to_string())?;
     read_file_preview(&path, page, under)
+}
+
+pub fn read_side_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if path.is_file() && ext == "pdf" && page == 0 {
+        return match crate::docpdf::preview_book(path) {
+            Ok(book) => Ok(Preview::PdfDoc(PdfBook::new(book.dims, Picture::new(book.page0)))),
+            Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
+            Err(e) => Err(e),
+        };
+    }
+    read_file_preview(path, page, under)
 }
 
 pub fn read_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {

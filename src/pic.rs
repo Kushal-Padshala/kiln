@@ -23,6 +23,10 @@ pub fn max_side() -> u32 {
     if kitty() { 1400 } else { 480 }
 }
 
+pub fn max_pdf_side() -> u32 {
+    if kitty() { 2400 } else { 960 }
+}
+
 /// The terminal shows real pixels through kitty's Unicode placeholders: kitty and
 /// Ghostty, not inside tmux. `KILN_GRAPHICS=kitty` or `=blocks` decides instead.
 pub fn kitty() -> bool {
@@ -76,8 +80,11 @@ pub fn kitty_frame(id: u32, w: u32, h: u32, png: Vec<u8>) -> Pic {
 }
 
 impl Pic {
-    /// From RGBA bytes, composited over `under` and shrunk to at most `MAX_SIDE`.
     pub fn from_rgba(w: u32, h: u32, rgba: &[u8], under: [u8; 3]) -> Option<Pic> {
+        Pic::from_rgba_at(w, h, rgba, under, max_side())
+    }
+
+    pub fn from_rgba_at(w: u32, h: u32, rgba: &[u8], under: [u8; 3], side: u32) -> Option<Pic> {
         if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
             return None;
         }
@@ -88,17 +95,18 @@ impl Pic {
                 rgb.push(((p[c] as u32 * a + under[c] as u32 * (255 - a)) / 255) as u8);
             }
         }
-        Some(Pic { w, h, rgb, share: None, id: next_id(), png: None }.shrink(max_side()))
+        Some(Pic { w, h, rgb, share: None, id: next_id(), png: None }.shrink(side))
     }
 
-    /// A PNG, JPEG, GIF, WebP or BMP file's bytes. Transparent parts show `under`.
     pub fn decode(bytes: &[u8], under: [u8; 3]) -> Option<Pic> {
+        Pic::decode_at(bytes, under, max_side())
+    }
+
+    pub fn decode_at(bytes: &[u8], under: [u8; 3], side: u32) -> Option<Pic> {
         let img = image::load_from_memory(bytes).ok()?;
-        // Shrink before converting, so a 6000-pixel photo never becomes a 100 MB buffer.
-        let side = max_side();
         let img = if img.width().max(img.height()) > side { img.thumbnail(side, side) } else { img };
         let rgba = img.to_rgba8();
-        Pic::from_rgba(rgba.width(), rgba.height(), rgba.as_raw(), under)
+        Pic::from_rgba_at(rgba.width(), rgba.height(), rgba.as_raw(), under, side)
     }
 
     /// Box-filtered down so the longer side is at most `side`.
@@ -200,11 +208,11 @@ impl Pic {
         self.paint_placeholders(cols, rows, width)
     }
 
-    pub(crate) fn fit_placement(&self, max_w: usize, max_h: usize) -> (usize, usize) {
+    pub fn fit_dims(w: u32, h: u32, max_w: usize, max_h: usize) -> (usize, usize) {
         let max_cols = max_w.clamp(1, DIACRITICS.len());
         let max_rows = max_h.clamp(1, DIACRITICS.len());
-        let w = self.w.max(1) as f32;
-        let h = self.h.max(1) as f32;
+        let w = w.max(1) as f32;
+        let h = h.max(1) as f32;
         let aspect = cell_aspect();
         let mut cols = max_cols;
         let mut rows = ((cols as f32 * h) / (w * aspect)).round() as usize;
@@ -215,6 +223,26 @@ impl Pic {
         (cols.clamp(1, max_cols), rows.clamp(1, max_rows))
     }
 
+    pub fn scaled_dims(w: u32, h: u32, view_w: usize, view_h: usize, zoom: f32) -> (usize, usize) {
+        let (fc, fr) = Pic::fit_dims(w, h, view_w.max(1), view_h.max(1));
+        if (zoom - 1.0).abs() < 0.01 {
+            return (fc, fr);
+        }
+        let cap = DIACRITICS.len();
+        let aspect = cell_aspect();
+        let mut cols = ((fc as f32 * zoom).round() as usize).clamp(4.min(view_w.max(1)), cap);
+        let mut rows = ((cols as f32 * h.max(1) as f32 / w.max(1) as f32 / aspect).round() as usize).clamp(1, cap + 1);
+        if rows > cap {
+            rows = cap;
+            cols = ((rows as f32 * aspect * w.max(1) as f32 / h.max(1) as f32).round() as usize).clamp(1, cap);
+        }
+        (cols, rows)
+    }
+
+    pub(crate) fn fit_placement(&self, max_w: usize, max_h: usize) -> (usize, usize) {
+        Pic::fit_dims(self.w, self.h, max_w, max_h)
+    }
+
     pub(crate) fn push_pixels_fit(&self, cols: usize, rows: usize) {
         let Some(png) = &self.png else { return };
         replace_frame(self.id, png, cols, rows);
@@ -222,6 +250,85 @@ impl Pic {
 
     pub(crate) fn live_lines_fit(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
         self.paint_placeholders(cols, rows, width)
+    }
+
+    pub fn scaled_placement(&self, view_w: usize, view_h: usize, zoom: f32) -> (usize, usize) {
+        Pic::scaled_dims(self.w, self.h, view_w, view_h, zoom)
+    }
+
+    pub fn viewport_slice(
+        &self,
+        cols: usize,
+        rows: usize,
+        pan_x: usize,
+        y0: usize,
+        view_w: usize,
+        slice_h: usize,
+        cache: &mut Option<(usize, usize, Vec<u8>)>,
+    ) -> Vec<Line<'static>> {
+        let cols = cols.clamp(1, DIACRITICS.len());
+        let rows = rows.clamp(1, DIACRITICS.len());
+        let x0 = pan_x.min(cols.saturating_sub(view_w));
+        let x1 = (x0 + view_w).min(cols);
+        let y0 = y0.min(rows);
+        let y1 = (y0 + slice_h).min(rows);
+        let pad = " ".repeat(view_w.saturating_sub(cols) / 2);
+        if let Some(png) = &self.png {
+            show(self.id, png, cols, rows);
+            let fg = Color::Rgb((self.id >> 16) as u8, (self.id >> 8) as u8, self.id as u8);
+            return (y0..y1)
+                .map(|r| {
+                    let mut s = String::with_capacity((x1 - x0) * 10);
+                    for c in x0..x1 {
+                        s.push('\u{10EEEE}');
+                        s.push(DIACRITICS[r]);
+                        s.push(DIACRITICS[c]);
+                    }
+                    if pad.is_empty() {
+                        Line::from(Span::styled(s, Style::new().fg(fg)))
+                    } else {
+                        Line::from(vec![Span::raw(pad.clone()), Span::styled(s, Style::new().fg(fg))])
+                    }
+                })
+                .collect();
+        }
+        if cache.as_ref().is_none_or(|(cw, ch, _)| *cw != cols || *ch != rows) {
+            *cache = Some((cols, rows, self.resample(cols as u32, rows as u32 * 2)));
+        }
+        let px = &cache.as_ref().unwrap().2;
+        let at = |x: usize, y: usize| {
+            let i = (y * cols + x) * 3;
+            Color::Rgb(px[i], px[i + 1], px[i + 2])
+        };
+        (y0..y1)
+            .map(|r| {
+                let mut spans = Vec::with_capacity((x1 - x0) + 1);
+                if !pad.is_empty() {
+                    spans.push(Span::raw(pad.clone()));
+                }
+                for x in x0..x1 {
+                    let (top, low) = (at(x, r * 2), at(x, r * 2 + 1));
+                    spans.push(if top == low { Span::styled(" ", Style::new().bg(top)) } else { Span::styled("▀", Style::new().fg(top).bg(low)) });
+                }
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    pub fn viewport_lines(
+        &self,
+        cols: usize,
+        rows: usize,
+        pan_x: usize,
+        scroll_y: usize,
+        view_w: usize,
+        view_h: usize,
+        cache: &mut Option<(usize, usize, Vec<u8>)>,
+    ) -> Vec<Line<'static>> {
+        let cols = cols.clamp(1, DIACRITICS.len());
+        let rows = rows.clamp(1, DIACRITICS.len());
+        let y0 = scroll_y.min(rows.saturating_sub(view_h));
+        self.viewport_slice(cols, rows, pan_x, y0, view_w, view_h, cache)
     }
 
     fn paint_placeholders(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
@@ -498,5 +605,26 @@ mod tests {
         assert_eq!(aspect_from(800, 480, 100, 30), 2.0);
         assert_eq!(aspect_from(1000, 200, 100, 100), 1.0);
         assert_eq!(aspect_from(100, 1000, 100, 100), 4.0);
+    }
+
+    #[test]
+    fn zoomed_viewport_slices_and_clamps_kitty_and_block_images() {
+        let mut cache = None;
+        let id = allocate_id();
+        let p = kitty_frame(id, 800, 1000, vec![1, 2, 3]);
+        let (fc, fr) = p.scaled_placement(40, 20, 1.0);
+        assert!(fc <= 40 && fr <= 20);
+        let (zc, zr) = p.scaled_placement(40, 20, 2.0);
+        assert!(zc > fc && zr > fr);
+        let cropped = p.viewport_lines(zc, zr, 4, 3, 20, 10, &mut cache);
+        assert_eq!(cropped.len(), 10);
+        let first: Vec<char> = cropped[0].spans[0].content.chars().collect();
+        assert_eq!(first[..6], ['\u{10EEEE}', DIACRITICS[3], DIACRITICS[4], '\u{10EEEE}', DIACRITICS[3], DIACRITICS[5]]);
+
+        let rgba = vec![200u8; 8 * 8 * 4];
+        let b = Pic::from_rgba(8, 8, &rgba, [0, 0, 0]).unwrap();
+        let (bc, br) = b.scaled_placement(20, 10, 2.0);
+        let block_lines = b.viewport_lines(bc, br, 2, 1, 10, 5, &mut cache);
+        assert_eq!(block_lines.len(), 5);
     }
 }

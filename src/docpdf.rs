@@ -1245,13 +1245,461 @@ pub fn preview_page(path: &Path, index: usize) -> Result<(usize, usize, crate::p
     let index = index.min(pages - 1);
     let page = document.pages().get(index as PdfPageIndex).map_err(|e| e.to_string())?;
     let side = page.width().value.max(page.height().value);
-    let scale = (crate::pic::max_side() as f32 / side.max(1.0)).min(6.0);
+    let max_side = crate::pic::max_pdf_side();
+    let scale = (max_side as f32 / side.max(1.0)).min(6.0);
     let config = PdfRenderConfig::new().scale_page_by_factor(scale)
         .render_form_data(true).set_clear_color(PdfColor::WHITE);
     let bitmap = page.render_with_config(&config).map_err(|e| format!("Can't render page {} ({e})", index + 1))?;
-    let pic = crate::pic::Pic::from_rgba(bitmap.width() as u32, bitmap.height() as u32, &bitmap.as_rgba_bytes(), [255; 3])
+    let pic = crate::pic::Pic::from_rgba_at(bitmap.width() as u32, bitmap.height() as u32, &bitmap.as_rgba_bytes(), [255; 3], max_side)
         .ok_or_else(|| format!("Page {} returned an empty image", index + 1))?;
     Ok((index, pages, pic.for_terminal()))
+}
+
+fn run_tool(candidates: &[&str], args: &[&str]) -> Option<std::process::Output> {
+    for bin in candidates {
+        match std::process::Command::new(bin).args(args).output() {
+            Ok(out) => return Some(out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn poppler_preview_page(path: &Path, index: usize) -> Option<Result<(usize, usize, crate::pic::Pic), String>> {
+    let path_str = path.to_str()?;
+    let info = run_tool(&["pdfinfo", "/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"], &[path_str])?;
+    if !info.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&info.stdout);
+    let pages: usize = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Pages:")?.trim().parse().ok())?;
+    if pages == 0 {
+        return Some(Err("This PDF has no pages".into()));
+    }
+    let page = index.min(pages - 1);
+    let page_arg = (page + 1).to_string();
+    let dpi = if crate::pic::kitty() { "180" } else { "96" };
+    let ppm = run_tool(
+        &["pdftoppm", "/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm"],
+        &["-png", "-r", dpi, "-f", &page_arg, "-l", &page_arg, path_str],
+    )?;
+    if !ppm.status.success() || ppm.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&ppm.stderr).trim().to_string();
+        return Some(Err(if err.is_empty() {
+            format!("Can't render page {}", page + 1)
+        } else {
+            format!("Can't render PDF ({err})")
+        }));
+    }
+    Some(
+        crate::pic::Pic::decode_at(&ppm.stdout, [255; 3], crate::pic::max_pdf_side())
+            .map(|p| (page, pages, p.for_terminal()))
+            .ok_or_else(|| format!("Page {} returned an empty image", page + 1)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn pdfkit_preview_page(path: &Path, index: usize) -> Option<Result<(usize, usize, crate::pic::Pic), String>> {
+    const SCRIPT: &str = r#"
+import Foundation
+import PDFKit
+import AppKit
+let args = CommandLine.arguments
+guard args.count >= 4,
+      let doc = PDFDocument(url: URL(fileURLWithPath: args[1])) else {
+    FileHandle.standardError.write("Can't open PDF\n".data(using: .utf8)!)
+    exit(2)
+}
+let total = doc.pageCount
+guard total > 0 else {
+    FileHandle.standardError.write("This PDF has no pages\n".data(using: .utf8)!)
+    exit(3)
+}
+let req = Int(args[2]) ?? 0
+let maxSide = Double(args[3]) ?? 720.0
+let idx = min(max(req, 0), total - 1)
+guard let page = doc.page(at: idx) else {
+    exit(4)
+}
+let box = page.bounds(for: .cropBox)
+let rot = ((page.rotation % 360) + 360) % 360
+let bw = (rot == 90 || rot == 270) ? Double(box.height) : Double(box.width)
+let bh = (rot == 90 || rot == 270) ? Double(box.width) : Double(box.height)
+let scale = min(maxSide / max(bw, bh, 1.0), 4.0)
+let w = max(Int((bw * scale).rounded()), 1)
+let h = max(Int((bh * scale).rounded()), 1)
+let thumb = page.thumbnail(of: NSSize(width: w, height: h), for: .cropBox)
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+    exit(5)
+}
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = ctx
+NSColor.white.setFill()
+NSRect(x: 0, y: 0, width: w, height: h).fill()
+thumb.draw(in: NSRect(x: 0, y: 0, width: w, height: h))
+NSGraphicsContext.restoreGraphicsState()
+guard let png = rep.representation(using: .png, properties: [:]) else {
+    exit(6)
+}
+FileHandle.standardOutput.write("\(total)\n".data(using: .utf8)!)
+FileHandle.standardOutput.write(png)
+"#;
+    let path_str = path.to_str()?;
+    let idx_str = index.to_string();
+    let side = crate::pic::max_pdf_side();
+    let max_side = side.to_string();
+    let out = run_tool(&["/usr/bin/swift"], &["-e", SCRIPT, path_str, &idx_str, &max_side])?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return (!msg.is_empty()).then_some(Err(msg));
+    }
+    let nl = out.stdout.iter().position(|&b| b == b'\n')?;
+    let pages: usize = std::str::from_utf8(&out.stdout[..nl]).ok()?.trim().parse().ok()?;
+    if pages == 0 {
+        return Some(Err("This PDF has no pages".into()));
+    }
+    let page = index.min(pages - 1);
+    let png = &out.stdout[nl + 1..];
+    Some(
+        crate::pic::Pic::decode_at(png, [255; 3], side)
+            .map(|p| (page, pages, p.for_terminal()))
+            .ok_or_else(|| format!("Page {} returned an empty image", page + 1)),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pdfkit_preview_page(_path: &Path, _index: usize) -> Option<Result<(usize, usize, crate::pic::Pic), String>> {
+    None
+}
+
+pub fn local_preview_page(path: &Path, index: usize) -> Option<Result<(usize, usize, crate::pic::Pic), String>> {
+    poppler_preview_page(path, index).or_else(|| pdfkit_preview_page(path, index))
+}
+
+pub struct PdfOpen {
+    pub dims: Vec<(u32, u32)>,
+    pub page0: crate::pic::Pic,
+}
+
+fn pdfium_render_doc_page(document: &PdfDocument, index: usize) -> Result<crate::pic::Pic, String> {
+    let page = document.pages().get(index as PdfPageIndex).map_err(|e| e.to_string())?;
+    let side = page.width().value.max(page.height().value);
+    let max_side = crate::pic::max_pdf_side();
+    let scale = (max_side as f32 / side.max(1.0)).min(6.0);
+    let config = PdfRenderConfig::new()
+        .scale_page_by_factor(scale)
+        .render_form_data(true)
+        .set_clear_color(PdfColor::WHITE);
+    let bitmap = page.render_with_config(&config).map_err(|e| format!("Can't render page {} ({e})", index + 1))?;
+    crate::pic::Pic::from_rgba_at(bitmap.width() as u32, bitmap.height() as u32, &bitmap.as_rgba_bytes(), [255; 3], max_side)
+        .map(|p| p.for_terminal())
+        .ok_or_else(|| format!("Page {} returned an empty image", index + 1))
+}
+
+fn parse_pdfinfo_dims(text: &str) -> Option<(usize, Vec<(u32, u32)>)> {
+    let pages: usize = text.lines().find_map(|l| l.strip_prefix("Pages:")?.trim().parse().ok())?;
+    if pages == 0 {
+        return Some((0, Vec::new()));
+    }
+    let mut default_size = (612u32, 792u32);
+    if let Some(line) = text.lines().find(|l| l.starts_with("Page size:")) {
+        if let Some((w, h)) = parse_dims_pair(line.trim_start_matches("Page size:")) {
+            default_size = (w, h);
+        }
+    }
+    let mut dims = vec![default_size; pages];
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("Page") else { continue };
+        let Some((num_part, size_part)) = rest.split_once("size:") else { continue };
+        let Ok(n) = num_part.trim().parse::<usize>() else { continue };
+        if let Some(p) = n.checked_sub(1).filter(|&p| p < pages) {
+            if let Some(sz) = parse_dims_pair(size_part) {
+                dims[p] = sz;
+            }
+        }
+    }
+    Some((pages, dims))
+}
+
+fn parse_dims_pair(raw: &str) -> Option<(u32, u32)> {
+    let (left, right) = raw.split_once('x')?;
+    let w: f32 = left.split_whitespace().next()?.parse().ok()?;
+    let h: f32 = right.split_whitespace().next()?.parse().ok()?;
+    Some((w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+}
+
+fn poppler_render_single(path_str: &str, page: usize) -> Option<Result<crate::pic::Pic, String>> {
+    let page_arg = (page + 1).to_string();
+    let dpi = if crate::pic::kitty() { "180" } else { "96" };
+    let ppm = run_tool(
+        &["pdftoppm", "/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm"],
+        &["-png", "-r", dpi, "-f", &page_arg, "-l", &page_arg, path_str],
+    )?;
+    if !ppm.status.success() || ppm.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&ppm.stderr).trim().to_string();
+        return Some(Err(if err.is_empty() {
+            format!("Can't render page {}", page + 1)
+        } else {
+            format!("Can't render PDF ({err})")
+        }));
+    }
+    Some(
+        crate::pic::Pic::decode_at(&ppm.stdout, [255; 3], crate::pic::max_pdf_side())
+            .map(|p| p.for_terminal())
+            .ok_or_else(|| format!("Page {} returned an empty image", page + 1)),
+    )
+}
+
+fn poppler_open_book(path: &Path) -> Option<Result<PdfOpen, String>> {
+    let path_str = path.to_str()?;
+    let info = run_tool(&["pdfinfo", "/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"], &["-f", "1", "-l", "200", path_str])?;
+    if !info.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&info.stdout);
+    let (pages, dims) = parse_pdfinfo_dims(&text)?;
+    if pages == 0 {
+        return Some(Err("This PDF has no pages".into()));
+    }
+    let page0 = match poppler_render_single(path_str, 0)? {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(Ok(PdfOpen { dims, page0 }))
+}
+
+#[cfg(target_os = "macos")]
+fn pdfkit_open_book(path: &Path) -> Option<Result<PdfOpen, String>> {
+    const SCRIPT: &str = r#"
+import Foundation
+import PDFKit
+import AppKit
+let args = CommandLine.arguments
+guard args.count >= 3,
+      let doc = PDFDocument(url: URL(fileURLWithPath: args[1])) else {
+    FileHandle.standardError.write("Can't open PDF\n".data(using: .utf8)!)
+    exit(2)
+}
+let total = doc.pageCount
+guard total > 0 else {
+    FileHandle.standardError.write("This PDF has no pages\n".data(using: .utf8)!)
+    exit(3)
+}
+let maxSide = Double(args[2]) ?? 720.0
+var sizes: [String] = []
+sizes.reserveCapacity(total)
+for i in 0..<total {
+    if let p = doc.page(at: i) {
+        let box = p.bounds(for: .cropBox)
+        let rot = ((p.rotation % 360) + 360) % 360
+        let bw = (rot == 90 || rot == 270) ? Double(box.height) : Double(box.width)
+        let bh = (rot == 90 || rot == 270) ? Double(box.width) : Double(box.height)
+        sizes.append("\(max(Int(bw.rounded()), 1))x\(max(Int(bh.rounded()), 1))")
+    } else {
+        sizes.append("612x792")
+    }
+}
+guard let page = doc.page(at: 0) else { exit(4) }
+let box = page.bounds(for: .cropBox)
+let rot = ((page.rotation % 360) + 360) % 360
+let bw = (rot == 90 || rot == 270) ? Double(box.height) : Double(box.width)
+let bh = (rot == 90 || rot == 270) ? Double(box.width) : Double(box.height)
+let scale = min(maxSide / max(bw, bh, 1.0), 4.0)
+let w = max(Int((bw * scale).rounded()), 1)
+let h = max(Int((bh * scale).rounded()), 1)
+let thumb = page.thumbnail(of: NSSize(width: w, height: h), for: .cropBox)
+guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { exit(5) }
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = ctx
+NSColor.white.setFill()
+NSRect(x: 0, y: 0, width: w, height: h).fill()
+thumb.draw(in: NSRect(x: 0, y: 0, width: w, height: h))
+NSGraphicsContext.restoreGraphicsState()
+guard let png = rep.representation(using: .png, properties: [:]) else { exit(6) }
+FileHandle.standardOutput.write("\(sizes.joined(separator: ","))\n".data(using: .utf8)!)
+FileHandle.standardOutput.write(png)
+"#;
+    let path_str = path.to_str()?;
+    let side = crate::pic::max_pdf_side();
+    let max_side = side.to_string();
+    let out = run_tool(&["/usr/bin/swift"], &["-e", SCRIPT, path_str, &max_side])?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return (!msg.is_empty()).then_some(Err(msg));
+    }
+    let nl = out.stdout.iter().position(|&b| b == b'\n')?;
+    let header = std::str::from_utf8(&out.stdout[..nl]).ok()?;
+    let dims: Vec<(u32, u32)> = header
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let (w, h) = part.split_once('x').unwrap_or(("612", "792"));
+            (w.parse().unwrap_or(612), h.parse().unwrap_or(792))
+        })
+        .collect();
+    if dims.is_empty() {
+        return Some(Err("This PDF has no pages".into()));
+    }
+    let png = &out.stdout[nl + 1..];
+    let page0 = match crate::pic::Pic::decode_at(png, [255; 3], side)
+        .map(|p| p.for_terminal())
+        .ok_or_else(|| "Page 1 returned an empty image".to_string())
+    {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(Ok(PdfOpen { dims, page0 }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pdfkit_open_book(_path: &Path) -> Option<Result<PdfOpen, String>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn pdfkit_render_batch(path: &Path, pages: &[usize], emit: &mut impl FnMut(usize, Result<crate::pic::Pic, String>)) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    const SCRIPT: &str = r#"
+import Foundation
+import PDFKit
+import AppKit
+let args = CommandLine.arguments
+guard args.count >= 4,
+      let doc = PDFDocument(url: URL(fileURLWithPath: args[1])) else { exit(2) }
+let maxSide = Double(args[2]) ?? 720.0
+let indices = args[3].split(separator: ",").compactMap { Int($0) }
+for idx in indices {
+    guard let page = doc.page(at: idx) else { continue }
+    let box = page.bounds(for: .cropBox)
+    let rot = ((page.rotation % 360) + 360) % 360
+    let bw = (rot == 90 || rot == 270) ? Double(box.height) : Double(box.width)
+    let bh = (rot == 90 || rot == 270) ? Double(box.width) : Double(box.height)
+    let scale = min(maxSide / max(bw, bh, 1.0), 4.0)
+    let w = max(Int((bw * scale).rounded()), 1)
+    let h = max(Int((bh * scale).rounded()), 1)
+    let thumb = page.thumbnail(of: NSSize(width: w, height: h), for: .cropBox)
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { continue }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: w, height: h).fill()
+    thumb.draw(in: NSRect(x: 0, y: 0, width: w, height: h))
+    NSGraphicsContext.restoreGraphicsState()
+    guard let png = rep.representation(using: .png, properties: [:]) else { continue }
+    FileHandle.standardOutput.write("\(idx) \(png.count)\n".data(using: .utf8)!)
+    FileHandle.standardOutput.write(png)
+}
+"#;
+    let Some(path_str) = path.to_str() else { return false };
+    let side = crate::pic::max_pdf_side();
+    let max_side = side.to_string();
+    let idx_list = pages.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+    let Ok(mut child) = std::process::Command::new("/usr/bin/swift")
+        .args(["-e", SCRIPT, path_str, &max_side, &idx_list])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.wait();
+        return false;
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let trimmed = line.trim();
+        if let Some((idx_s, len_s)) = trimmed.split_once(' ')
+            && let (Ok(idx), Ok(len)) = (idx_s.parse::<usize>(), len_s.parse::<usize>())
+        {
+            let mut buf = vec![0u8; len];
+            if reader.read_exact(&mut buf).is_ok() {
+                let res = crate::pic::Pic::decode_at(&buf, [255; 3], side)
+                    .map(|p| p.for_terminal())
+                    .ok_or_else(|| format!("Page {} returned an empty image", idx + 1));
+                emit(idx, res);
+            }
+        }
+        line.clear();
+    }
+    let _ = child.wait();
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pdfkit_render_batch(_path: &Path, _pages: &[usize], _emit: &mut impl FnMut(usize, Result<crate::pic::Pic, String>)) -> bool {
+    false
+}
+
+pub fn preview_book(path: &Path) -> Result<PdfOpen, String> {
+    if crate::pdfium::installed() {
+        let engine = crate::pdfium::engine()?;
+        let document = engine
+            .load_pdf_from_file(path, None)
+            .map_err(|e| format!("Can't open PDF ({e}); it may be encrypted or damaged"))?;
+        let pages = document.pages().len().max(0) as usize;
+        if pages == 0 {
+            return Err("This PDF has no pages".into());
+        }
+        let dims: Vec<(u32, u32)> = (0..pages)
+            .map(|i| {
+                document
+                    .pages()
+                    .get(i as PdfPageIndex)
+                    .map(|p| (p.width().value.round().max(1.0) as u32, p.height().value.round().max(1.0) as u32))
+                    .unwrap_or((612, 792))
+            })
+            .collect();
+        let page0 = pdfium_render_doc_page(&document, 0)?;
+        return Ok(PdfOpen { dims, page0 });
+    }
+    if let Some(res) = poppler_open_book(path).or_else(|| pdfkit_open_book(path)) {
+        return res;
+    }
+    Err(crate::pdfium::MISSING.into())
+}
+
+pub fn render_pages_batch(path: &Path, pages: &[usize], mut emit: impl FnMut(usize, Result<crate::pic::Pic, String>)) {
+    if pages.is_empty() {
+        return;
+    }
+    if crate::pdfium::installed()
+        && let Ok(engine) = crate::pdfium::engine()
+        && let Ok(document) = engine.load_pdf_from_file(path, None)
+    {
+        for &idx in pages {
+            emit(idx, pdfium_render_doc_page(&document, idx));
+        }
+        return;
+    }
+    if let Some(path_str) = path.to_str()
+        && let Some(first_res) = poppler_render_single(path_str, pages[0])
+    {
+        emit(pages[0], first_res);
+        for &idx in &pages[1..] {
+            if let Some(res) = poppler_render_single(path_str, idx) {
+                emit(idx, res);
+            }
+        }
+        return;
+    }
+    let _ = pdfkit_render_batch(path, pages, &mut emit);
 }
 
 /// An open PDF: its typography is learned up front, pages are read on demand.
@@ -1361,12 +1809,46 @@ fn first_heading(md: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_heading;
+    use super::{first_heading, local_preview_page};
 
     #[test]
     fn title_is_the_top_heading_not_the_arxiv_stamp() {
         let md = "### Provided proper attribution is provided, Google grants permission\n\n## Attention Is All You Need\n\ntext\n\n# arXiv:1706.03762v7 [cs.CL] 2 Aug 2023";
         assert_eq!(first_heading(md).as_deref(), Some("Attention Is All You Need"));
         assert_eq!(first_heading("plain text only"), None);
+    }
+
+    #[test]
+    fn local_preview_page_renders_pages_without_pdfium() {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.pdf");
+        let stream = "0.2 0.4 0.8 rg 0 0 200 100 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{obj}\nendobj", i + 1).unwrap();
+        }
+        let xref = pdf.len();
+        writeln!(pdf, "xref\n0 {}\n0000000000 65535 f ", offsets.len() + 1).unwrap();
+        for byte in offsets {
+            writeln!(pdf, "{byte:010} 00000 n ").unwrap();
+        }
+        writeln!(pdf, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).unwrap();
+        std::fs::write(&path, pdf).unwrap();
+
+        if let Some(res) = local_preview_page(&path, 1) {
+            let (index, pages, pic) = res.expect("local pdf render should succeed");
+            assert_eq!((index, pages), (1, 2));
+            assert!(pic.w > 0 && pic.h > 0);
+        }
     }
 }

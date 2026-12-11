@@ -4796,13 +4796,21 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             files.preview_area = Some(page);
             draw_file_picture(buf, page, picture, &mut files.preview_top);
         }
+        Some(Ok(Preview::PdfDoc(_))) => {}
         Some(Ok(Preview::PdfNeedsEngine { installing })) => {
-            let label = if *installing { "Installing PDFium…" } else { "Install PDFium (~4 MB)" };
-            buf.set_string(view.x + 1, view.y, fit(label, view.width as usize - 2), plain.fg(pal.beacon));
-            if !*installing {
-                app.hits.push((Rect::new(view.x + 1, view.y, (label.width() as u16).min(view.width - 2), 1), Hit::FilePdfInstall));
+            let label = if *installing { " Installing PDFium… " } else { " Install PDFium (~4 MB) " };
+            let btn_st = if *installing {
+                plain.fg(pal.dim)
+            } else {
+                Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+            };
+            let max_w = view.width.saturating_sub(2) as usize;
+            let shown = fit(label, max_w);
+            buf.set_string(view.x + 1, view.y, &shown, btn_st);
+            if !*installing && max_w > 0 {
+                app.hits.push((Rect::new(view.x + 1, view.y, shown.width() as u16, 1), Hit::FilePdfInstall));
                 if view.height > 1 {
-                    buf.set_string(view.x + 1, view.y + 1, fit("One-time download to view PDFs", view.width as usize - 2), plain.fg(pal.dim));
+                    buf.set_string(view.x + 1, view.y + 1, fit("Click or press Enter · one-time download to view PDFs", max_w), plain.fg(pal.dim));
                 }
             }
         }
@@ -4823,6 +4831,171 @@ fn draw_file_picture(buf: &mut Buffer, r: Rect, picture: &mut crate::explorer::P
     *top = (*top).min(lines.len().saturating_sub(r.height as usize));
     for (n, line) in lines.iter().skip(*top).take(r.height as usize).enumerate() {
         buf.set_line(r.x, r.y + n as u16, line, r.width);
+    }
+}
+
+fn draw_zoomed_picture(
+    buf: &mut Buffer,
+    r: Rect,
+    picture: &mut crate::explorer::Picture,
+    zoom: f32,
+    pan_x: &mut usize,
+    scroll_y: &mut usize,
+    shown_pan_x: &mut f32,
+    shown_scroll: &mut f32,
+    max_pan: &mut (usize, usize),
+) {
+    if r.height == 0 || r.width == 0 {
+        *max_pan = (0, 0);
+        return;
+    }
+    let vw = r.width as usize;
+    let vh = r.height as usize;
+    let (_, cols, rows) = picture.zoomed_lines(r.width, r.height, zoom, 0, 0);
+    let mx = cols.saturating_sub(vw);
+    let my = rows.saturating_sub(vh);
+    *max_pan = (mx, my);
+    *pan_x = (*pan_x).min(mx);
+    *scroll_y = (*scroll_y).min(my);
+    *shown_pan_x = (*shown_pan_x).clamp(0.0, mx as f32);
+    *shown_scroll = (*shown_scroll).clamp(0.0, my as f32);
+    let x0 = (*shown_pan_x).round() as usize;
+    let y0 = (*shown_scroll).round() as usize;
+    let (lines, _, _) = picture.zoomed_lines(r.width, r.height, zoom, x0, y0);
+    let top_y = r.y + r.height.saturating_sub(lines.len() as u16) / 2;
+    for (n, line) in lines.iter().take(r.height as usize).enumerate() {
+        buf.set_line(r.x, top_y + n as u16, line, r.width);
+    }
+}
+
+fn draw_pdf_bar(
+    buf: &mut Buffer,
+    view: Rect,
+    header: Style,
+    index: usize,
+    pages: usize,
+    pdf_zoom: f32,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    let zoom_pct = (pdf_zoom * 100.0).round() as u16;
+    let pct_label = format!(" {zoom_pct}% ");
+    let pct_w = pct_label.width() as u16;
+    buf.set_style(Rect::new(view.x, view.y, view.width, 1), header);
+    let mut right_edge = view.right().saturating_sub(3);
+    if view.width >= 6 {
+        for (enabled, x, arrow, delta) in [
+            (index > 0, view.x, " ‹ ", -1),
+            (index + 1 < pages, view.right().saturating_sub(3), " › ", 1),
+        ] {
+            buf.set_string(x, view.y, arrow, header.fg(if enabled { pal.beacon } else { pal.dim }));
+            if enabled {
+                hits.push((Rect::new(x, view.y, 3, 1), Hit::FilePdfPage(delta)));
+            }
+        }
+    }
+    let zoom_w = 3 + pct_w + 3;
+    if view.width >= 16 + zoom_w {
+        let zx = right_edge.saturating_sub(zoom_w);
+        let out_st = header.fg(if pdf_zoom > 0.26 { pal.ink } else { pal.dim });
+        let pct_st = header.fg(if (pdf_zoom - 1.0).abs() >= 0.01 { pal.beacon } else { pal.ink });
+        let in_st = header.fg(if pdf_zoom < 3.99 { pal.ink } else { pal.dim });
+        buf.set_string(zx, view.y, " − ", out_st);
+        hits.push((Rect::new(zx, view.y, 3, 1), Hit::FilePdfZoom(-1)));
+        buf.set_string(zx + 3, view.y, &pct_label, pct_st);
+        hits.push((Rect::new(zx + 3, view.y, pct_w, 1), Hit::FilePdfZoom(0)));
+        buf.set_string(zx + 3 + pct_w, view.y, " + ", in_st);
+        hits.push((Rect::new(zx + 3 + pct_w, view.y, 3, 1), Hit::FilePdfZoom(1)));
+        right_edge = zx;
+    }
+    let label_x = view.x + if view.width >= 6 { 4 } else { 1 };
+    let label_w = right_edge.saturating_sub(label_x + 1) as usize;
+    let label = format!("Page {}/{}", index + 1, pages);
+    buf.set_string(label_x, view.y, fit(&label, label_w), header);
+}
+
+fn draw_pdf_book(
+    buf: &mut Buffer,
+    r: Rect,
+    book: &mut crate::explorer::PdfBook,
+    zoom: f32,
+    pan_x: &mut usize,
+    scroll_y: &mut usize,
+    shown_pan_x: &mut f32,
+    shown_scroll: &mut f32,
+    max_pan: &mut (usize, usize),
+    pal: &Pal,
+) {
+    if r.height == 0 || r.width == 0 || book.dims.is_empty() {
+        *max_pan = (0, 0);
+        return;
+    }
+    let (layout, total_h, doc_w) = book.layout(r.width, r.height, zoom);
+    let vw = r.width as usize;
+    let vh = r.height as usize;
+    let mx = doc_w.saturating_sub(vw);
+    let my = total_h.saturating_sub(vh);
+    *max_pan = (mx, my);
+    *pan_x = (*pan_x).min(mx);
+    *scroll_y = (*scroll_y).min(my);
+    *shown_pan_x = (*shown_pan_x).clamp(0.0, mx as f32);
+    *shown_scroll = (*shown_scroll).clamp(0.0, my as f32);
+    let x0 = (*shown_pan_x).round() as usize;
+    let y0 = (*shown_scroll).round() as usize;
+    let mid = y0 + vh / 2;
+    book.current_page = layout
+        .iter()
+        .enumerate()
+        .find(|&(_, &(ys, _, rh))| mid < ys + rh + 1)
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| book.pages().saturating_sub(1));
+    let base_y = r.y + r.height.saturating_sub(total_h as u16) / 2;
+    let view_end = y0 + vh;
+    let gap_st = Style::new().bg(pal.ground).fg(pal.haze);
+    let box_st = Style::new().bg(pal.wall).fg(pal.dim);
+    for (idx, &(ys, cols, rows)) in layout.iter().enumerate() {
+        if ys >= view_end {
+            break;
+        }
+        if ys + rows > y0 {
+            let vis_start = ys.max(y0);
+            let vis_end = (ys + rows).min(view_end);
+            let view_off = (vis_start - y0) as u16;
+            let local_y0 = vis_start - ys;
+            let slice_h = (vis_end - vis_start) as u16;
+            if let Some(pic) = &mut book.pictures[idx] {
+                let lines = pic.zoomed_slice(cols, rows, x0, local_y0, r.width, slice_h);
+                for (n, line) in lines.iter().enumerate() {
+                    buf.set_line(r.x, base_y + view_off + n as u16, line, r.width);
+                }
+            } else {
+                let box_w = cols.min(vw) as u16;
+                let pad_x = r.width.saturating_sub(box_w) / 2;
+                let mid_local = rows / 2;
+                let msg = book
+                    .errors
+                    .get(&idx)
+                    .map(|e| format!("Page {}: {}", idx + 1, one_line(e, 60)))
+                    .unwrap_or_else(|| format!("Page {}…", idx + 1));
+                for dy in 0..slice_h {
+                    let y = base_y + view_off + dy;
+                    buf.set_style(Rect::new(r.x + pad_x, y, box_w, 1), box_st);
+                    if local_y0 + dy as usize == mid_local && box_w > 4 {
+                        let shown = fit(&msg, box_w.saturating_sub(2) as usize);
+                        let tx = r.x + pad_x + box_w.saturating_sub(shown.width() as u16) / 2;
+                        buf.set_string(tx, y, shown, box_st);
+                    }
+                }
+            }
+        }
+        let gap_y = ys + rows;
+        if idx + 1 < book.pages() && gap_y >= y0 && gap_y < view_end {
+            let y = base_y + (gap_y - y0) as u16;
+            let sep = format!("── page {} ──", idx + 2);
+            let shown = fit(&sep, r.width as usize);
+            let sx = r.x + r.width.saturating_sub(shown.width() as u16) / 2;
+            buf.set_string(sx, y, shown, gap_st);
+        }
     }
 }
 
@@ -5101,6 +5274,9 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     let title_w = right_x.saturating_sub(r.x + 2) as usize;
     buf.set_string(r.x + 1, r.y, fit(&title, title_w), header.add_modifier(Modifier::BOLD));
+    if right_x > r.x {
+        app.hits.push((Rect::new(r.x, r.y, right_x - r.x, 1), Hit::FileSideFocus));
+    }
 
     let view = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
     sf.area = Some(view);
@@ -5151,30 +5327,53 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         Some(Ok(Preview::Video(play))) => {
             draw_file_video(buf, view, play, &mut app.hits, pal);
         }
-        Some(Ok(Preview::Pdf { index, pages, picture })) => {
-            let label = format!("Page {}/{}", *index + 1, *pages);
-            buf.set_style(Rect::new(view.x, view.y, view.width, 1), header);
-            buf.set_string(view.x + 4, view.y, fit(&label, view.width as usize - 8), header);
-            for (enabled, x, arrow, delta) in [
-                (*index > 0, view.x, " ‹ ", -1),
-                (*index + 1 < *pages, view.right() - 3, " › ", 1),
-            ] {
-                buf.set_string(x, view.y, arrow, header.fg(if enabled { pal.beacon } else { pal.dim }));
-                if enabled {
-                    app.hits.push((Rect::new(x, view.y, 3, 1), Hit::FilePdfPage(delta)));
-                }
-            }
-            let page = Rect::new(view.x, view.y + 1, view.width, view.height - 1);
+        Some(Ok(Preview::PdfDoc(book))) => {
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
             sf.area = Some(page);
-            draw_file_picture(buf, page, picture, &mut sf.scroll);
+            draw_pdf_book(
+                buf,
+                page,
+                book,
+                sf.pdf_zoom,
+                &mut sf.pan_x,
+                &mut sf.scroll,
+                &mut sf.shown_pan_x,
+                &mut sf.shown_scroll,
+                &mut sf.pdf_max_pan,
+                pal,
+            );
+            draw_pdf_bar(buf, view, header, book.current_page, book.pages(), sf.pdf_zoom, &mut app.hits, pal);
+        }
+        Some(Ok(Preview::Pdf { index, pages, picture })) => {
+            draw_pdf_bar(buf, view, header, *index, *pages, sf.pdf_zoom, &mut app.hits, pal);
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
+            sf.area = Some(page);
+            draw_zoomed_picture(
+                buf,
+                page,
+                picture,
+                sf.pdf_zoom,
+                &mut sf.pan_x,
+                &mut sf.scroll,
+                &mut sf.shown_pan_x,
+                &mut sf.shown_scroll,
+                &mut sf.pdf_max_pan,
+            );
         }
         Some(Ok(Preview::PdfNeedsEngine { installing })) => {
-            let label = if *installing { "Installing PDFium…" } else { "Install PDFium (~4 MB)" };
-            buf.set_string(view.x + 1, view.y, fit(label, view.width as usize - 2), plain.fg(pal.beacon));
-            if !*installing {
-                app.hits.push((Rect::new(view.x + 1, view.y, (label.width() as u16).min(view.width - 2), 1), Hit::FilePdfInstall));
+            let label = if *installing { " Installing PDFium… " } else { " Install PDFium (~4 MB) " };
+            let btn_st = if *installing {
+                plain.fg(pal.dim)
+            } else {
+                Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+            };
+            let max_w = view.width.saturating_sub(2) as usize;
+            let shown = fit(label, max_w);
+            buf.set_string(view.x + 1, view.y, &shown, btn_st);
+            if !*installing && max_w > 0 {
+                app.hits.push((Rect::new(view.x + 1, view.y, shown.width() as u16, 1), Hit::FilePdfInstall));
                 if view.height > 1 {
-                    buf.set_string(view.x + 1, view.y + 1, fit("One-time download to view PDFs", view.width as usize - 2), plain.fg(pal.dim));
+                    buf.set_string(view.x + 1, view.y + 1, fit("Click or press Enter · one-time download to view PDFs", max_w), plain.fg(pal.dim));
                 }
             }
         }
@@ -7185,11 +7384,21 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
             ];
         }
         View::File => {
-            left = vec![
-                ("←", "Back", key(KeyCode::Esc, none)),
-                ("✎", "Edit", Hit::FileSideEdit),
-                ("↗", "Open", Hit::FileSideExternal),
-            ];
+            if app.side_file.as_ref().is_some_and(crate::app::SideFile::preview_is_pdf) {
+                left = vec![
+                    ("←", "Back", key(KeyCode::Esc, none)),
+                    ("+", "Zoom in", Hit::FilePdfZoom(1)),
+                    ("−", "Zoom out", Hit::FilePdfZoom(-1)),
+                    ("0", "Fit", Hit::FilePdfZoom(0)),
+                    ("↗", "Open", Hit::FileSideExternal),
+                ];
+            } else {
+                left = vec![
+                    ("←", "Back", key(KeyCode::Esc, none)),
+                    ("✎", "Edit", Hit::FileSideEdit),
+                    ("↗", "Open", Hit::FileSideExternal),
+                ];
+            }
         }
         View::Usage { .. } => {
             left = vec![
@@ -10308,6 +10517,174 @@ index 111..222 100644
         app.flash = None;
         app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
         assert!(app.flash.as_ref().is_some_and(|(s, _)| s.starts_with("copied ")), "{:?}", app.flash);
+    }
+
+    #[tokio::test]
+    async fn clicking_pdf_file_opens_in_side_panel_and_pages() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("notes.pdf");
+        let stream = "0.2 0.4 0.8 rg 0 0 200 100 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{obj}\nendobj", i + 1).unwrap();
+        }
+        let xref = pdf.len();
+        writeln!(pdf, "xref\n0 {}\n0000000000 65535 f ", offsets.len() + 1).unwrap();
+        for byte in offsets {
+            writeln!(pdf, "{byte:010} 00000 n ").unwrap();
+        }
+        writeln!(pdf, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).unwrap();
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "PDF Chat".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::Assistant("Open `notes.pdf` here.".into())], true));
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let file_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatFile { text, .. } if text == "notes.pdf").then_some(*r))
+            .expect("pdf chat file hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file_rect.x,
+            row: file_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: file_rect.x,
+            row: file_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::File));
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("side pdf load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let rendered: String = {
+            let area = app.side_file.as_ref().and_then(|sf| sf.area).expect("pdf page area");
+            let buf = terminal.backend().buffer();
+            (area.y.saturating_sub(1)..area.bottom())
+                .map(|y| (area.x..area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if matches!(app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()), Some(Ok(crate::explorer::Preview::PdfDoc(_)))) {
+            assert!(rendered.contains("Page 1/2"), "{rendered}");
+            assert!(rendered.contains("100%"), "{rendered}");
+
+            let msg2 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::SideFilePdfPage { page: 1, .. }) {
+                        return m;
+                    }
+                }
+            }).await.expect("side pdf prefetch page 2");
+            app.on_msg(msg2);
+            if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()) {
+                assert!(book.pictures[1].is_some(), "page 2 should be pre-rendered in cache");
+            }
+
+            let zoom_in = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FilePdfZoom(1)).then_some(*r)).expect("pdf zoom in hit");
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: zoom_in.x,
+                row: zoom_in.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let sf = app.side_file.as_ref().unwrap();
+            assert!((sf.pdf_zoom - 1.5).abs() < 0.01, "zoom={}", sf.pdf_zoom);
+            assert!(sf.pdf_max_pan.0 > 0 || sf.pdf_max_pan.1 > 0, "{:?}", sf.pdf_max_pan);
+
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert!((app.side_file.as_ref().unwrap().pdf_zoom - 0.75).abs() < 0.01);
+
+            let zoom_reset = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FilePdfZoom(0)).then_some(*r)).expect("pdf zoom reset hit");
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: zoom_reset.x,
+                row: zoom_reset.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert!((app.side_file.as_ref().unwrap().pdf_zoom - 1.0).abs() < 0.01);
+
+            let area = app.side_file.as_ref().and_then(|sf| sf.area).unwrap();
+            for _ in 0..20 {
+                app.on_event(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: area.x + 2,
+                    row: area.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            }
+            for _ in 0..80 {
+                app.on_tick();
+            }
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()) {
+                assert_eq!(book.current_page, 1);
+            }
+        } else {
+            assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FilePdfInstall)));
+        }
     }
 }
 
