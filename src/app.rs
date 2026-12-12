@@ -56,6 +56,8 @@ pub enum Hit {
     FileEntry(PathBuf),
     FileRefresh,
     FileClosePreview,
+    FileCopyContents(PathBuf),
+    FileOptions(PathBuf),
     FilePdfPage(isize),
     FilePdfZoom(i8),
     FilePdfInstall,
@@ -440,6 +442,8 @@ pub struct Thread {
     pub draft: String,
     pub draft_cur: usize,
     pub draft_attach: Vec<String>,
+    /// File tab and dock membership while this chat is in the background.
+    parked_file: Option<(Box<SideFile>, bool)>,
     /// The agent's own checklist, latest version.
     pub plan: Vec<(String, u8)>,
     /// Commands the agent left running: (key to stop it, command, since).
@@ -488,7 +492,7 @@ impl Thread {
         Thread {
             hero: false, glide_at: None,
             open: Default::default(), open_all: false, fold_sig: Vec::new(),
-            generation: 0, handoff: None,
+            generation: 0, handoff: None, parked_file: None,
             meta,
             turns: blocks.iter().filter(|b| matches!(b, Block::User(_))).count(),
             blocks,
@@ -954,6 +958,7 @@ pub struct RoomMenu {
 }
 
 pub struct FileMenu {
+    room: Option<ThreadId>,
     pub path: PathBuf,
     pub line: Option<usize>,
     pub x: u16,
@@ -969,11 +974,12 @@ pub fn file_menu_actions(is_dir: bool) -> &'static [(&'static str, char, &'stati
     } else {
         "Show in folder"
     };
-    const FILE_ACTS: [(&str, char, &str); 5] = [
+    const FILE_ACTS: [(&str, char, &str); 6] = [
         (REVEAL_LABEL, 'r', "reveal"),
         ("Open in side panel", 's', "side"),
         ("Open full screen", 'f', "full"),
         ("Open externally", 'o', "open"),
+        ("Copy contents", 'y', "contents"),
         ("Copy path", 'c', "copy"),
     ];
     const DIR_ACTS: [(&str, char, &str); 3] = [
@@ -1143,6 +1149,7 @@ impl Drop for OpenDoc {
 }
 
 pub struct SideFile {
+    owner: Option<ThreadId>,
     pub path: PathBuf,
     pub rel: String,
     pub preview: Option<Result<crate::explorer::Preview, String>>,
@@ -3064,6 +3071,7 @@ impl App {
         self.side_file_serial += 1;
         let serial = self.side_file_serial;
         self.side_file = Some(SideFile {
+            owner: self.focused().map(|t| t.meta.id),
             path: path.clone(),
             rel,
             preview: None,
@@ -3088,6 +3096,37 @@ impl App {
             serial,
         });
         self.spawn_side_file_load(serial, path, 0);
+    }
+
+    fn sync_file_tab(&mut self) {
+        let owner = self.focused().map(|t| t.meta.id);
+        if self.side_file.as_ref().is_some_and(|sf| sf.owner != owner) {
+            let file = self.side_file.take().unwrap();
+            let docked = self.dock_tabs.contains(&DockTab::File);
+            self.dock_tabs.retain(|tab| *tab != DockTab::File);
+            self.dock_at = self.dock_at.min(self.dock_tabs.len().saturating_sub(1));
+            if let Some(i) = file.owner.and_then(|id| self.idx(id)) {
+                self.threads[i].parked_file = Some((Box::new(file), docked));
+            }
+            self.pdf_drag = None;
+            self.file_menu = None;
+            if matches!(self.view, View::File) {
+                self.view = View::Chat;
+            }
+        }
+        if let Some((file, docked)) = self.threads.get_mut(self.focus).and_then(|t| t.parked_file.take()) {
+            self.side_file = Some(*file);
+            if docked {
+                self.note_dock(DockTab::File);
+            }
+            self.spawn_side_file_pdf_prefetch();
+        }
+    }
+
+    fn file_by_serial(&mut self, serial: u64) -> Option<&mut SideFile> {
+        self.side_file.iter_mut().chain(
+            self.threads.iter_mut().filter_map(|t| t.parked_file.as_mut().map(|(file, _)| file.as_mut()))
+        ).find(|sf| sf.serial == serial)
     }
 
     fn spawn_side_file_load(&self, serial: u64, path: PathBuf, page: usize) {
@@ -3142,6 +3181,9 @@ impl App {
             return;
         }
         if let Some((path, target_line)) = self.resolve_file_ref(room, &url) {
+            if room != self.focus {
+                self.set_focus(room);
+            }
             self.open_file_side(path, target_line);
         } else {
             self.say(format!("file not found: {url}"));
@@ -3150,6 +3192,9 @@ impl App {
 
     fn open_chat_file(&mut self, room: usize, text: &str) {
         if let Some((path, target_line)) = self.resolve_file_ref(room, text) {
+            if room != self.focus {
+                self.set_focus(room);
+            }
             self.open_file_side(path, target_line);
         }
     }
@@ -6444,8 +6489,13 @@ impl App {
                     }
                 }
             }
+            Msg::FileContents(Ok(text)) => {
+                copy_text(&text);
+                self.say("copied file contents");
+            }
+            Msg::FileContents(Err(e)) => self.say(format!("couldn't copy file contents: {e}")),
             Msg::SideFile(serial, result) => {
-                if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.serial == serial) {
+                if let Some(sf) = self.file_by_serial(serial) {
                     sf.layout = None;
                     sf.edit = None;
                     sf.dirty = false;
@@ -6484,7 +6534,7 @@ impl App {
                 }
             }
             Msg::SideFilePdfPage { serial, page, result } => {
-                if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.serial == serial)
+                if let Some(sf) = self.file_by_serial(serial)
                     && let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview
                 {
                     book.loading.remove(&page);
@@ -7349,6 +7399,8 @@ impl App {
             || !t.procs.is_empty()
             || !t.approvals.is_empty()
             || t.renamed
+            || t.parked_file.is_some()
+            || self.side_file.as_ref().is_some_and(|sf| sf.owner == Some(t.meta.id))
             || t.meta.drive.is_some()
             || t.meta.standing.is_some()
             || t.handoff.is_some()
@@ -7387,6 +7439,7 @@ impl App {
             self.focus -= 1;
         } else if self.focus == root {
             self.focus = self.top().last().copied().unwrap_or(0);
+            self.sync_file_tab();
         }
     }
 
@@ -7455,6 +7508,7 @@ impl App {
             }
             let i = self.idx(id).unwrap_or(0);
             self.focus = i;
+            self.sync_file_tab();
             if changed {
                 self.side_scroll = None;
                 self.unstash(i);
@@ -7758,6 +7812,7 @@ impl App {
         }
         // Stay where you were; if that was the room that went, land on the next newest.
         self.focus = keep.and_then(|k| self.idx(k)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.sync_file_tab();
         self.view = View::Chat;
         if self.threads.is_empty() {
             self.welcome = true;
@@ -7800,6 +7855,7 @@ impl App {
             self.close_panel();
         }
         self.focus = parent.and_then(|p| self.idx(p)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.sync_file_tab();
         self.view = View::Chat;
         if self.threads.is_empty() {
             self.welcome = true;
@@ -7950,6 +8006,14 @@ impl App {
         self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
     }
 
+    fn copy_file_contents(&mut self, path: PathBuf) {
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            let result = crate::explorer::contents_to_copy(&path);
+            let _ = out.send(Msg::FileContents(result));
+        });
+    }
+
     pub fn reveal_in_finder(&mut self, path: &Path) {
         let (prog, args) = reveal_command(path);
         let ok = std::process::Command::new(prog)
@@ -7970,7 +8034,7 @@ impl App {
                 continue;
             }
             match h {
-                Hit::FileEntry(p) | Hit::FileSideOpen(p) | Hit::FileSideOpenFull(p) => {
+                Hit::FileEntry(p) | Hit::FileSideOpen(p) | Hit::FileSideOpenFull(p) | Hit::FileOptions(p) | Hit::FileCopyContents(p) => {
                     return Some((p.clone(), None));
                 }
                 Hit::ChatFile { room, text } => {
@@ -8059,8 +8123,14 @@ impl App {
         let Some(m) = self.file_menu.take() else { return };
         let acts = file_menu_actions(m.path.is_dir());
         let Some(&(_, _, what)) = acts.get(k) else { return };
+        if matches!(what, "side" | "full")
+            && let Some(i) = m.room.and_then(|id| self.idx(id)).filter(|&i| i != self.focus)
+        {
+            self.set_focus(i);
+        }
         match what {
             "reveal" => self.reveal_in_finder(&m.path),
+            "contents" => self.copy_file_contents(m.path),
             "side" => self.open_file_side(m.path, m.line),
             "full" => self.open_file_mode(m.path, m.line, true),
             "open" => self.open_external_path(&m.path),
@@ -11130,7 +11200,9 @@ impl App {
                             self.room_menu = None;
                             self.branch_menu = None;
                             self.branches_dropdown = None;
-                            self.file_menu = Some(FileMenu { path, line, x: m.column, y: m.row, sel: 0 });
+                            let room = self.panes.iter().find(|(r, _)| hit(r))
+                                .and_then(|(_, i)| self.threads.get(*i)).map(|t| t.meta.id);
+                            self.file_menu = Some(FileMenu { room, path, line, x: m.column, y: m.row, sel: 0 });
                             self.dirty = true;
                             return;
                         }
@@ -13656,6 +13728,10 @@ impl App {
             Hit::FileEntry(path) => self.open_file_preview(path),
             Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
             Hit::FileClosePreview => self.explorer.close_preview(),
+            Hit::FileCopyContents(path) => self.copy_file_contents(path),
+            Hit::FileOptions(path) => {
+                self.file_menu = Some(FileMenu { room: None, path, line: None, x: col, y: row, sel: 0 });
+            }
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
             Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
             Hit::FilePdfZoom(delta) if matches!(self.view, View::File) => self.side_file_zoom(delta),
@@ -13731,6 +13807,10 @@ impl App {
                 }
             }
             Hit::FileSideClose => {
+                if self.side_file.as_ref().is_some_and(|sf| sf.dirty || sf.is_editing()) {
+                    self.say("Save or cancel your edit before closing the file");
+                    return;
+                }
                 self.side_file = None;
                 self.dock_tabs.retain(|t| *t != DockTab::File);
                 if matches!(self.view, View::File) {
@@ -15389,6 +15469,44 @@ mod tests {
         // No list yet: a Claude family and version becomes its id.
         app.catalog.clear();
         assert_eq!(app.resolve_model(&Kind::Claude, "Sonnet 5.5").unwrap(), "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn opened_file_tab_belongs_to_its_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path().to_owned());
+        for id in [1, 2] {
+            app.threads.push(Thread::new(test_meta(id, "room", None, None), vec![Block::User("hello".into())], true));
+        }
+        let path = dir.path().join("original.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        app.open_file_side(path.clone(), None);
+        app.set_focus(1);
+        assert!(app.side_file.is_none());
+        assert!(!app.dock_tabs.contains(&DockTab::File));
+        assert!(matches!(app.view, View::Chat));
+
+        // A preview that completes after switching still belongs to its original tab.
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "other\n").unwrap();
+        app.open_file_mode(other.clone(), None, true);
+        app.set_focus(0);
+        assert_eq!(app.side_file.as_ref().unwrap().path, path);
+        assert!(app.dock_tabs.contains(&DockTab::File));
+        app.side_file_enter_edit();
+        app.side_file_paste("draft ");
+        app.set_focus(1);
+        assert_eq!(app.side_file.as_ref().unwrap().path, other);
+        app.click(Hit::FileSideClose, 0, 0);
+        app.set_focus(0);
+        let sf = app.side_file.as_ref().unwrap();
+        assert_eq!(sf.edit.as_ref().unwrap().lines, ["draft original"]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+        app.set_focus(1);
+        assert!(app.side_file.is_none());
     }
 
     #[test]

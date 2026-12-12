@@ -1266,6 +1266,33 @@ fn run_tool(candidates: &[&str], args: &[&str]) -> Option<std::process::Output> 
     None
 }
 
+pub fn copyable_text(path: &Path) -> Result<String, String> {
+    if let Ok(engine) = crate::pdfium::engine() {
+        let doc = engine.load_pdf_from_file(path, None).map_err(|e| e.to_string())?;
+        let mut pages = Vec::new();
+        for i in 0..doc.pages().len() {
+            let page = doc.pages().get(i).map_err(|e| e.to_string())?;
+            pages.push(page.text().map_err(|e| e.to_string())?.all());
+        }
+        return Ok(pages.join("\n\n"));
+    }
+    let path = path.to_str().ok_or("PDF path isn't UTF-8")?;
+    let out = run_tool(&["pdftotext", "/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"],
+        &["-enc", "UTF-8", "-nopgbrk", path, "-"]);
+    #[cfg(target_os = "macos")]
+    let out = out.or_else(|| run_tool(&["/usr/bin/swift"], &["-e", r#"
+import Foundation
+import PDFKit
+guard let pdf = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1])), !pdf.isLocked else { exit(1) }
+print(pdf.string ?? "", terminator: "")
+"#, path]));
+    let out = out.ok_or("no PDF text reader available")?;
+    if !out.status.success() {
+        return Err("couldn't extract text from this PDF".into());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "PDF reader returned invalid text".into())
+}
+
 fn poppler_preview_page(path: &Path, index: usize) -> Option<Result<(usize, usize, crate::pic::Pic), String>> {
     let path_str = path.to_str()?;
     let info = run_tool(&["pdfinfo", "/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"], &[path_str])?;
@@ -1823,12 +1850,12 @@ mod tests {
         use std::fmt::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample.pdf");
-        let stream = "0.2 0.4 0.8 rg 0 0 200 100 re f\n";
+        let stream = "0.2 0.4 0.8 rg 0 0 200 100 re f\nBT /F1 12 Tf 12 20 Td (Copy this text) Tj ET\n";
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 5 0 R >>".to_string(),
             format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
         ];
         let mut pdf = "%PDF-1.4\n".to_string();
@@ -1849,6 +1876,8 @@ mod tests {
             let (index, pages, pic) = res.expect("local pdf render should succeed");
             assert_eq!((index, pages), (1, 2));
             assert!(pic.w > 0 && pic.h > 0);
+            #[cfg(target_os = "macos")]
+            assert!(super::copyable_text(&path).unwrap().contains("Copy this text"));
         }
     }
 }

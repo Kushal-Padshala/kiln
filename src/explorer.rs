@@ -416,6 +416,31 @@ pub fn load_picture(path: &Path, under: [u8; 3]) -> Result<Picture, String> {
     Ok(Picture::new(pic.for_terminal()))
 }
 
+pub fn contents_to_copy(path: &Path) -> Result<String, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    if !path.is_file() {
+        return Err("not a regular file".into());
+    }
+    let bytes = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+        let text = crate::docpdf::copyable_text(path)?;
+        if text.trim().is_empty() {
+            return Err("PDF has no selectable text".into());
+        }
+        text.into_bytes()
+    } else {
+        let mut bytes = Vec::new();
+        File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+        bytes
+    };
+    if bytes.len() as u64 > LIMIT {
+        return Err("file contents exceed the 16 MiB clipboard limit".into());
+    }
+    if bytes.contains(&0) {
+        return Err("not a text file".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".into())
+}
+
 fn read_text(path: &Path) -> io::Result<Text> {
     let mut bytes = Vec::new();
     File::open(path)?.take((PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
@@ -435,6 +460,17 @@ fn read_text(path: &Path) -> io::Result<Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_past_preview_limit_and_rejects_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let text = format!("{}\r\nend\r\n", "é".repeat(PREVIEW_LIMIT));
+        fs::write(&path, &text).unwrap();
+        assert_eq!(contents_to_copy(&path).unwrap(), text);
+        fs::write(&path, b"bad\0file").unwrap();
+        assert!(contents_to_copy(&path).is_err());
+    }
 
     #[tokio::test]
     async fn expands_folders_lazily_and_previews_the_selected_file() {

@@ -4672,6 +4672,67 @@ fn file_preview_layout(contents: &str, lang: &str, width: u16, pal: &Pal) -> cra
     PreviewLayout { width, gutter: gutter as u16, rows }
 }
 
+/// Both file viewers use the same title and action rows. The returned rectangle
+/// is the content viewport, so scrolling and mouse targets follow the layout.
+fn file_header(
+    buf: &mut Buffer, r: Rect, path: &std::path::Path, title: &str, status: &str,
+    explorer: bool, actions: Vec<(&str, &str, Hit)>, hits: &mut Vec<(Rect, Hit)>, pal: &Pal,
+) -> Rect {
+    let header = Style::new().bg(pal.wall).fg(pal.ink);
+    buf.set_style(Rect::new(r.x, r.y, r.width, 1), header);
+    let mut end = r.right();
+    if explorer {
+        end -= 3;
+        buf.set_string(end, r.y, " × ", header.fg(pal.dim));
+        hits.push((Rect::new(end, r.y, 3, 1), Hit::FileClosePreview));
+    }
+    let more = if r.width >= 32 { " Actions ▾ " } else { " ⋯ " };
+    end -= more.width() as u16;
+    buf.set_string(end, r.y, more, header.fg(pal.beacon));
+    hits.push((Rect::new(end, r.y, more.width() as u16, 1), Hit::FileOptions(path.to_owned())));
+
+    let mut x = r.x + 1;
+    if !status.is_empty() && end.saturating_sub(x) as usize >= status.width() + 7 {
+        buf.set_string(x, r.y, status, header.fg(pal.beacon));
+        x += status.width() as u16 + 1;
+    }
+    let name = tail(&workspace_line(title), end.saturating_sub(x + 1) as usize);
+    buf.set_string(x, r.y, name, header.add_modifier(Modifier::BOLD));
+    if !explorer {
+        hits.push((Rect::new(r.x, r.y, end - r.x, 1), Hit::FileSideFocus));
+    }
+
+    let mut y = r.y + 1;
+    if r.height >= 3 && !actions.is_empty() {
+        let compact = actions.iter().map(|(long, _, _)| long.width() + 3).sum::<usize>() > r.width as usize;
+        let button = header.bg(mix(pal.wall, pal.ink, 0.09));
+        let mut x = r.x + 1;
+        for (long, short, hit) in actions {
+            let label = if compact { short } else { long };
+            let w = label.width() as u16 + 2;
+            if x + w > r.right() {
+                if y == r.y + 1 && r.height >= 9 {
+                    x = r.x + 1;
+                    y += 1;
+                } else {
+                    break;
+                }
+            }
+            if x + w > r.right() { continue; }
+            let style = match hit {
+                Hit::FileSideSave => button.fg(pal.ok).add_modifier(Modifier::BOLD),
+                Hit::FileSideDelRow => button.fg(pal.ember),
+                _ => button,
+            };
+            buf.set_string(x, y, format!(" {label} "), style);
+            hits.push((Rect::new(x, y, w, 1), hit));
+            x += w + 1;
+        }
+        y += 1;
+    }
+    Rect::new(r.x, y, r.width, r.bottom().saturating_sub(y))
+}
+
 fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::explorer::{Kind, Preview};
     if r.height < 3 || r.width < 16 {
@@ -4683,10 +4744,16 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     buf.set_style(r, plain);
     buf.set_style(Rect::new(r.x, r.y, r.width, 1), header);
     let name = files.root.file_name().unwrap_or(files.root.as_os_str()).to_string_lossy();
-    buf.set_string(r.x + 1, r.y, fit(&format!("Files · {}", one_line(&workspace_line(&name), 160)), r.width as usize - 6),
-        header.add_modifier(Modifier::BOLD));
-    let refresh = Rect::new(r.right() - 4, r.y, 3, 1);
-    buf.set_string(refresh.x, refresh.y, " ↻ ", header.fg(pal.beacon));
+    let refresh_label = if r.width >= 40 { " ↻ Refresh " } else { " ↻ " };
+    let refresh = Rect::new(r.right() - refresh_label.width() as u16, r.y, refresh_label.width() as u16, 1);
+    let title = fit(&format!("Files · {}", workspace_line(&name)), (refresh.x - r.x - 2) as usize);
+    buf.set_string(r.x + 1, r.y, &title, header.add_modifier(Modifier::BOLD));
+    let hint = "Enter to preview";
+    let hx = r.x + title.width() as u16 + 4;
+    if hx + (hint.width() as u16) < refresh.x {
+        buf.set_string(hx, r.y, hint, header.fg(pal.dim));
+    }
+    buf.set_string(refresh.x, refresh.y, refresh_label, header.fg(pal.beacon));
     app.hits.push((refresh, Hit::FileRefresh));
 
     let body = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
@@ -4716,7 +4783,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         for (n, (entry, depth)) in rows.iter().skip(top).take(tree.height as usize).enumerate() {
             let row = Rect::new(tree.x, tree.y + n as u16, tree.width, 1);
             let active = files.selected.as_ref() == Some(&entry.path);
-            let base = if active { header } else { plain };
+            let base = if active {
+                header.bg(mix(pal.wall, pal.beacon, 0.15)).add_modifier(Modifier::BOLD)
+            } else { plain };
             let icon = match entry.kind {
                 Kind::Folder if files.expanded.contains(&entry.path) => match files.folders.get(&entry.path) {
                     Some(Some(Err(_))) => "!",
@@ -4732,6 +4801,7 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let indent = (depth * 2).min(tree.width.saturating_sub(10) as usize);
             let line = fit(&format!("{}{icon} {}", " ".repeat(indent), one_line(&workspace_line(&name), 160)), tree.width as usize - 2);
             buf.set_style(row, base);
+            if active { buf.set_string(row.x, row.y, "▌", base.fg(pal.beacon)); }
             buf.set_string(row.x + 1, row.y, line, base);
             app.hits.push((row, Hit::FileEntry(entry.path.clone())));
         }
@@ -4748,34 +4818,14 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let (Some(preview), Some(path)) = (preview, files.preview_path.as_ref()) else { return };
     let rel = path.strip_prefix(&files.root).unwrap_or(path).to_string_lossy();
     let truncated = matches!(&files.preview, Some(Ok(Preview::Text(t))) if t.truncated);
-    let title = if truncated { format!("{} · preview", one_line(&workspace_line(&rel), 160)) } else { one_line(&workspace_line(&rel), 160) };
-    buf.set_style(Rect::new(preview.x, preview.y, preview.width, 1), header);
-    let full_lbl = " ⤢ Full ";
-    let fw = full_lbl.width() as u16;
-    let beside_lbl = " ◫ Beside ";
-    let bw = beside_lbl.width() as u16;
-    let close = Rect::new(preview.right() - 4, preview.y, 3, 1);
-    let title_max = if preview.width > fw + bw + 16 {
-        let fx = close.x.saturating_sub(fw + 1);
-        buf.set_string(fx, preview.y, full_lbl, header.fg(pal.ink));
-        app.hits.push((Rect::new(fx, preview.y, fw, 1), Hit::FileSideOpenFull(path.clone())));
-        let bx = fx.saturating_sub(bw + 1);
-        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
-        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
-        (bx - preview.x).saturating_sub(2) as usize
-    } else if preview.width > bw + 14 {
-        let bx = close.x.saturating_sub(bw + 1);
-        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
-        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
-        (bx - preview.x).saturating_sub(2) as usize
-    } else {
-        preview.width.saturating_sub(5) as usize
-    };
-    buf.set_string(preview.x + 1, preview.y, fit(&title, title_max), header);
-    buf.set_string(close.x, close.y, " × ", header.fg(pal.dim));
-    app.hits.push((close, Hit::FileClosePreview));
-
-    let view = Rect::new(preview.x, preview.y + 1, preview.width, preview.height - 1);
+    let mut actions = Vec::new();
+    if matches!(&files.preview, Some(Ok(Preview::Text(_) | Preview::Pdf { .. }))) {
+        actions.push(("Copy contents", "Text", Hit::FileCopyContents(path.clone())));
+    }
+    actions.push(("Open file", "Open", Hit::FileSideOpenFull(path.clone())));
+    actions.push(("Open beside chat", "Beside chat", Hit::FileSideOpen(path.clone())));
+    let status = if truncated { "Read-only preview" } else { "Preview" };
+    let view = file_header(buf, preview, path, &rel, status, true, actions, &mut app.hits, pal);
     files.preview_area = Some(view);
     if view.height == 0 {
         return;
@@ -5263,58 +5313,39 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let is_editing = sf.is_editing();
     let confirm_del = sf.csv.as_ref().and_then(|c| c.confirm_del).is_some();
 
-    let mut buttons: Vec<(&str, Style, Hit)> = vec![
-        (" ↗ ", header.fg(pal.dim), Hit::FileSideExternal),
-        (if sf.full { " ◫ Split " } else { " ⤢ Full " }, header.fg(pal.ink), Hit::FileSideToggleFull),
-    ];
+    let mut actions = Vec::new();
     if is_editing {
-        buttons.push((" × Cancel ", header.fg(pal.dim), Hit::FileSideCancelEdit));
-        buttons.push((" ✓ Save ", header.fg(pal.ok).add_modifier(Modifier::BOLD), Hit::FileSideSave));
-    } else if is_csv {
-        if !truncated {
-            buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
-            if !sf.raw_mode {
-                buttons.push((" + Row ", header.fg(pal.ink), Hit::FileSideAddRow));
-                let del_st = if confirm_del { header.fg(pal.ember).add_modifier(Modifier::BOLD) } else { header.fg(pal.dim) };
-                buttons.push((" − Row ", del_st, Hit::FileSideDelRow));
-            }
+        actions.push(("Save", "Save", Hit::FileSideSave));
+        actions.push(("Cancel", "Cancel", Hit::FileSideCancelEdit));
+    }
+    if is_text || sf.preview_is_pdf() {
+        actions.push(("Copy contents", "Copy", Hit::FileCopyContents(sf.path.clone())));
+    }
+    if !is_editing && is_text && !truncated {
+        actions.push(("Edit", "Edit", Hit::FileSideEdit));
+    }
+    let toggle = if sf.full { ("Beside chat", "Split") } else { ("Full screen", "Full") };
+    actions.push((toggle.0, toggle.1, Hit::FileSideToggleFull));
+    if is_csv && !is_editing {
+        if !sf.raw_mode && !truncated {
+            actions.push(("Add row", "+ Row", Hit::FileSideAddRow));
+            actions.push((if confirm_del { "Confirm delete" } else { "Delete row" },
+                if confirm_del { "Confirm" } else { "− Row" }, Hit::FileSideDelRow));
         }
         if !sf.raw_mode {
-            buttons.push((if sf.csv_wrap { " ≡ Clip " } else { " ↩ Wrap " }, header.fg(pal.dim), Hit::FileSideToggleWrap));
+            actions.push((if sf.csv_wrap { "Clip cells" } else { "Wrap cells" },
+                if sf.csv_wrap { "Clip" } else { "Wrap" }, Hit::FileSideToggleWrap));
         }
-        buttons.push((if sf.raw_mode { " ▦ Table " } else { " ≡ Raw " }, header.fg(pal.dim), Hit::FileSideToggleRaw));
-    } else if is_text && !truncated {
-        buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
+        actions.push((if sf.raw_mode { "Table view" } else { "Raw text" },
+            if sf.raw_mode { "Table" } else { "Raw" }, Hit::FileSideToggleRaw));
     }
-
-    let mut right_x = r.right();
-    for (label, st, hit) in buttons {
-        let w = label.width() as u16;
-        if right_x.saturating_sub(w) > r.x + 12 {
-            right_x -= w;
-            buf.set_string(right_x, r.y, label, st);
-            app.hits.push((Rect::new(right_x, r.y, w, 1), hit));
-        }
-    }
-
-    let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or(&sf.rel);
-    let mut title = one_line(&workspace_line(name), 120);
-    if sf.dirty {
-        title.push_str(" •");
-    }
-    if truncated {
-        title.push_str(" (read-only)");
-    } else if let Some(csv) = &sf.csv && !sf.raw_mode {
-        let data_rows = csv.sheet.rows.len().saturating_sub(1);
-        title.push_str(&format!(" · {data_rows}×{}", csv.sheet.col_count()));
-    }
-    let title_w = right_x.saturating_sub(r.x + 2) as usize;
-    buf.set_string(r.x + 1, r.y, fit(&title, title_w), header.add_modifier(Modifier::BOLD));
-    if right_x > r.x {
-        app.hits.push((Rect::new(r.x, r.y, right_x - r.x, 1), Hit::FileSideFocus));
-    }
-
-    let view = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    actions.push(("Open externally", "External", Hit::FileSideExternal));
+    let status = if sf.dirty { "Unsaved".into() } else if is_editing { "Editing".into() }
+        else if truncated { "Read-only preview".into() }
+        else if let Some(csv) = sf.csv.as_ref().filter(|_| !sf.raw_mode) {
+            format!("Table · {}×{}", csv.sheet.rows.len().saturating_sub(1), csv.sheet.col_count())
+        } else { String::new() };
+    let view = file_header(buf, r, &sf.path, &sf.rel, &status, false, actions, &mut app.hits, pal);
     sf.area = Some(view);
     app.hits.push((view, Hit::FileSideFocus));
 
@@ -5624,7 +5655,7 @@ fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, se
             let hint = if csv.confirm_del.is_some() {
                 "click − Row again to delete · esc cancel"
             } else {
-                "click cell twice or ↵ to edit · ↑↓←→ move · ⤢ Full / ≡ Clip"
+                "Enter to edit cell · arrow keys to move"
             };
             buf.set_string(view.x + 1, by + 1, fit(hint, view.width.saturating_sub(2) as usize), Style::new().bg(pal.wall).fg(pal.dim));
         }
@@ -8068,6 +8099,11 @@ mod tests {
         let preview = app.explorer.preview_area.unwrap();
         let line: String = (preview.x..preview.right()).map(|x| terminal.backend().buffer()[(x, preview.y)].symbol()).collect();
         assert!(line.contains("EXPLORER_PREVIEW"), "{line}");
+        let options = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileOptions(p) if p == &path).then_some(*r)).unwrap();
+        click(&mut app, options);
+        assert_eq!(app.file_menu.as_ref().unwrap().path, path);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.file_menu.is_none());
         let rows = app.explorer.preview_layout.as_ref().unwrap().rows.len();
         assert!(rows > usize::from(preview.height));
         for _ in 0..rows.div_ceil(3) {
@@ -10381,6 +10417,17 @@ index 111..222 100644
         assert!(rendered.contains("205 State St") && rendered.contains("Binghamton"), "{rendered}");
         assert!(!rendered.contains("\"205 State St"), "CSV quotes should be parsed cleanly:\n{rendered}");
 
+        let copy = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileCopyContents(p) if p == &csv_path).then_some(*r)).unwrap();
+        click(&mut app, copy);
+        let copied = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let crate::event::Msg::FileContents(result) = rx.recv().await.unwrap() {
+                    break result.unwrap();
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(copied, std::fs::read_to_string(&csv_path).unwrap());
+
         let wrap_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleWrap).then_some(*r)).expect("wrap toggle hit");
         click(&mut app, wrap_btn);
         assert!(!app.side_file.as_ref().unwrap().csv_wrap);
@@ -10720,6 +10767,34 @@ index 111..222 100644
             }
         } else {
             assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FilePdfInstall)));
+        }
+    }
+
+    #[test]
+    fn file_header_keeps_edit_controls_visible_in_narrow_panes() {
+        let path = std::path::Path::new("notes/日本語.txt");
+        for width in [18, 32, 96] {
+            let panel = Rect::new(4, 2, width, 12);
+            let mut buf = Buffer::empty(panel);
+            let mut hits = Vec::new();
+            let body = file_header(&mut buf, panel, path, path.to_str().unwrap(), "Editing", false,
+                vec![("Save", "Save", Hit::FileSideSave), ("Cancel", "Cancel", Hit::FileSideCancelEdit),
+                     ("Copy contents", "Copy", Hit::FileCopyContents(path.into()))], &mut hits, &Pal::night());
+            let title: String = (panel.x..panel.right()).map(|x| buf[(x, panel.y)].symbol()).collect();
+            assert!(title.contains(".txt"));
+            for predicate in [
+                (|h: &Hit| matches!(h, Hit::FileSideSave)) as fn(&Hit) -> bool,
+                |h| matches!(h, Hit::FileSideCancelEdit),
+                |h| matches!(h, Hit::FileCopyContents(_)),
+                |h| matches!(h, Hit::FileOptions(_)),
+            ] {
+                let (r, _) = hits.iter().find(|(_, h)| predicate(h)).expect("visible control");
+                assert!(r.x >= panel.x && r.right() <= panel.right() && r.bottom() <= body.y);
+            }
+            assert!(body.height >= 9);
+            let copy = hits.iter().find(|(_, h)| matches!(h, Hit::FileCopyContents(_))).unwrap().0;
+            let label: String = (copy.x..copy.right()).map(|x| buf[(x, copy.y)].symbol()).collect();
+            assert_eq!(label.trim(), if width == 18 { "Copy" } else { "Copy contents" });
         }
     }
 
