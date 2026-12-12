@@ -77,6 +77,38 @@ pub async fn paste(number: usize) -> Result<Input> {
     }
 }
 
+const FILE_URLS: &str = r#"
+ObjC.import("AppKit");
+function writeFile(pb, path) {
+    const url = $.NSURL.fileURLWithPath($(path));
+    pb.clearContents;
+    if (!pb.writeObjects($([url]))) throw Error("Could not copy file");
+}
+function readFiles(pb) {
+    const urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+    const paths = [];
+    if (!urls.isNil()) {
+        for (let i = 0; i < urls.count; i++) {
+            const url = urls.objectAtIndex(i);
+            if (url.isFileURL) paths.push(ObjC.unwrap(url.path));
+        }
+    }
+    return JSON.stringify(paths);
+}
+"#;
+
+pub async fn copy_file(path: &std::path::Path) -> Result<()> {
+    let path = path.to_str().ok_or_else(|| anyhow::anyhow!("Invalid clipboard file name"))?;
+    let source = format!("{FILE_URLS}\nfunction run(args) {{ writeFile($.NSPasteboard.generalPasteboard, args[0]); }}");
+    script("copy the file", &source, &[path]).await?;
+    Ok(())
+}
+
+pub async fn clipboard_files() -> Result<Vec<std::path::PathBuf>> {
+    let source = format!("{FILE_URLS}\nfunction run() {{ return readFiles($.NSPasteboard.generalPasteboard); }}");
+    Ok(serde_json::from_slice(&script("read clipboard files", &source, &[]).await?)?)
+}
+
 pub async fn choose() -> Result<Input> {
     let output = script("open the image picker", PICK_IMAGES, &[]).await?;
     let paths: Vec<String> = serde_json::from_slice(&output)?;
@@ -88,6 +120,34 @@ pub async fn choose() -> Result<Input> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_file_clipboard_round_trips_urls_not_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Résumé & notes.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        let source = format!("{FILE_URLS}{}", r#"
+function run(args) {
+    const pb = $.NSPasteboard.pasteboardWithUniqueName;
+    try {
+        writeFile(pb, args[0]);
+        const files = JSON.parse(readFiles(pb));
+        pb.clearContents;
+        pb.setStringForType($(args[0]), $.NSPasteboardTypeString);
+        return JSON.stringify([files, JSON.parse(readFiles(pb))]);
+    } finally { pb.releaseGlobally; }
+}
+"#);
+        let output = script("round-trip a file URL", &source, &[file.to_str().unwrap()]).await.unwrap();
+        let paths: [Vec<std::path::PathBuf>; 2] = serde_json::from_slice(&output).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(paths[0].len(), 1);
+        // Finder can return a canonically equivalent, decomposed Unicode name.
+        let source = file.metadata().unwrap();
+        let pasted = paths[0][0].metadata().unwrap();
+        assert_eq!((pasted.dev(), pasted.ino()), (source.dev(), source.ino()));
+        assert!(paths[1].is_empty());
+    }
 
     #[tokio::test]
     async fn native_clipboard_reads_png_tiff_and_plain_text() {

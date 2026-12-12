@@ -3852,7 +3852,7 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
 fn draw_file_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
     let Some(m) = app.file_menu.as_ref() else { return };
     let is_dir = m.path.is_dir();
-    let acts = crate::app::file_menu_actions(is_dir);
+    let acts = crate::app::file_menu_actions(is_dir, m.paste_dir.is_some());
     let w = 28u16.min(area.width);
     let h = acts.len() as u16 + 4;
     let x = m.x.min(area.right().saturating_sub(w));
@@ -4748,7 +4748,7 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let refresh = Rect::new(r.right() - refresh_label.width() as u16, r.y, refresh_label.width() as u16, 1);
     let title = fit(&format!("Files · {}", workspace_line(&name)), (refresh.x - r.x - 2) as usize);
     buf.set_string(r.x + 1, r.y, &title, header.add_modifier(Modifier::BOLD));
-    let hint = "Enter to preview";
+    let hint = if r.width >= 82 { "Click to preview · double-click or Enter to open" } else { "Enter to open" };
     let hx = r.x + title.width() as u16 + 4;
     if hx + (hint.width() as u16) < refresh.x {
         buf.set_string(hx, r.y, hint, header.fg(pal.dim));
@@ -4804,6 +4804,10 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             if active { buf.set_string(row.x, row.y, "▌", base.fg(pal.beacon)); }
             buf.set_string(row.x + 1, row.y, line, base);
             app.hits.push((row, Hit::FileEntry(entry.path.clone())));
+        }
+        let used = rows.len().saturating_sub(top).min(tree.height as usize) as u16;
+        if used < tree.height {
+            app.hits.push((Rect::new(tree.x, tree.y + used, tree.width, tree.height - used), Hit::FileEntry(files.root.clone())));
         }
         if rows.is_empty() {
             let message = match files.folders.get(&files.root) {
@@ -7490,7 +7494,15 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
             left.push(("⇡", "Pull request", run("pr")));
         }
         View::Files => {
-            left = vec![("←", "Back", key(KeyCode::Esc, none)), ("↻", "Refresh", Hit::FileRefresh)];
+            left.push(("←", "Back", key(KeyCode::Esc, none)));
+            if let Some(path) = &app.explorer.selected
+                && app.explorer.rows().iter().any(|(e, _)| &e.path == path && e.kind == crate::explorer::Kind::File)
+            {
+                left.push(("↗", "Open file", Hit::FileSideOpenFull(path.clone())));
+                left.push(("^C", "Copy file", key(KeyCode::Char('c'), ctrl)));
+            }
+            left.push(("^V", "Paste", key(KeyCode::Char('v'), ctrl)));
+            left.push(("↻", "Refresh", Hit::FileRefresh));
         }
         View::Worktrees { sel, confirm_merge, confirm_remove, .. } => {
             let sel = *sel;
@@ -8088,9 +8100,25 @@ mod tests {
         assert!(matches!(app.view, View::Files));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         no_chat(&app);
-        assert_eq!(app.explorer.tree_area.unwrap().width, 114);
+        let tree = app.explorer.tree_area.unwrap();
+        assert_eq!(tree.width, 114);
 
         let row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &path).then_some(*r)).unwrap();
+        app.on_event(mouse_at(row, MouseEventKind::Down(MouseButton::Right)));
+        assert_eq!(app.explorer.selected.as_ref(), Some(&path));
+        assert_eq!(app.file_menu.as_ref().unwrap().paste_dir.as_deref(), path.parent());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+        for label in ["Copy file", "Copy contents", "Copy path", "Paste into folder"] {
+            assert!(screen.contains(label), "{label} missing from file menu");
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        let blank = Rect::new(tree.x, tree.bottom() - 1, 1, 1);
+        app.on_event(mouse_at(blank, MouseEventKind::Down(MouseButton::Right)));
+        assert!(app.explorer.selected.is_none());
+        assert_eq!(app.file_menu.as_ref().unwrap().paste_dir.as_deref(), path.parent());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
         click(&mut app, row);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         assert!(app.explorer.preview_area.unwrap().width > 80);
@@ -10863,7 +10891,7 @@ index 111..222 100644
             .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        let expected_reveal = crate::app::file_menu_actions(false)[0].0;
+        let expected_reveal = crate::app::file_menu_actions(false, false)[0].0;
         assert!(screen.contains(expected_reveal), "{screen}");
         assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FileAct(0))));
 
@@ -10898,7 +10926,7 @@ index 111..222 100644
         }));
         assert!(app.file_menu.is_some());
 
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)));
         assert!(app.file_menu.is_none());
         assert!(app.flash.as_ref().is_some_and(|(s, _)| s.contains("copied path")));
     }

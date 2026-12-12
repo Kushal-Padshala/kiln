@@ -23,6 +23,7 @@ mod pix;
 mod scene;
 mod event;
 mod explorer;
+mod file_transfer;
 mod git;
 mod harness;
 mod headless;

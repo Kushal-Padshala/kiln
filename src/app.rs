@@ -961,12 +961,13 @@ pub struct FileMenu {
     room: Option<ThreadId>,
     pub path: PathBuf,
     pub line: Option<usize>,
+    pub paste_dir: Option<PathBuf>,
     pub x: u16,
     pub y: u16,
     pub sel: usize,
 }
 
-pub fn file_menu_actions(is_dir: bool) -> &'static [(&'static str, char, &'static str)] {
+pub fn file_menu_actions(is_dir: bool, can_paste: bool) -> &'static [(&'static str, char, &'static str)] {
     const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
         "Reveal in Finder"
     } else if cfg!(target_os = "windows") {
@@ -974,20 +975,24 @@ pub fn file_menu_actions(is_dir: bool) -> &'static [(&'static str, char, &'stati
     } else {
         "Show in folder"
     };
-    const FILE_ACTS: [(&str, char, &str); 6] = [
+    const FILE_ACTS: [(&str, char, &str); 8] = [
         (REVEAL_LABEL, 'r', "reveal"),
         ("Open in side panel", 's', "side"),
         ("Open full screen", 'f', "full"),
         ("Open externally", 'o', "open"),
+        ("Copy file", 'c', "file"),
         ("Copy contents", 'y', "contents"),
-        ("Copy path", 'c', "copy"),
+        ("Copy path", 'p', "copy"),
+        ("Paste into folder", 'v', "paste"),
     ];
-    const DIR_ACTS: [(&str, char, &str); 3] = [
+    const DIR_ACTS: [(&str, char, &str); 4] = [
         (REVEAL_LABEL, 'r', "reveal"),
         ("Open folder", 'o', "open"),
-        ("Copy path", 'c', "copy"),
+        ("Copy path", 'p', "copy"),
+        ("Paste into folder", 'v', "paste"),
     ];
-    if is_dir { &DIR_ACTS } else { &FILE_ACTS }
+    let acts: &[_] = if is_dir { &DIR_ACTS } else { &FILE_ACTS };
+    &acts[..acts.len() - usize::from(!can_paste)]
 }
 
 pub fn reveal_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
@@ -1149,6 +1154,7 @@ impl Drop for OpenDoc {
 }
 
 pub struct SideFile {
+    from_files: bool,
     owner: Option<ThreadId>,
     pub path: PathBuf,
     pub rel: String,
@@ -1373,6 +1379,7 @@ pub struct App {
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
     pub explorer: crate::explorer::Explorer,
+    file_transfers: Option<UnboundedSender<crate::file_transfer::Request>>,
     pub side_file: Option<SideFile>,
     side_file_serial: u64,
     todo_db: Option<rusqlite::Connection>,
@@ -1614,6 +1621,7 @@ impl App {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            file_transfers: None,
             side_file: None,
             side_file_serial: 0,
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
@@ -3058,6 +3066,22 @@ impl App {
     }
 
     pub fn open_file_mode(&mut self, path: PathBuf, line: Option<usize>, full: bool) {
+        let from_files = matches!(self.view, View::Files);
+        if self.side_file.as_ref().is_some_and(|sf| sf.dirty || sf.is_editing()) {
+            if self.side_file.as_ref().is_some_and(|sf| sf.path == path) {
+                self.open_file_fullscreen();
+            } else {
+                self.say("Finish editing the open file before opening another");
+            }
+            return;
+        }
+        if from_files {
+            match crate::explorer::contained(&self.explorer.root, &path) {
+                Ok(file) if file.is_file() => {}
+                Ok(_) => return self.say("Select a regular file to open"),
+                Err(e) => return self.say(format!("Could not open file: {e}")),
+            }
+        }
         self.launcher = false;
         self.split = None;
         if full {
@@ -3071,6 +3095,7 @@ impl App {
         self.side_file_serial += 1;
         let serial = self.side_file_serial;
         self.side_file = Some(SideFile {
+            from_files,
             owner: self.focused().map(|t| t.meta.id),
             path: path.clone(),
             rel,
@@ -3268,6 +3293,7 @@ impl App {
                 confirm_del: None,
             }
         });
+        self.explorer.saved_text(&sf.path, &out);
         sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
             contents: out,
             truncated: false,
@@ -3289,6 +3315,7 @@ impl App {
             self.say(format!("save failed: {e}"));
             return;
         }
+        self.explorer.saved_text(&sf.path, &out);
         sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
             contents: out,
             truncated: false,
@@ -3647,6 +3674,12 @@ impl App {
             }
         }
 
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && sf.from_files && sf.full
+            && !sf.csv.as_ref().is_some_and(|csv| csv.confirm_del.is_some())
+        {
+            self.open_files();
+            return true;
+        }
         if !self.input.is_empty() && !sf.full || ctrl || alt || sup {
             return false;
         }
@@ -3983,9 +4016,27 @@ impl App {
     }
 
     fn files_key(&mut self, k: KeyEvent) -> bool {
-        if !matches!(self.view, View::Files)
-            || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-        {
+        if !matches!(self.view, View::Files) {
+            return false;
+        }
+        if matches!(k.modifiers, KeyModifiers::CONTROL | KeyModifiers::SUPER) {
+            match k.code {
+                KeyCode::Char('c') => {
+                    if let Some(path) = self.explorer.selected.clone() {
+                        self.file_transfer(crate::file_transfer::Request::Copy(path));
+                    } else {
+                        self.say("Select a file to copy");
+                    }
+                    return true;
+                }
+                KeyCode::Char('v') => {
+                    self.paste_files(self.paste_dir(self.explorer.selected.as_deref()), None);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return false;
         }
         if k.code == KeyCode::Esc {
@@ -4038,7 +4089,10 @@ impl App {
             KeyCode::Enter | KeyCode::Right => {
                 if let Some((entry, _)) = rows.get(index) {
                     let path = entry.path.clone();
-                    if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
+                    if k.code == KeyCode::Enter && entry.kind == crate::explorer::Kind::File {
+                        self.open_file_mode(path, None, true);
+                        return true;
+                    } else if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
                         self.open_file_preview(path);
                     } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
                         self.explorer.selected = Some(rows[index + 1].0.path.clone());
@@ -6052,6 +6106,30 @@ impl App {
         match msg {
             Msg::Attachment(result) => self.finish_attachment(result),
             Msg::Explorer(update) => self.explorer.update(update),
+            Msg::FileTransfer(update) => match update {
+                crate::file_transfer::Update::Notice(text) => self.say(text),
+                crate::file_transfer::Update::Pasted { root, dir, files, error } => {
+                    if let Some(last) = files.last() {
+                        if root == self.explorer.root {
+                            if matches!(self.view, View::Files)
+                                && self.paste_dir(self.explorer.selected.as_deref()) == dir
+                            {
+                                if dir != root { self.explorer.expanded.insert(dir.clone()); }
+                                self.explorer.selected = Some(last.clone());
+                            }
+                            self.explorer.read_folder(dir.clone(), &self.out);
+                        }
+                        let pasted = if files.len() == 1 { crate::file_transfer::name(last) } else { format!("{} files", files.len()) };
+                        let folder = dir.strip_prefix(&root).ok().filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| root.file_name().map(Path::new).unwrap_or(&root));
+                        let mut message = format!("Pasted {pasted} into {}", folder.display());
+                        if let Some(e) = error { message.push_str(&format!(" · {e}")); }
+                        self.say(message);
+                    } else if let Some(e) = error {
+                        self.say(e);
+                    }
+                }
+            },
             Msg::Connection(serial, name, status) => {
                 if serial == self.auth_serial {
                     let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
@@ -8006,6 +8084,28 @@ impl App {
         self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
     }
 
+    fn paste_dir(&self, target: Option<&Path>) -> PathBuf {
+        let tree = &self.explorer;
+        let Some(path) = target else { return tree.root.clone() };
+        if path == tree.root || tree.rows().iter().any(|(e, _)| e.path == path && e.kind == crate::explorer::Kind::Folder) {
+            path.to_owned()
+        } else {
+            path.parent().unwrap_or(&tree.root).to_owned()
+        }
+    }
+
+    fn file_transfer(&mut self, request: crate::file_transfer::Request) {
+        let tx = self.file_transfers.get_or_insert_with(|| crate::file_transfer::start(self.out.clone()));
+        if tx.send(request).is_err() {
+            self.file_transfers = None;
+            self.say("File transfer worker stopped · try again");
+        }
+    }
+
+    fn paste_files(&mut self, dir: PathBuf, paths: Option<Vec<PathBuf>>) {
+        self.file_transfer(crate::file_transfer::Request::Paste { root: self.explorer.root.clone(), dir, paths });
+    }
+
     fn copy_file_contents(&mut self, path: PathBuf) {
         let out = self.out.clone();
         std::thread::spawn(move || {
@@ -8121,7 +8221,7 @@ impl App {
 
     pub fn file_act(&mut self, k: usize) {
         let Some(m) = self.file_menu.take() else { return };
-        let acts = file_menu_actions(m.path.is_dir());
+        let acts = file_menu_actions(m.path.is_dir(), m.paste_dir.is_some());
         let Some(&(_, _, what)) = acts.get(k) else { return };
         if matches!(what, "side" | "full")
             && let Some(i) = m.room.and_then(|id| self.idx(id)).filter(|&i| i != self.focus)
@@ -8131,6 +8231,8 @@ impl App {
         match what {
             "reveal" => self.reveal_in_finder(&m.path),
             "contents" => self.copy_file_contents(m.path),
+            "file" => self.file_transfer(crate::file_transfer::Request::Copy(m.path)),
+            "paste" => { if let Some(dir) = m.paste_dir { self.paste_files(dir, None); } }
             "side" => self.open_file_side(m.path, m.line),
             "full" => self.open_file_mode(m.path, m.line, true),
             "open" => self.open_external_path(&m.path),
@@ -8144,8 +8246,8 @@ impl App {
     }
 
     fn file_menu_key(&mut self, k: KeyEvent) {
-        let Some(is_dir) = self.file_menu.as_ref().map(|m| m.path.is_dir()) else { return };
-        let acts = file_menu_actions(is_dir);
+        let Some(m) = self.file_menu.as_ref() else { return };
+        let acts = file_menu_actions(m.path.is_dir(), m.paste_dir.is_some());
         let n = acts.len();
         let Some(m) = self.file_menu.as_mut() else { return };
         match k.code {
@@ -10933,7 +11035,14 @@ impl App {
                 }
             }
             Event::Paste(s) if self.workspace_view_open() => {
-                if let View::GitGraph(st) = &mut self.view && st.searching {
+                if matches!(self.view, View::Files) && self.menu.is_none() && self.file_menu.is_none() {
+                    let dir = self.paste_dir(self.explorer.selected.as_deref());
+                    if s.is_empty() {
+                        self.paste_files(dir, None);
+                    } else if let Some(paths) = dropped_paths(&s) {
+                        self.paste_files(dir, Some(paths.into_iter().map(PathBuf::from).collect()));
+                    }
+                } else if let View::GitGraph(st) = &mut self.view && st.searching {
                     st.query.push_str(&s.replace(['\r', '\n'], " "));
                     st.sel = 0;
                     st.list_scroll = 0;
@@ -11196,13 +11305,20 @@ impl App {
                         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
                             return;
                         }
-                        if let Some((path, line)) = self.file_target_at(m.column, m.row) {
+                        let tree = matches!(self.view, View::Files) && self.explorer.tree_area.is_some_and(|r| hit(&r));
+                        let target = self.file_target_at(m.column, m.row)
+                            .or_else(|| tree.then(|| (self.explorer.root.clone(), None)));
+                        if let Some((path, line)) = target {
                             self.room_menu = None;
                             self.branch_menu = None;
                             self.branches_dropdown = None;
                             let room = self.panes.iter().find(|(r, _)| hit(r))
                                 .and_then(|(_, i)| self.threads.get(*i)).map(|t| t.meta.id);
-                            self.file_menu = Some(FileMenu { room, path, line, x: m.column, y: m.row, sel: 0 });
+                            let paste_dir = tree.then(|| self.paste_dir(Some(&path)));
+                            if tree {
+                                self.explorer.selected = (path != self.explorer.root).then(|| path.clone());
+                            }
+                            self.file_menu = Some(FileMenu { room, path, line, paste_dir, x: m.column, y: m.row, sel: 0 });
                             self.dirty = true;
                             return;
                         }
@@ -13725,12 +13841,29 @@ impl App {
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
-            Hit::FileEntry(path) => self.open_file_preview(path),
+            Hit::FileEntry(path) if path == self.explorer.root => {
+                self.explorer.selected = None;
+                self.explorer.last_file_click = None;
+            }
+            Hit::FileEntry(path) => {
+                let second = self.explorer.last_file_click.take().is_some_and(|(prev, at)| {
+                    prev == path && at.elapsed() <= Duration::from_millis(450)
+                });
+                if second && self.explorer.preview_path.as_ref() == Some(&path) {
+                    self.open_file_mode(path, None, true);
+                } else {
+                    if self.explorer.rows().iter().any(|(e, _)| e.path == path && e.kind == crate::explorer::Kind::File) {
+                        self.explorer.last_file_click = Some((path.clone(), Instant::now()));
+                    }
+                    self.open_file_preview(path);
+                }
+            }
             Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
             Hit::FileClosePreview => self.explorer.close_preview(),
             Hit::FileCopyContents(path) => self.copy_file_contents(path),
             Hit::FileOptions(path) => {
-                self.file_menu = Some(FileMenu { room: None, path, line: None, x: col, y: row, sel: 0 });
+                let paste_dir = matches!(self.view, View::Files).then(|| self.paste_dir(Some(&path)));
+                self.file_menu = Some(FileMenu { room: None, path, line: None, paste_dir, x: col, y: row, sel: 0 });
             }
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
             Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
@@ -13811,10 +13944,11 @@ impl App {
                     self.say("Save or cancel your edit before closing the file");
                     return;
                 }
+                let from_files = self.side_file.as_ref().is_some_and(|sf| sf.from_files);
                 self.side_file = None;
                 self.dock_tabs.retain(|t| *t != DockTab::File);
                 if matches!(self.view, View::File) {
-                    self.view = View::Chat;
+                    if from_files { self.open_files(); } else { self.view = View::Chat; }
                 }
             }
             Hit::FileSideEdit => self.side_file_enter_edit(),
@@ -15509,6 +15643,75 @@ mod tests {
         assert!(app.side_file.is_none());
     }
 
+    #[tokio::test]
+    async fn files_copy_paste_targets_folder_and_leaves_chat_draft_alone() {
+        use crate::file_transfer::Request;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("read me.bin");
+        let folder = root.path().join("dest");
+        std::fs::write(&source, [0, 255, 0]).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, mut rx) = test_app(root.path().into());
+        app.welcome = false;
+        app.input = "unsent chat".into();
+        app.open_files();
+        app.on_msg(rx.recv().await.unwrap());
+        app.explorer.selected = Some(source.clone());
+        // Inspect shortcut routing without ever changing the user's system clipboard.
+        let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        app.file_transfers = Some(requests);
+        for modifier in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), modifier)));
+            assert!(matches!(captured.try_recv(), Ok(Request::Copy(path)) if path == source));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('v'), modifier)));
+            assert!(matches!(captured.try_recv(), Ok(Request::Paste {dir, paths: None, ..}) if dir == root.path()));
+        }
+        app.file_transfers = None;
+        app.explorer.selected = Some(folder.clone());
+        app.on_event(Event::Paste(format!("\"{}\"", source.display())));
+        app.on_msg(rx.recv().await.unwrap());
+        app.on_msg(rx.recv().await.unwrap());
+        let copy = folder.join("read me.bin");
+        assert_eq!(app.explorer.selected.as_deref(), Some(copy.as_path()));
+        assert!(app.explorer.rows().iter().any(|(e, _)| e.path == copy));
+        assert_eq!(std::fs::read(copy).unwrap(), [0, 255, 0]);
+        assert_eq!(app.input, "unsent chat");
+        assert!(matches!(app.view, View::Files));
+    }
+
+    #[tokio::test]
+    async fn files_double_click_opens_and_returns_to_tree_without_losing_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let (mut app, mut rx) = test_app(root.path().into());
+        app.welcome = false;
+        app.open_files();
+        app.on_msg(rx.recv().await.unwrap());
+        app.click(Hit::FileEntry(file.clone()), 1, 1);
+        assert!(matches!(app.view, View::Files));
+        app.click(Hit::FileEntry(file.clone()), 1, 1);
+        assert!(matches!(app.view, View::File));
+        while app.side_file.as_ref().unwrap().preview.is_none() {
+            app.on_msg(rx.recv().await.unwrap());
+        }
+        app.side_file_enter_edit();
+        app.side_file_paste("my ");
+        app.click(Hit::FileSideClose, 0, 0);
+        app.open_file_mode(root.path().join("other.txt"), None, true);
+        assert_eq!(app.side_file.as_ref().unwrap().path, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        app.click(Hit::FileSideSave, 0, 0);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::Files));
+        assert_eq!(app.explorer.selected.as_ref(), Some(&file));
+        assert!(matches!(app.explorer.preview, Some(Ok(crate::explorer::Preview::Text(ref t))) if t.contents == "my notes"));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::File));
+        app.click(Hit::FileSideClose, 0, 0);
+        assert!(matches!(app.view, View::Files));
+    }
+
     #[test]
     fn reveal_command_targets_finder_on_macos() {
         let p = Path::new("/tmp/sample.pdf");
@@ -15625,6 +15828,7 @@ mod tests {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            file_transfers: None,
             side_file: None,
             side_file_serial: 0,
             todo_db: None,

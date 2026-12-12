@@ -215,6 +215,7 @@ pub struct Explorer {
     pub preview_top: usize,
     pub preview_area: Option<Rect>,
     pub tree_area: Option<Rect>,
+    pub last_file_click: Option<(PathBuf, std::time::Instant)>,
     epoch: u64,
     preview_id: u64,
 }
@@ -230,7 +231,7 @@ impl Explorer {
         self.read_folder(root, out);
     }
 
-    fn read_folder(&mut self, path: PathBuf, out: &UnboundedSender<Msg>) {
+    pub(crate) fn read_folder(&mut self, path: PathBuf, out: &UnboundedSender<Msg>) {
         self.folders.insert(path.clone(), None);
         let (root, epoch, out) = (self.root.clone(), self.epoch, out.clone());
         tokio::task::spawn_blocking(move || {
@@ -277,6 +278,14 @@ impl Explorer {
                 self.preview_path = Some(path);
                 self.preview = Some(Err("Links and special files are not opened by the explorer.".into()));
             }
+        }
+    }
+
+    pub fn saved_text(&mut self, path: &Path, text: &str) {
+        if self.preview_path.as_deref() == Some(path) {
+            self.preview_id = self.preview_id.wrapping_add(1);
+            self.preview = Some(Ok(Preview::Text(Text { contents: text.into(), truncated: false })));
+            self.preview_layout = None;
         }
     }
 
@@ -342,7 +351,7 @@ impl Explorer {
     }
 }
 
-fn contained(root: &Path, path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn contained(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let canonical_root = root.canonicalize()?;
     if path != root && fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Explorer does not follow links"));
