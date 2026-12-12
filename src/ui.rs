@@ -161,7 +161,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if area.width >= 134 && work.height >= 16 && matches!(app.view, View::Chat)
-        && !app.launcher && panel.is_none() && app.focused().is_some() && !app.sheet_hidden && sheet_has_work(app) {
+        && !app.launcher && panel.is_none() && app.focused().is_some() && !app.sheet_hidden {
         let width = compact_panel_width(work.width);
         let rail = Rect::new(work.right() - width, work.y, width, work.height);
         work.width -= width;
@@ -8536,8 +8536,10 @@ index 111..222 100644
             modifiers: KeyModifiers::NONE,
         }));
         assert!(!app.sheet_hidden);
+        app.threads[0].meta.drive = None;
+        assert!(!sheet_has_work(&app));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
-        assert!(app.panes[0].0.width < pane_w_running);
+        assert!(app.panes[0].0.width < pane_w_running, "the open Activity panel stays on an idle chat");
 
         let close_sheet = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::RunSheet).then_some(*r)).expect("run sheet close button");
         app.on_event(Event::Mouse(MouseEvent {

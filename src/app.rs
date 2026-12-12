@@ -4855,9 +4855,10 @@ impl App {
             Msg::Catalog(agent, models) => {
                 self.discovering.remove(&agent);
                 if !models.is_empty() {
+                    let picked = self.model_selection();
                     self.catalog.insert(agent, models);
                     write_json("models.json", &self.catalog);
-                    self.fix_effort();
+                    self.restore_model_selection(picked);
                 }
             }
             Msg::Agent(id, ev) => self.on_agent(id, ev),
@@ -5510,9 +5511,10 @@ impl App {
                 let name = t.meta.kind.name().to_string();
                 t.models = m.clone();
                 if self.catalog.get(&name) != Some(&m) {
+                    let picked = self.model_selection();
                     self.catalog.insert(name, m);
                     write_json("models.json", &self.catalog);
-                    self.fix_effort();
+                    self.restore_model_selection(picked);
                 }
             }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
@@ -6070,8 +6072,7 @@ impl App {
             t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
         }
         self.threads.push(t);
-        let i = self.threads.len() - 1;
-        self.set_focus(i);
+        self.focus_thread(self.threads.len() - 1, true);
         self.focus
     }
 
@@ -6175,6 +6176,10 @@ impl App {
     }
 
     fn set_focus(&mut self, i: usize) {
+        self.focus_thread(i, false);
+    }
+
+    fn focus_thread(&mut self, i: usize, keep_panel: bool) {
         if i < self.threads.len() {
             let changed = i != self.focus;
             let (old_root_id, old_cwd) = if changed {
@@ -6198,7 +6203,7 @@ impl App {
                 self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.launcher {
+            } else if self.launcher || (keep_panel && self.split.is_some()) {
                 self.left = Some(id);
             } else if self.left != Some(id) && self.split != Some(id) && self.workspace_tab().is_some() {
                 // Another room, and the panel was a chat beside the one we left.
@@ -6814,11 +6819,7 @@ impl App {
         let KeyCode::Char(c) = k.code else { return false };
         let c = c.to_ascii_lowercase();
         match c {
-            // A new room on the agent you're with.
-            'n' if cmd => match self.focused().map(|t| t.meta.kind.name().to_string()) {
-                Some(agent) => self.slash(&format!("new {agent}")),
-                None => self.slash("new"),
-            },
+            'n' if cmd => self.open_new_chat_picker(),
             'w' if cmd => {
                 if self.dock_open() && self.dock_keys {
                     self.toggle_dock();
@@ -9394,7 +9395,7 @@ impl App {
     pub fn hovered_control(&self) -> Option<Rect> {
         let (x, y) = self.pointer?;
         let inside = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
-        if let Some((r, _)) = self.menu_rows.iter().find(|(r, _)| inside(r)) {
+        if let Some((r, _)) = self.menu_rows.iter().find(|(r, k)| *k < menu::MODEL_LIST && inside(r)) {
             return Some(*r);
         }
         if self.image_popup.is_some() {
@@ -9448,6 +9449,15 @@ impl App {
                     }
                 }
             }
+            Event::Paste(s) if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Model) => {
+                let m = self.menu.as_mut().unwrap();
+                m.query.push_str(&s.replace(['\r', '\n'], " "));
+                m.sel = 0;
+                m.top = 0;
+                m.effort = None;
+                m.reveal_selection = true;
+                self.fix_effort();
+            }
             Event::Paste(s) if self.workspace_view_open() => {
                 if let View::GitGraph(st) = &mut self.view && st.searching {
                     st.query.push_str(&s.replace(['\r', '\n'], " "));
@@ -9466,16 +9476,6 @@ impl App {
                 if m.kind == MouseEventKind::Moved {
                     let old = self.hovered_control();
                     self.pointer = Some((m.column, m.row));
-                    if self.menu.as_ref().is_some_and(|menu| menu.kind == MenuKind::Model) {
-                        if let Some((_, row)) = self.menu_rows.iter().find(|(r,k)| *k < menu::TAB && r.contains(ratatui::layout::Position::new(m.column,m.row))) {
-                            let row = *row;
-                            if self.menu.as_ref().is_some_and(|m| m.sel != row) {
-                                self.menu.as_mut().unwrap().sel = row;
-                                self.fix_effort();
-                                self.dirty = true;
-                            }
-                        }
-                    }
                     if old != self.hovered_control() { self.hover_since = Instant::now(); self.dirty = true; }
                     return;
                 }
@@ -9501,13 +9501,25 @@ impl App {
                 }
                 let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
                 match (m.kind, on_menu) {
-                    (MouseEventKind::Drag(MouseButton::Left), Some(k)) if k >= menu::EFFORT => {
+                    (MouseEventKind::Drag(MouseButton::Left), Some(k)) if (menu::EFFORT..menu::CLOSE).contains(&k) => {
                         self.menu_click(k);
                         self.dirty = true;
                         return;
                     }
                     (MouseEventKind::Down(MouseButton::Left), Some(k)) => {
                         self.menu_click(k);
+                        self.dirty = true;
+                        return;
+                    }
+                    (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown, _) if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Model) => {
+                        let step = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                        let m = self.menu.as_mut().unwrap();
+                        if on_menu.is_some_and(|k| (menu::TAB..menu::EFFORT).contains(&k) || k == menu::MODEL_PROVIDERS) {
+                            m.provider_top = m.provider_top.saturating_add_signed(step);
+                        } else if on_menu.is_some_and(|k| k < menu::TAB || k == menu::MODEL_LIST) {
+                            m.top = m.top.saturating_add_signed(step);
+                            m.reveal_selection = false;
+                        }
                         self.dirty = true;
                         return;
                     }
@@ -9979,7 +9991,7 @@ impl App {
         if self.branches_dropdown.is_some() {
             return self.branches_dropdown_key(k);
         }
-        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_) | MenuKind::Model)) {
             return self.menu_key(k);
         }
         if self.app_key(k) {
@@ -10249,6 +10261,13 @@ impl App {
     /// Agents that are installed, in tab order.
     fn ready_agents(&self) -> Vec<String> {
         self.installed.iter().filter(|(_, ok)| *ok).map(|(n, _)| n.clone()).collect()
+    }
+
+    fn model_providers(&self) -> Vec<String> {
+        let mut agents = self.ready_agents();
+        agents.sort_unstable();
+        agents.dedup();
+        agents
     }
 
     fn agent_hue(&self, name: &str) -> ratatui::style::Color {
@@ -10595,11 +10614,9 @@ impl App {
     }
 
     fn open_menu(&mut self, kind: MenuKind) {
-        let mut m = Menu::new(kind);
+        let m = Menu::new(kind);
         if kind == MenuKind::Model {
             self.discover_models();
-            m.tab = 0;
-            m.effort = self.focused().and_then(|t| t.meta.effort.clone());
         } else if kind == MenuKind::Search {
             self.welcome = false;
         }
@@ -10607,19 +10624,77 @@ impl App {
         if kind == MenuKind::Search {
             self.ensure_search_fresh("");
         }
-        self.fix_effort();
+        if kind == MenuKind::Model {
+            let (agent, model) = self.focused().map(|t| {
+                (t.meta.kind.name().to_string(), t.meta.model.clone().unwrap_or_default())
+            }).unwrap_or_else(|| (self.default_kind().name().to_string(), String::new()));
+            self.restore_model_selection(Some((agent, model)));
+        }
     }
 
     fn open_model_menu_for(&mut self, agent: &str) {
         self.open_menu(MenuKind::Model);
-        let tab = self.ready_agents().iter().position(|a| a == agent).map(|pos| pos + 1);
-        let effort = self.focused().and_then(|t| t.meta.effort.clone());
-        if let (Some(m), Some(tab)) = (self.menu.as_mut(), tab) {
-            m.tab = tab;
-            m.sel = 0;
-            m.top = 0;
-            m.effort = effort;
+        let tab = self.model_providers().iter().position(|a| a == agent).map(|pos| pos + 1);
+        if let Some(tab) = tab {
+            self.select_model_provider(tab);
         }
+    }
+
+    fn open_welcome(&mut self) {
+        self.prune_focused_unused_room();
+        self.welcome = true;
+        self.connection = None;
+        self.pending_connection = None;
+        self.menu = None;
+        self.welcome_at = Instant::now();
+        self.refresh_connections();
+    }
+
+    fn open_new_chat_picker(&mut self) {
+        if self.ready_agents().is_empty() {
+            self.open_welcome();
+            return;
+        }
+        if self.panel().is_none() {
+            self.prune_focused_unused_room();
+        }
+        self.welcome = false;
+        self.open_menu(MenuKind::Model);
+        self.menu.as_mut().unwrap().new_chat = true;
+    }
+
+    fn select_model_provider(&mut self, tab: usize) {
+        let picked = self.model_selection();
+        if let Some(m) = self.menu.as_mut() {
+            if m.tab == tab { return; }
+            m.tab = tab;
+            m.top = 0;
+            m.reveal_selection = true;
+        }
+        self.restore_model_selection(picked);
+    }
+
+    fn model_selection(&self) -> Option<(String, String)> {
+        let m = self.menu.as_ref().filter(|m| m.kind == MenuKind::Model)?;
+        match &self.model_data(m).items.get(m.sel)?.act {
+            Act::Model(agent, id) => Some((agent.clone(), id.clone())),
+            _ => None,
+        }
+    }
+
+    fn restore_model_selection(&mut self, previous: Option<(String, String)>) {
+        let Some(m) = self.menu.as_ref().filter(|m| m.kind == MenuKind::Model) else { return };
+        let items = self.model_data(m).items;
+        let exact = previous.as_ref().and_then(|(agent, id)| {
+            items.iter().position(|it| matches!(&it.act, Act::Model(a, m) if a == agent && m == id))
+        });
+        let index = exact.or_else(|| previous.as_ref().and_then(|(agent, _)| {
+            items.iter().position(|it| matches!(&it.act, Act::Model(a, _) if a == agent))
+        })).unwrap_or(0);
+        let m = self.menu.as_mut().unwrap();
+        m.reveal_selection |= m.sel != index;
+        m.sel = index;
+        if exact.is_none() { m.effort = None; }
         self.fix_effort();
     }
 
@@ -10657,14 +10732,16 @@ impl App {
             return;
         }
         let Some((agent, info)) = self.picked() else { return };
-        let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
+        let cur = self.focused()
+            .filter(|t| t.meta.kind.name() == agent && t.meta.model.as_deref().unwrap_or("") == info.id)
+            .and_then(|t| t.meta.effort.clone());
         let levels = self.picker_efforts(&agent, &info.id);
         let Some(m) = self.menu.as_mut() else { return };
         if levels.is_empty() {
             m.effort = None;
         } else if !m.effort.as_ref().is_some_and(|e| levels.iter().any(|x| x == e)) {
             m.effort = cur.filter(|e| levels.iter().any(|x| x == e))
-                .or(info.default_effort.clone())
+                .or(info.default_effort.filter(|e| levels.contains(e)))
                 .or_else(|| levels.iter().find(|e| *e == "medium").cloned())
                 .or_else(|| levels.first().cloned());
         }
@@ -10684,55 +10761,50 @@ impl App {
     }
 
     fn model_data(&self, m: &Menu) -> MenuData {
-        let agents = self.ready_agents();
-        let mut tabs = vec![("All".to_string(), self.pal.beacon)];
+        let agents = self.model_providers();
+        let mut tabs = vec![("All providers".to_string(), self.pal.beacon)];
         tabs.extend(agents.iter().map(|a| (a.clone(), self.agent_hue(a))));
         let focus = self.focused();
         let cur_agent = focus.map(|t| t.meta.kind.name().to_string());
         let cur_model = focus.and_then(|t| t.meta.model.clone());
-        let row = |agent: &str, x: &ModelInfo, show_agent: bool| {
-            let star = self.stars.contains(&format!("{agent}/{}", x.id));
-            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
-            let mut it = Item::new(label, x.desc.clone(), Act::Model(agent.to_string(), x.id.clone()));
-            if cur_agent.as_deref() == Some(agent) && cur_model.as_deref() == Some(x.id.as_str()) {
-                it.hint = "current".into();
-            } else if show_agent {
-                it.hint = agent.to_string();
-            }
-            if show_agent {
-                it = it.dot(self.agent_hue(agent));
-            }
-            it.star = star;
-            it
-        };
-        let (items, agent) = if m.tab == 0 {
-            let items = agents.iter().flat_map(|agent| {
-                match self.catalog.get(agent).filter(|models| !models.is_empty()) {
-                    Some(models) => models.iter().map(|model| row(agent, model, true)).collect(),
-                    None => vec![Item::new(format!("{agent} · provider default"),
-                        if self.discovering.contains(agent) { "loading models…" } else { "provider has not supplied a model list" },
-                        Act::Model(agent.clone(), String::new())).dot(self.agent_hue(agent))],
+        let agent = m.tab.checked_sub(1).and_then(|i| agents.get(i));
+        let query = m.query.trim();
+        let mut items = Vec::new();
+        for provider in agents.iter().filter(|a| agent.is_none_or(|only| *a == only)) {
+            let row = |x: &ModelInfo| {
+                let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+                let mut it = Item::new(label, x.desc.clone(), Act::Model(provider.clone(), x.id.clone())).dot(self.agent_hue(provider));
+                if cur_agent.as_ref() == Some(provider) && cur_model.as_deref() == Some(x.id.as_str()) {
+                    it.hint = "current".into();
                 }
-            }).collect();
-            (items, None)
-        } else {
-            let agent = agents.get(m.tab - 1).cloned().unwrap_or_default();
-            let mut items: Vec<Item> = self.catalog.get(&agent).into_iter().flatten().map(|x| row(&agent, x, false)).collect();
-            if items.is_empty() {
-                items.push(Item::new("default model", "provider default · loading available models", Act::Model(agent.clone(), String::new())));
+                it.star = self.stars.contains(&format!("{provider}/{}", x.id));
+                it
+            };
+            let models = self.catalog.get(provider).map(Vec::as_slice).unwrap_or(&[]);
+            let mut group: Vec<_> = models.iter().map(row).collect();
+            if let Some(id) = cur_model.as_ref().filter(|id| cur_agent.as_ref() == Some(provider) && !models.iter().any(|x| &x.id == *id)) {
+                group.insert(0, row(&ModelInfo::bare(id)));
             }
-            (items, Some(agent))
-        };
-        let mut items = menu::filter(items, &m.query);
-        if items.is_empty() && !m.query.trim().is_empty() {
-            if let Some(agent) = &agent {
-                items.push(Item::new(format!("Use model ID {}", m.query.trim()), "provider validates this ID",
-                    Act::Model(agent.clone(), m.query.trim().into())));
+            if group.is_empty() {
+                let status = if self.discovering.contains(provider) { "loading models…" } else { "provider has not supplied a model list" };
+                group.push(Item::new("Provider default", status, Act::Model(provider.clone(), String::new())).dot(self.agent_hue(provider)));
+            }
+            let q = if m.tab == 0 && menu::score(provider, query).is_some_and(|s| s < 100) { "" } else { query };
+            if q.is_empty() {
+                items.extend(group);
+            } else {
+                items.extend(menu::filter(group, q));
+            }
+        }
+        if items.is_empty() && !query.is_empty() {
+            if let Some(agent) = agent {
+                items.push(Item::new(format!("Use model ID {query}"), "provider validates this ID",
+                    Act::Model(agent.clone(), query.into())));
             }
         }
         let sel_agent = match items.get(m.sel).map(|i| &i.act) {
             Some(Act::Model(a, _)) => Some(a.clone()),
-            _ => agent.clone(),
+            _ => agent.cloned(),
         };
         let efforts = match items.get(m.sel).map(|i| &i.act) {
             Some(Act::Model(a, id)) => self.picker_efforts(a, id),
@@ -11034,6 +11106,8 @@ impl App {
         let data = self.menu_data(m);
         let n = data.items.len();
         let tabs = data.tabs.len();
+        let is_model = m.kind == MenuKind::Model;
+        let was_selected = m.sel;
         let m = self.menu.as_mut().unwrap();
         let mut query_changed = false;
         match k.code {
@@ -11059,9 +11133,9 @@ impl App {
             KeyCode::PageDown => m.sel = (m.sel + 8).min(n.saturating_sub(1)),
             KeyCode::Tab | KeyCode::BackTab if tabs > 0 => {
                 let d = if k.code == KeyCode::Tab { 1 } else { -1 };
-                m.tab = (m.tab as isize + d).rem_euclid(tabs as isize) as usize;
-                m.sel = 0;
-                m.top = 0;
+                let tab = (m.tab as isize + d).rem_euclid(tabs as isize) as usize;
+                self.select_model_provider(tab);
+                return;
             }
             KeyCode::Left | KeyCode::Right if !data.efforts.is_empty() => {
                 let cur = m.effort.as_ref().and_then(|e| data.efforts.iter().position(|x| x == e)).unwrap_or(0);
@@ -11072,14 +11146,12 @@ impl App {
             }
             KeyCode::Backspace => {
                 query_changed = m.query.pop().is_some();
-                m.sel = 0;
-                m.top = 0;
+                if query_changed { m.sel = 0; m.top = 0; }
             }
             KeyCode::Char('u') if ctrl => {
                 query_changed = !m.query.is_empty();
                 m.query.clear();
-                m.sel = 0;
-                m.top = 0;
+                if query_changed { m.sel = 0; m.top = 0; }
             }
             KeyCode::Char(c) if !ctrl => {
                 m.query.push(c);
@@ -11092,7 +11164,12 @@ impl App {
                     let effort = m.effort.clone();
                     let anchor = m.anchor;
                     let act = it.act.clone();
+                    let new_chat = m.new_chat;
                     self.menu = None;
+                    if new_chat && let Act::Model(agent, id) = act {
+                        self.start_model_chat(&agent, &id, effort);
+                        return;
+                    }
                     self.act(act, effort);
                     if let Some(next) = self.menu.as_mut()
                         && matches!(next.kind, MenuKind::Folders(_))
@@ -11113,12 +11190,36 @@ impl App {
                 }
             }
         }
+        if is_model && let Some(m) = self.menu.as_mut() && (query_changed || m.sel != was_selected) {
+            m.effort = None;
+            m.reveal_selection = true;
+        }
         self.fix_effort();
     }
 
-    /// Click on a menu row: select it, and run it.
+    fn start_model_chat(&mut self, agent: &str, id: &str, effort: Option<String>) {
+        let Some(kind) = self.parse_kind(agent) else { return };
+        if self.connection_status(agent) == crate::connect::Status::SignedOut {
+            self.open_welcome();
+            if let Some(i) = self.installed.iter().position(|(name, _)| name == agent) {
+                self.click(Hit::Connect(i), 0, 0);
+            }
+            return;
+        }
+        self.new_thread_with(kind, (!id.is_empty()).then(|| id.to_string()), effort, false, false, None, None);
+        if self.workspace_view_open() {
+            self.select_workspace_tab(WorkspaceTab::Chat);
+        }
+    }
+
+    /// Model rows select a draft; other menu rows invoke their action immediately.
     fn menu_click(&mut self, k: usize) {
         if k == menu::CLOSE { self.menu = None; return; }
+        if k == menu::APPLY_MODEL {
+            self.menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            return;
+        }
+        if k >= menu::MODEL_LIST { return; }
         if k >= crate::menu::EFFORT {
             // A reasoning level: pick it, keep the picker open.
             let e = self.menu.as_ref().and_then(|m| self.menu_data(m).efforts.get(k - crate::menu::EFFORT).cloned());
@@ -11128,17 +11229,19 @@ impl App {
             return;
         }
         if k >= crate::menu::TAB {
-            if let Some(m) = self.menu.as_mut() {
-                m.tab = k - crate::menu::TAB;
-                m.sel = 0;
-                m.top = 0;
-            }
-            self.fix_effort();
+            self.select_model_provider(k - crate::menu::TAB);
             return;
         }
         if let Some(m) = self.menu.as_mut() {
+            if m.kind == MenuKind::Model {
+                if m.sel != k {
+                    m.sel = k;
+                    m.effort = None;
+                    self.fix_effort();
+                }
+                return;
+            }
             m.sel = k;
-            self.fix_effort();
             self.menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         } else {
             self.slash.sel = k;
@@ -11400,8 +11503,7 @@ impl App {
         t.newer = 0;
     }
 
-    /// Use a model (and reasoning level) — on this room if it's the same agent,
-    /// otherwise in a new room, since a conversation can't change provider.
+    /// Apply a model and reasoning level, carrying the transcript only on a provider change.
     fn use_model(&mut self, agent: &str, id: &str, effort: Option<String>) {
         let model = (!id.is_empty()).then(|| id.to_string());
         let same = self.focused().is_some_and(|t| t.meta.kind.name() == agent);
@@ -11451,6 +11553,9 @@ impl App {
             t.ctx = None;
             t.models.clear();
             t.handoff = Some(context);
+            if t.turns == 0 && !t.renamed && t.meta.title == format!("new {old}") {
+                t.meta.title = format!("new {agent}");
+            }
             if let Some(d) = &mut t.meta.drive { d.set_paused(true); }
             if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
             t.push(Block::Notice(format!("Switched from {old} to {agent} · conversation carried forward")));
@@ -11503,7 +11608,7 @@ impl App {
 
     fn levels_for(&self, kind: &Kind, model: Option<&str>) -> Option<Vec<String>> {
         let agent = kind.name();
-        let catalog = self.catalog.get(agent).cloned().unwrap_or_default();
+        let catalog = self.catalog.get(agent).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(id) = model {
             if let Some(m) = catalog.iter().find(|m| m.id == id) {
                 if !m.efforts.is_empty() {
@@ -11512,7 +11617,7 @@ impl App {
             }
         }
         let mut union = Vec::new();
-        for m in &catalog {
+        for m in catalog {
             for e in &m.efforts {
                 if !union.iter().any(|u: &String| u.eq_ignore_ascii_case(e)) {
                     union.push(e.clone());
@@ -11982,11 +12087,7 @@ impl App {
             }
             Hit::DockClose => self.toggle_dock(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
-            Hit::NewMenu => {
-                self.prune_focused_unused_room();
-                self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
-                self.welcome_at = Instant::now(); self.refresh_connections();
-            },
+            Hit::NewMenu => self.open_new_chat_picker(),
             Hit::Card(id, what) => match what {
                 "reply" => {
                     self.replying = Some(id);
@@ -12596,6 +12697,9 @@ impl App {
                 _ => self.say("use /folder, /folder new, or /folder move"),
             },
             "new" => {
+                if args.is_empty() {
+                    return self.open_new_chat_picker();
+                }
                 let mut kind = None;
                 let (mut wt, mut bili, mut model) = (false, false, None);
                 for a in &args {
@@ -12683,7 +12787,7 @@ impl App {
                 self.show_diff(Some(if turn { DiffMode::Turn } else { DiffMode::All }));
             }
             "cost" => self.open_usage(),
-            "welcome" => self.click(Hit::NewMenu, 0, 0),
+            "welcome" => self.open_welcome(),
             "todo" => match rest.strip_prefix("add ") {
                 Some(t) => self.add_todo(t),
                 None if rest.is_empty() => self.open_todo(),
@@ -15881,6 +15985,97 @@ index 111..222 100644
         assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(ref e)) if e == "xhigh"));
     }
 
+    fn draw_test_model_picker(app: &mut App, width: u16, height: u16) {
+        let area = Rect::new(0, 0, width, height);
+        let mut menu = app.menu.take().unwrap();
+        let data = app.menu_data(&menu);
+        app.menu_rows = menu::draw(&mut ratatui::buffer::Buffer::empty(area), area, area.bottom(), &mut menu, &data, &app.pal);
+        app.menu = Some(menu);
+    }
+
+    fn mouse_at_model_picker(app: &mut App, target: usize, kind: MouseEventKind) {
+        let (rect, _) = app.menu_rows.iter().find(|(_, action)| *action == target).unwrap();
+        app.on_event(Event::Mouse(crossterm::event::MouseEvent {
+            kind, column: rect.x + rect.width / 2, row: rect.y, modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    #[tokio::test]
+    async fn model_picker_keeps_mouse_choices_pending_and_opens_on_the_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("codex".into(), true), ("agy".into(), true)];
+        app.discovering.extend(["codex".to_owned(), "agy".to_owned()]);
+        let model = |id: &str| ModelInfo {
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("low".into()),
+            ..ModelInfo::bare(id)
+        };
+        app.catalog.insert("agy".into(), vec![model("Gemini")]);
+        app.catalog.insert("codex".into(), vec![model("Alpha"), model("Beta")]);
+        let i = app.create_thread(Kind::Codex, Some("Beta".into()), Some("low".into()), false, false, None, None, None);
+        let (tx, mut cmd) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[i].tx = Some(tx);
+        app.open_menu(MenuKind::Model);
+        let data = app.menu_data(app.menu.as_ref().unwrap());
+        assert_eq!(data.tabs.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["All providers", "agy", "codex"]);
+        assert_eq!(app.model_selection(), Some(("codex".into(), "Beta".into())));
+        draw_test_model_picker(&mut app, 90, 24);
+
+        mouse_at_model_picker(&mut app, 1, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(app.model_selection(), Some(("codex".into(), "Alpha".into())));
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("Beta"));
+        mouse_at_model_picker(&mut app, 2, MouseEventKind::Moved);
+        draw_test_model_picker(&mut app, 90, 24);
+        mouse_at_model_picker(&mut app, menu::EFFORT + 1, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(app.menu.as_ref().unwrap().effort.as_deref(), Some("high"));
+        assert!(cmd.try_recv().is_err());
+        mouse_at_model_picker(&mut app, menu::APPLY_MODEL, MouseEventKind::Down(MouseButton::Left));
+        assert!(app.menu.is_none());
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("Alpha"));
+        assert_eq!(app.threads[i].meta.effort.as_deref(), Some("high"));
+        assert!(matches!(cmd.try_recv(), Ok(Cmd::SetModel(m)) if m == "Alpha"));
+        assert!(matches!(cmd.try_recv(), Ok(Cmd::SetEffort(e)) if e == "high"));
+    }
+
+    #[tokio::test]
+    async fn new_chat_picker_preserves_the_sidebar_and_open_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("test-agent".into(), true)];
+        app.agents.insert("test-agent".into(), vec![tmp.path().join("missing-agent").display().to_string()]);
+        app.discovering.insert("test-agent".into());
+        app.catalog.insert("test-agent".into(), vec![ModelInfo::bare("selected")]);
+        app.sock = Some(tmp.path().join("picker-test.sock"));
+        let a = app.create_thread(Kind::Agy, None, None, false, false, None, None, None);
+        app.threads[a].push(Block::User("keep first chat".into()));
+        let b = app.create_thread(Kind::Agy, None, None, false, false, None, None, None);
+        app.threads[b].push(Block::User("keep panel chat".into()));
+        app.left = Some(app.threads[a].meta.id);
+        let panel_id = app.threads[b].meta.id;
+        app.split = Some(panel_id);
+        app.set_focus(a);
+        app.side_hidden = false;
+        app.welcome = false;
+
+        app.click(Hit::NewMenu, 0, 0);
+        assert!(app.menu.as_ref().unwrap().new_chat);
+        assert!(!app.welcome && !app.side_hidden);
+        assert_eq!(app.panel(), Some((a, Some(b))));
+        assert_eq!(app.threads.len(), 2);
+        draw_test_model_picker(&mut app, 90, 24);
+        mouse_at_model_picker(&mut app, menu::APPLY_MODEL, MouseEventKind::Down(MouseButton::Left));
+
+        let i = app.focus;
+        assert_ne!(i, a);
+        assert_ne!(i, b);
+        assert!(app.menu.is_none() && !app.side_hidden);
+        assert_eq!(app.panel(), Some((i, Some(b))));
+        assert_eq!(app.split, Some(panel_id));
+        assert_eq!(app.threads[i].meta.kind.name(), "test-agent");
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("selected"));
+    }
+
     #[tokio::test]
     async fn selecting_agy_under_new_opens_model_picker_on_agy_tab() {
         let tmp = tempfile::tempdir().unwrap();
@@ -15917,8 +16112,8 @@ index 111..222 100644
         assert_eq!(app.threads[0].meta.kind, Kind::Agy);
         let menu = app.menu.as_ref().expect("model picker should open");
         assert_eq!(menu.kind, MenuKind::Model);
-        assert_eq!(menu.tab, 2);
         let data = app.menu_data(menu);
+        assert_eq!(data.tabs[menu.tab].0, "agy");
         assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(menu.effort.as_deref(), Some("high"));
 
